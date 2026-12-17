@@ -352,3 +352,109 @@ func TestParseSkillMDNestedBlockScalarAndFlowHash(t *testing.T) {
 		t.Errorf("Body aliased caller slice: got %q", got.Body)
 	}
 }
+
+func TestParseSkillMDNestedSequencesAndBlockScalars(t *testing.T) {
+	t.Parallel()
+
+	input := "---\n" +
+		"name: " + testSkillName + "\n" +
+		"description: Valid\n" +
+		"tags:\n" +
+		"- go\n" +
+		"- lint\n" +
+		"items:\n" +
+		"  - key: |\n" +
+		"      line 1\n" +
+		"      line 2\n" +
+		"    key2: val2\n" +
+		"matrix:\n" +
+		"  - - |\n" +
+		"      hello\n" +
+		"      world\n" +
+		"---\nBody\n"
+
+	got, err := ParseSkillMD([]byte(input))
+	if err != nil {
+		t.Fatalf("ParseSkillMD() error = %v", err)
+	}
+
+	if got.Name != testSkillName || got.Description != "Valid" {
+		t.Errorf("got (%q, %q), want (%q, %q)", got.Name, got.Description, testSkillName, "Valid")
+	}
+}
+
+func TestParseSkillMDFoldedBlockScalarEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "normal blank indented",
+			input: "---\nname: a\ndescription: >-\n  normal\n\n    indented\n---\n",
+			want:  "normal\n\n  indented",
+		},
+		{
+			name:  "indented blank normal",
+			input: "---\nname: a\ndescription: >-2\n    indented\n\n  normal\n---\n",
+			want:  "  indented\n\nnormal",
+		},
+		{
+			name:  "leading blank line",
+			input: "---\nname: a\ndescription: >-\n\n  first\n---\n",
+			want:  "\nfirst",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := ParseSkillMD([]byte(tc.input))
+			if err != nil {
+				t.Fatalf("ParseSkillMD() error = %v", err)
+			}
+
+			if got.Description != tc.want {
+				t.Errorf("Description = %q, want %q", got.Description, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseSkillMDYAML12EscapesAndNullLiterals(t *testing.T) {
+	t.Parallel()
+
+	got, err := ParseSkillMD([]byte("---\nname: a\ndescription: \"\\b\\f\\v\\a\\e\\ \\U0001F600\"\n---\n"))
+	if err != nil {
+		t.Fatalf("ParseSkillMD() error = %v", err)
+	}
+
+	if got.Description != "\b\f\v\a\x1b 😀" {
+		t.Errorf("Description = %q", got.Description)
+	}
+
+	if _, err := ParseSkillMD([]byte("---\nname: a\ndescription: \"\\u+041\"\n---\n")); err == nil {
+		t.Error("expected error for signed \\u+041 escape")
+	}
+
+	nullParsed, err := ParseSkillMD([]byte("---\nname: null\ndescription: ~\n---\n"))
+	if err != nil {
+		t.Fatalf("ParseSkillMD(null) error = %v", err)
+	}
+
+	if nullParsed.HasName || nullParsed.HasDescription {
+		t.Errorf("unquoted null/~ must be absent: %+v", nullParsed)
+	}
+
+	quotedNull, err := ParseSkillMD([]byte("---\nname: \"null\"\ndescription: \"~\"\n---\n"))
+	if err != nil {
+		t.Fatalf("ParseSkillMD(quoted null) error = %v", err)
+	}
+
+	if !quotedNull.HasName || quotedNull.Name != "null" || !quotedNull.HasDescription || quotedNull.Description != "~" {
+		t.Errorf("quoted null/~ must be preserved as strings: %+v", quotedNull)
+	}
+}

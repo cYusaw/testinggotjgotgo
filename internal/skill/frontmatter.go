@@ -345,6 +345,10 @@ func parseEntryValue(lines []sourceLine, idx int, rawVal string) (string, bool, 
 		return "", false, 0, err
 	}
 
+	if isYAMLNullLiteral(val) {
+		return "", false, idx + 1, nil
+	}
+
 	return val, true, idx + 1, nil
 }
 
@@ -491,37 +495,51 @@ func formatBlockScalar(rawLines []string, blockIndent int, hdr blockScalarHeader
 	}
 }
 
-// foldBlockLines applies YAML folded block scalar (>) joining rules: single
-// newlines between normal (non-empty, non-indented) lines become spaces, while
-// blank lines and more-indented lines preserve line breaks.
+// foldBlockLines applies YAML 1.2 folded block scalar (>) joining rules:
+// single newlines between normal (non-empty, non-indented) lines become spaces,
+// while leading blank lines, blank runs, and transitions adjacent to
+// more-indented lines preserve line breaks.
 func foldBlockLines(lines []string) string {
 	var b strings.Builder
 
-	for i, cur := range lines {
-		if i == 0 {
-			b.WriteString(cur)
+	hasPrevNonEmpty := false
+	prevMoreIndented := false
+	blankRun := 0
+
+	for _, cur := range lines {
+		if cur == "" {
+			blankRun++
 
 			continue
 		}
 
-		prev := lines[i-1]
-		curMoreIndented := len(cur) > 0 && (cur[0] == ' ' || cur[0] == '\t')
-		prevMoreIndented := len(prev) > 0 && (prev[0] == ' ' || prev[0] == '\t')
+		curMoreIndented := cur[0] == ' ' || cur[0] == '\t'
 
 		switch {
-		case cur == "":
+		case !hasPrevNonEmpty:
+			for range blankRun {
+				b.WriteByte('\n')
+			}
+		case blankRun > 0:
+			newlines := blankRun
+			if prevMoreIndented || curMoreIndented {
+				newlines++
+			}
+
+			for range newlines {
+				b.WriteByte('\n')
+			}
+		case prevMoreIndented || curMoreIndented:
 			b.WriteByte('\n')
-		case prev == "":
-			// One blank line already emitted '\n'; write current line directly
-			// when it follows a single blank line after normal text.
-			b.WriteString(cur)
-		case curMoreIndented || prevMoreIndented:
-			b.WriteByte('\n')
-			b.WriteString(cur)
 		default:
 			b.WriteByte(' ')
-			b.WriteString(cur)
 		}
+
+		b.WriteString(cur)
+
+		hasPrevNonEmpty = true
+		prevMoreIndented = curMoreIndented
+		blankRun = 0
 	}
 
 	return b.String()
@@ -586,25 +604,17 @@ func decodeDoubleQuotedEscape(raw string, idx, lineNum int) (string, int, error)
 		}
 	}
 
+	if s, ok := simpleYAMLEscape(raw[idx+1]); ok {
+		return s, 2, nil
+	}
+
 	switch raw[idx+1] {
-	case '"':
-		return `"`, 2, nil
-	case '\\':
-		return `\`, 2, nil
-	case '/':
-		return "/", 2, nil
-	case 'n':
-		return "\n", 2, nil
-	case 'r':
-		return "\r", 2, nil
-	case 't':
-		return "\t", 2, nil
-	case '0':
-		return "\x00", 2, nil
-	case 'u':
-		return decodeUnicodeEscape(raw, idx+2, 4, lineNum)
 	case 'x':
 		return decodeUnicodeEscape(raw, idx+2, 2, lineNum)
+	case 'u':
+		return decodeUnicodeEscape(raw, idx+2, 4, lineNum)
+	case 'U':
+		return decodeUnicodeEscape(raw, idx+2, 8, lineNum)
 	default:
 		return "", 0, &FrontmatterError{
 			Line:    lineNum,
@@ -613,7 +623,37 @@ func decodeDoubleQuotedEscape(raw string, idx, lineNum int) (string, int, error)
 	}
 }
 
-// decodeUnicodeEscape decodes a fixed-width hex escape (\uXXXX or \xXX).
+// simpleYAMLEscapes maps single-character YAML 1.2 double-quoted escapes.
+var simpleYAMLEscapes = map[byte]string{
+	'"':  `"`,
+	'\\': `\`,
+	'/':  "/",
+	' ':  " ",
+	'0':  "\x00",
+	'a':  "\a",
+	'b':  "\b",
+	'e':  "\x1b",
+	'f':  "\f",
+	'n':  "\n",
+	'r':  "\r",
+	't':  "\t",
+	'\t': "\t",
+	'v':  "\v",
+	'N':  "\u0085",
+	'_':  "\u00a0",
+	'L':  "\u2028",
+	'P':  "\u2029",
+}
+
+// simpleYAMLEscape maps single-character YAML 1.2 double-quoted escapes.
+func simpleYAMLEscape(ch byte) (string, bool) {
+	s, ok := simpleYAMLEscapes[ch]
+
+	return s, ok
+}
+
+// decodeUnicodeEscape decodes a fixed-width hex escape (\xXX, \uXXXX, or
+// \UXXXXXXXX), strictly requiring ASCII hex digits.
 func decodeUnicodeEscape(raw string, start, digits, lineNum int) (string, int, error) {
 	if start+digits > len(raw) {
 		return "", 0, &FrontmatterError{
@@ -622,7 +662,15 @@ func decodeUnicodeEscape(raw string, start, digits, lineNum int) (string, int, e
 		}
 	}
 
-	code, err := strconv.ParseInt(raw[start:start+digits], 16, 32)
+	hexStr := raw[start : start+digits]
+	if !isASCIIHex(hexStr) {
+		return "", 0, &FrontmatterError{
+			Line:    lineNum,
+			Message: "invalid unicode escape sequence",
+		}
+	}
+
+	code, err := strconv.ParseInt(hexStr, 16, 32)
 	if err != nil || code < 0 || code > utf8.MaxRune || !utf8.ValidRune(rune(code)) {
 		return "", 0, &FrontmatterError{
 			Line:    lineNum,
@@ -631,6 +679,32 @@ func decodeUnicodeEscape(raw string, start, digits, lineNum int) (string, int, e
 	}
 
 	return string(rune(code)), 2 + digits, nil
+}
+
+// isASCIIHex reports whether every byte in s is an ASCII hexadecimal digit.
+func isASCIIHex(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		isDigit := c >= '0' && c <= '9'
+		isLower := c >= 'a' && c <= 'f'
+		isUpper := c >= 'A' && c <= 'F'
+
+		if !isDigit && !isLower && !isUpper {
+			return false
+		}
+	}
+
+	return len(s) > 0
+}
+
+// isYAMLNullLiteral reports whether an unquoted scalar represents YAML null.
+func isYAMLNullLiteral(s string) bool {
+	switch s {
+	case "~", "null", "Null", "NULL":
+		return true
+	default:
+		return false
+	}
 }
 
 // parseSingleQuoted parses a YAML single-quoted scalar where ” represents a
@@ -804,58 +878,88 @@ func consumeNestedBlock(lines []sourceLine, startIdx, parentIndent int) (int, er
 	i := startIdx
 
 	for i < len(lines) {
-		line := lines[i]
-		trimmed := strings.TrimSpace(line.text)
-
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			i++
-
-			continue
-		}
-
-		if err := checkNoTabIndent(line); err != nil {
-			return 0, err
-		}
-
-		indent := leadingSpaces(line.text)
-		if indent <= parentIndent {
-			break
-		}
-
-		val, err := extractNestedValue(trimmed, line.lineNum)
+		nextIdx, done, err := advanceNestedLine(lines, i, parentIndent)
 		if err != nil {
 			return 0, err
 		}
 
-		if len(val) > 0 && (val[0] == '|' || val[0] == '>') {
-			nextIdx, blockErr := skipNestedBlockScalar(lines, i, indent, val)
-			if blockErr != nil {
-				return 0, blockErr
-			}
-
-			i = nextIdx
-
-			continue
+		if done {
+			break
 		}
 
-		if err := validateInlineValue(val, line.lineNum); err != nil {
-			return 0, err
-		}
-
-		i++
+		i = nextIdx
 	}
 
 	return i, nil
 }
 
-// extractNestedValue validates a nested sequence item or mapping entry and
-// returns its raw inline value.
-func extractNestedValue(trimmed string, lineNum int) (string, error) {
-	if trimmed == "-" || strings.HasPrefix(trimmed, "- ") {
-		return strings.TrimSpace(strings.TrimPrefix(trimmed, "-")), nil
+// advanceNestedLine processes a single line inside a nested YAML block.
+func advanceNestedLine(lines []sourceLine, idx, parentIndent int) (int, bool, error) {
+	line := lines[idx]
+	trimmed := strings.TrimSpace(line.text)
+
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return idx + 1, false, nil
 	}
 
-	colonIdx := findMappingColon(trimmed)
+	if err := checkNoTabIndent(line); err != nil {
+		return 0, false, err
+	}
+
+	indent := leadingSpaces(line.text)
+	if indent < parentIndent || (indent == parentIndent && !isSequenceLine(trimmed)) {
+		return idx, true, nil
+	}
+
+	val, err := extractNestedValue(trimmed, line.lineNum)
+	if err != nil {
+		return 0, false, err
+	}
+
+	if len(val) > 0 && (val[0] == '|' || val[0] == '>') {
+		nextIdx, blockErr := skipNestedBlockScalar(lines, idx, indent, val)
+
+		return nextIdx, false, blockErr
+	}
+
+	if err := validateInlineValue(val, line.lineNum); err != nil {
+		return 0, false, err
+	}
+
+	return idx + 1, false, nil
+}
+
+// isSequenceLine reports whether trimmed begins with a YAML block sequence
+// indicator ("-", "- ...", or "-\t...").
+func isSequenceLine(trimmed string) bool {
+	return trimmed == "-" || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "-\t")
+}
+
+// extractNestedValue validates a nested sequence item (including deeply nested
+// sequences and sequence-of-mappings) or mapping entry and returns its raw
+// inline value.
+func extractNestedValue(trimmed string, lineNum int) (string, error) {
+	rest := trimmed
+	wasSeq := false
+
+	for isSequenceLine(rest) {
+		wasSeq = true
+		rest = strings.TrimLeft(rest[1:], " \t")
+	}
+
+	if wasSeq {
+		if rest == "" || strings.HasPrefix(rest, "#") {
+			return rest, nil
+		}
+
+		if colonIdx := findMappingColon(rest); colonIdx > 0 {
+			return strings.TrimLeft(rest[colonIdx+1:], " \t"), nil
+		}
+
+		return rest, nil
+	}
+
+	colonIdx := findMappingColon(rest)
 	if colonIdx <= 0 {
 		return "", &FrontmatterError{
 			Line:    lineNum,
@@ -863,7 +967,7 @@ func extractNestedValue(trimmed string, lineNum int) (string, error) {
 		}
 	}
 
-	return strings.TrimLeft(trimmed[colonIdx+1:], " \t"), nil
+	return strings.TrimLeft(rest[colonIdx+1:], " \t"), nil
 }
 
 // skipNestedBlockScalar validates a nested block scalar header and skips its

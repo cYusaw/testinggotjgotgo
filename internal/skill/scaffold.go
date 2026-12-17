@@ -42,19 +42,22 @@ func formatYAMLScalar(s string) string {
 	b.WriteByte('"')
 
 	for i := range len(s) {
-		switch s[i] {
-		case '\\':
+		ch := s[i]
+		switch {
+		case ch == '\\':
 			b.WriteString(`\\`)
-		case '"':
+		case ch == '"':
 			b.WriteString(`\"`)
-		case '\n':
+		case ch == '\n':
 			b.WriteString(`\n`)
-		case '\r':
+		case ch == '\r':
 			b.WriteString(`\r`)
-		case '\t':
+		case ch == '\t':
 			b.WriteString(`\t`)
+		case ch < 0x20 || ch == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, ch)
 		default:
-			b.WriteByte(s[i])
+			b.WriteByte(ch)
 		}
 	}
 
@@ -66,17 +69,19 @@ func formatYAMLScalar(s string) string {
 // needsYAMLQuoting reports whether s requires quoting to round-trip safely
 // through ParseSkillMD.
 func needsYAMLQuoting(s string) bool {
-	if s == "" || strings.TrimSpace(s) != s {
+	if s == "" || strings.TrimSpace(s) != s || isYAMLReservedLiteral(s) {
 		return true
 	}
 
 	switch s[0] {
-	case '"', '\'', '|', '>', '[', '{', '#', '-', '&', '*', '!', '%', '@', '`':
+	case '"', '\'', '|', '>', '[', ']', '{', '}', ',', '?', ':', '#', '-', '&', '*', '!', '%', '@', '`':
 		return true
 	}
 
-	if strings.ContainsAny(s, "\n\r\t\"") {
-		return true
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f || s[i] == '"' {
+			return true
+		}
 	}
 
 	if strings.Contains(s, ": ") || strings.HasSuffix(s, ":") || strings.Contains(s, " #") {
@@ -84,4 +89,15 @@ func needsYAMLQuoting(s string) bool {
 	}
 
 	return false
+}
+
+// isYAMLReservedLiteral reports whether s is a YAML 1.2 null or boolean
+// literal that standard YAML parsers would not decode as a string if unquoted.
+func isYAMLReservedLiteral(s string) bool {
+	switch s {
+	case "~", "null", "Null", "NULL", "true", "True", "TRUE", "false", "False", "FALSE":
+		return true
+	default:
+		return false
+	}
 }

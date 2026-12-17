@@ -32,6 +32,18 @@ func TestRenderScaffold(t *testing.T) {
 			desc:     "Handles: \"quotes\", #hashes, and\nnewlines",
 			wantDesc: "Handles: \"quotes\", #hashes, and\nnewlines",
 		},
+		{
+			name:     "description starting with yaml indicator and control byte",
+			skill:    "indicator-skill",
+			desc:     "? starts with question and \x1b control",
+			wantDesc: "? starts with question and \x1b control",
+		},
+		{
+			name:     "reserved literal null quoted safely",
+			skill:    "null-desc-skill",
+			desc:     "null",
+			wantDesc: "null",
+		},
 	}
 
 	for _, tt := range tests {

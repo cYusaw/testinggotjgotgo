@@ -123,6 +123,10 @@ func TestEstimateReferencesTokens(t *testing.T) {
 			t.Errorf("got %d, want 3", got)
 		}
 	})
+}
+
+func TestEstimateReferencesTokensSymlinks(t *testing.T) {
+	t.Parallel()
 
 	t.Run("skips dangling symlinks in references", func(t *testing.T) {
 		t.Parallel()
@@ -145,6 +149,34 @@ func TestEstimateReferencesTokens(t *testing.T) {
 
 		if got != 0 {
 			t.Errorf("got %d, want 0", got)
+		}
+	})
+
+	t.Run("follows valid internal file symlink in references", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		refDir := filepath.Join(dir, "references")
+
+		if err := os.MkdirAll(refDir, 0o750); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+
+		if err := os.WriteFile(filepath.Join(dir, "shared.md"), []byte("12345678"), 0o600); err != nil {
+			t.Fatalf("write shared.md: %v", err)
+		}
+
+		if err := os.Symlink("../shared.md", filepath.Join(refDir, "link.md")); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+
+		got, err := EstimateReferencesTokens(dir)
+		if err != nil {
+			t.Fatalf("EstimateReferencesTokens() error = %v", err)
+		}
+
+		if got != 2 {
+			t.Errorf("got %d, want 2", got)
 		}
 	})
 }

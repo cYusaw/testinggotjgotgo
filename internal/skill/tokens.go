@@ -76,8 +76,9 @@ func EstimateReferencesTokens(skillDir string) (int, error) {
 	return EstimateTokens(int(totalBytes)), nil
 }
 
-// sumReferenceBytes sums the byte lengths of all regular files under
-// references/ inside root, skipping symlinks and non-regular entries.
+// sumReferenceBytes sums the byte lengths of all regular files (and valid
+// internal regular-file symlinks) under references/ inside root. Dangling or
+// escaping symlinks are safely skipped rather than failing budget estimation.
 func sumReferenceBytes(root *os.Root) (int64, error) {
 	var totalBytes int64
 
@@ -86,11 +87,13 @@ func sumReferenceBytes(root *os.Root) (int64, error) {
 			return walkErr
 		}
 
-		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+		if d.IsDir() {
 			return nil
 		}
 
-		size, err := regularFileSize(root, path)
+		isSymlink := d.Type()&fs.ModeSymlink != 0
+
+		size, err := regularFileSize(root, path, isSymlink)
 		if err != nil {
 			return err
 		}
@@ -106,11 +109,15 @@ func sumReferenceBytes(root *os.Root) (int64, error) {
 	return totalBytes, nil
 }
 
-// regularFileSize returns the byte length of path inside root if it is a
-// regular file, or 0 for symlinks and other non-regular entries.
-func regularFileSize(root *os.Root, path string) (int64, error) {
-	info, err := root.Lstat(path)
+// regularFileSize returns the byte length of path inside root if it resolves
+// to a regular file within root. Dangling or escaping symlinks return 0, nil.
+func regularFileSize(root *os.Root, path string, isSymlink bool) (int64, error) {
+	info, err := root.Stat(path)
 	if err != nil {
+		if isSymlink {
+			return 0, nil
+		}
+
 		return 0, err
 	}
 

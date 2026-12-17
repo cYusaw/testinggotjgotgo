@@ -118,7 +118,9 @@ func resolveTTY(stream any, override *bool) bool {
 // defaultRegistry builds the built-in top-level command table.
 func defaultRegistry() map[string]commandSpec {
 	return map[string]commandSpec{
+		"budget": budgetCommandSpec(),
 		"config": configCommandSpec(),
+		"lint":   lintCommandSpec(),
 		cmdHelpName: {
 			name:    cmdHelpName,
 			summary: "Show help for ars or a specific command",
@@ -361,6 +363,10 @@ func handleCommandError(ctx context.Context, env *runEnv, err error, jsonMode bo
 	}
 
 	if _, ok := errors.AsType[*AbortError](err); ok {
+		return ExitFindings
+	}
+
+	if _, ok := errors.AsType[*FindingsError](err); ok {
 		return ExitFindings
 	}
 

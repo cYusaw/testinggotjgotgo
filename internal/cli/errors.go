@@ -63,3 +63,14 @@ type AbortError struct{}
 func (*AbortError) Error() string {
 	return "aborted"
 }
+
+// FindingsError indicates a check command completed with blocking findings or
+// threshold violations after emitting its report. Command dispatch maps
+// FindingsError to ExitFindings without emitting an error envelope or extra
+// stderr output.
+type FindingsError struct{}
+
+// Error implements the error interface.
+func (*FindingsError) Error() string {
+	return "findings"
+}

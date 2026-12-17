@@ -4,6 +4,7 @@ import (
 	"ars/internal/budget"
 	"ars/internal/schema"
 	"ars/internal/skill"
+	"bytes"
 	json "encoding/json/v2"
 	"os"
 	"path/filepath"
@@ -180,5 +181,123 @@ func TestBudgetQuietAndZeroTotalShare(t *testing.T) {
 
 	if stdout != "" || stderr != "" {
 		t.Errorf("--quiet should suppress stdout and warning stderr, got stdout=%q stderr=%q", stdout, stderr)
+	}
+}
+
+func TestBudgetEmptyStoreMissingLockEntryAndConfigThreshold(t *testing.T) {
+	t.Parallel()
+
+	homeDir, storeDir := setupLintBudgetHome(t)
+
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, testCmdBudget, testAllArg, testJSONArg}, "")
+	if code != ExitOK {
+		t.Fatalf("empty store budget exit = %d (stderr=%q)", code, stderr)
+	}
+
+	var emptyPayload budget.Result
+	if err := json.Unmarshal([]byte(stdout), &emptyPayload); err != nil {
+		t.Fatalf("unmarshal empty budget JSON: %v", err)
+	}
+
+	if len(emptyPayload.Skills) != 0 || emptyPayload.TotalMetadataTokens != 0 {
+		t.Errorf("unexpected empty budget payload: %+v", emptyPayload)
+	}
+
+	// Skill in lock.json missing from store/ triggers ExitFindings under --strict.
+	lf := schema.NewLockFile()
+	lf.Skills["ghost"] = schema.LockEntry{Kind: schema.KindAuthored}
+
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	code, stdout, _ = runTestCLI(t, []string{testHomeArg, homeDir, testCmdBudget, "ghost", testStrictArg, testJSONArg}, "")
+	if code != ExitFindings {
+		t.Fatalf("missing store --strict exit = %d, want %d", code, ExitFindings)
+	}
+
+	var missingPayload budget.Result
+	if err := json.Unmarshal([]byte(stdout), &missingPayload); err != nil {
+		t.Fatalf("unmarshal missing budget JSON: %v", err)
+	}
+
+	if len(missingPayload.MissingStore) != 1 || missingPayload.MissingStore[0] != "ghost" {
+		t.Errorf("expected MissingStore=[ghost], got %+v", missingPayload.MissingStore)
+	}
+
+	// Config tokenBudget.maxMetadataTokens applies when --max is not passed.
+	writeCLISkill(t, storeDir, testSkillAlpha, skill.RenderScaffold(testSkillAlpha, strings.Repeat("a", 80)))
+
+	cfg := schema.NewConfig()
+	cfg.TokenBudget = &schema.TokenBudgetConfig{MaxMetadataTokens: new(10)}
+
+	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	code, _, _ = runTestCLI(t, []string{testHomeArg, homeDir, testCmdBudget, testSkillAlpha, testStrictArg}, "")
+	if code != ExitFindings {
+		t.Fatalf("config threshold exceeded --strict exit = %d, want %d", code, ExitFindings)
+	}
+}
+
+func TestBudgetProfileWithStdinAndTTYErrors(t *testing.T) {
+	t.Parallel()
+
+	homeDir, storeDir := setupLintBudgetHome(t)
+	writeCLISkill(t, storeDir, testSkillAlpha, skill.RenderScaffold(testSkillAlpha, "Alpha skill."))
+	writeCLISkill(t, storeDir, "beta", skill.RenderScaffold("beta", "Beta skill."))
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{testProfileCore: {testSkillAlpha}}
+
+	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	// -p core - with non-empty stdin merges both.
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, testCmdBudget, "-p", testProfileCore, "-", testJSONArg}, "beta\n")
+	if code != ExitOK {
+		t.Fatalf("-p core - non-empty stdin exit = %d (stderr=%q)", code, stderr)
+	}
+
+	var merged budget.Result
+	if err := json.Unmarshal([]byte(stdout), &merged); err != nil {
+		t.Fatalf("unmarshal merged JSON: %v", err)
+	}
+
+	if len(merged.Skills) != 2 {
+		t.Errorf("expected 2 merged skills, got %+v", merged.Skills)
+	}
+
+	// -p core - with empty stdin still evaluates the profile skills.
+	code, stdout, stderr = runTestCLI(t, []string{testHomeArg, homeDir, testCmdBudget, "-p", testProfileCore, "-"}, "")
+	if code != ExitOK || !strings.Contains(stdout, testSkillAlpha) || stderr != "" {
+		t.Errorf("-p core - empty stdin = (%d, %q, %q), want ExitOK with profile skill", code, stdout, stderr)
+	}
+
+	// Standalone - with empty stdin exits 0 silently.
+	code, stdout, stderr = runTestCLI(t, []string{testHomeArg, homeDir, testCmdBudget, "-"}, "")
+	if code != ExitOK || stdout != "" || stderr != "" {
+		t.Errorf("standalone - empty stdin = (%d, %q, %q), want silent ExitOK", code, stdout, stderr)
+	}
+
+	// - on TTY exits 2.
+	var ttyOut, ttyErr bytes.Buffer
+
+	code = runWithOptions(t.Context(), []string{testHomeArg, homeDir, testCmdBudget, "-"}, runOptions{
+		stdin:      strings.NewReader(""),
+		stdout:     &ttyOut,
+		stderr:     &ttyErr,
+		stdinIsTTY: new(true),
+	})
+	if code != ExitUsage {
+		t.Errorf("- on TTY exit = %d, want %d", code, ExitUsage)
+	}
+
+	// - combined with explicit skill exits 2.
+	code, _, _ = runTestCLI(t, []string{testHomeArg, homeDir, testCmdBudget, testSkillAlpha, "-"}, "beta\n")
+	if code != ExitUsage {
+		t.Errorf("explicit skill + - exit = %d, want %d", code, ExitUsage)
 	}
 }

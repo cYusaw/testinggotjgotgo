@@ -96,6 +96,10 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return mapLintError(err)
 	}
 
+	if fixFlag && env.global.Verbose && !env.global.Quiet {
+		writeLintVerboseFixLog(env.stderr, homeDir, lockFile, res)
+	}
+
 	if err := writeLintOutput(env, res); err != nil {
 		return err
 	}
@@ -382,4 +386,38 @@ func formatFindingLocation(file string, line int) string {
 	}
 
 	return file
+}
+
+// writeLintVerboseFixLog emits verbose stderr diagnostics describing each
+// chmod +x mutation applied (or planned/skipped) during "ars lint --fix".
+func writeLintVerboseFixLog(w io.Writer, homeDir string, lockFile *schema.LockFile, res lint.Result) {
+	for _, f := range res.Findings {
+		if f.Rule != lint.RuleScriptNotExecutable {
+			continue
+		}
+
+		scriptPath := filepath.Join(homeDir, "store", f.Skill, f.File)
+		switch {
+		case f.Fixed:
+			_, _ = fmt.Fprintf(w, "verbose: chmod +x %s\n", scriptPath)
+		case res.DryRun && isLocalFixableSkill(lockFile, f.Skill):
+			_, _ = fmt.Fprintf(w, "verbose: [dry-run] would chmod +x %s\n", scriptPath)
+		default:
+			_, _ = fmt.Fprintf(w, "verbose: skipped chmod +x %s (skill is not authored or local)\n", scriptPath)
+		}
+	}
+}
+
+// isLocalFixableSkill reports whether lockFile tracks skillName as authored or local.
+func isLocalFixableSkill(lockFile *schema.LockFile, skillName string) bool {
+	if lockFile == nil {
+		return false
+	}
+
+	entry, ok := lockFile.Skills[skillName]
+	if !ok {
+		return false
+	}
+
+	return entry.Kind == schema.KindAuthored || entry.Kind == schema.KindLocal
 }

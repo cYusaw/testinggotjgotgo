@@ -10,6 +10,8 @@ import (
 	"testing"
 )
 
+const testBudgetAlpha = "alpha"
+
 func setupBudgetHome(t *testing.T) (string, string) {
 	t.Helper()
 
@@ -82,7 +84,7 @@ func setupBudgetSkillsWithRefs(t *testing.T) string {
 	t.Helper()
 
 	homeDir, storeDir := setupBudgetHome(t)
-	dirA := writeBudgetSkill(t, storeDir, "alpha", skill.RenderScaffold("alpha", strings.Repeat("a", 40)))
+	dirA := writeBudgetSkill(t, storeDir, testBudgetAlpha, skill.RenderScaffold(testBudgetAlpha, strings.Repeat("a", 40)))
 	writeBudgetSkill(t, storeDir, "beta", skill.RenderScaffold("beta", strings.Repeat("b", 80)))
 
 	if err := os.MkdirAll(filepath.Join(dirA, "references"), 0o750); err != nil {
@@ -103,7 +105,7 @@ func TestCalculateDefaultAndDeduplication(t *testing.T) {
 
 	res, err := Calculate(Options{
 		HomeDir: homeDir,
-		Skills:  []string{"beta", "alpha", "alpha"},
+		Skills:  []string{"beta", testBudgetAlpha, testBudgetAlpha},
 	})
 	if err != nil {
 		t.Fatalf("Calculate() error = %v", err)
@@ -125,7 +127,7 @@ func TestCalculateWithReferencesAndThresholdOverride(t *testing.T) {
 
 	resRefs, err := Calculate(Options{
 		HomeDir:           homeDir,
-		Skills:            []string{"alpha", "beta"},
+		Skills:            []string{testBudgetAlpha, "beta"},
 		IncludeReferences: true,
 		MaxOverride:       10,
 	})
@@ -176,5 +178,66 @@ func TestCalculateMissingStoreAndMalformedFrontmatter(t *testing.T) {
 
 	if res.Skills[0].Name != "bad-fm" || res.Skills[0].MetadataTokens != 0 || res.Skills[0].BodyTokens != skill.EstimateBodyTokens([]byte(badContent)) {
 		t.Errorf("unexpected bad-fm usage: %+v", res.Skills[0])
+	}
+}
+
+func TestFormatProgressBarEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	if got := FormatProgressBar(100, 1000, 0); got != "[##------------------] 10%" {
+		t.Errorf("width=0: got %q, want %q", got, "[##------------------] 10%")
+	}
+
+	if got := FormatProgressBar(-50, 1000, 10); got != "[----------] 0%" {
+		t.Errorf("used<0: got %q, want %q", got, "[----------] 0%")
+	}
+}
+
+func TestCalculateConfigPrecedenceEmptyAndNonRegularSkillMD(t *testing.T) {
+	t.Parallel()
+
+	homeDir, storeDir := setupBudgetHome(t)
+	writeBudgetSkill(t, storeDir, testBudgetAlpha, skill.RenderScaffold(testBudgetAlpha, strings.Repeat("a", 80)))
+
+	cfg := schema.NewConfig()
+	cfg.TokenBudget = &schema.TokenBudgetConfig{MaxMetadataTokens: new(15)}
+
+	// Empty skill list returns zero totals and non-exceeded state.
+	emptyRes, err := Calculate(Options{HomeDir: homeDir, Config: cfg})
+	if err != nil {
+		t.Fatalf("Calculate(empty) error = %v", err)
+	}
+
+	if len(emptyRes.Skills) != 0 || emptyRes.TotalMetadataTokens != 0 || emptyRes.Exceeded {
+		t.Errorf("unexpected empty result: %+v", emptyRes)
+	}
+
+	// Config maxMetadataTokens applies when MaxOverride == 0.
+	cfgRes, err := Calculate(Options{HomeDir: homeDir, Config: cfg, Skills: []string{testBudgetAlpha}})
+	if err != nil {
+		t.Fatalf("Calculate(config) error = %v", err)
+	}
+
+	if cfgRes.MaxMetadataTokens != 15 || !cfgRes.Exceeded {
+		t.Errorf("expected config max=15 exceeded=true, got max=%d exceeded=%v", cfgRes.MaxMetadataTokens, cfgRes.Exceeded)
+	}
+
+	// MaxOverride > 0 overrides config.json.
+	overRes, err := Calculate(Options{HomeDir: homeDir, Config: cfg, Skills: []string{testBudgetAlpha}, MaxOverride: 500})
+	if err != nil {
+		t.Fatalf("Calculate(override) error = %v", err)
+	}
+
+	if overRes.MaxMetadataTokens != 500 || overRes.Exceeded {
+		t.Errorf("expected override max=500 exceeded=false, got max=%d exceeded=%v", overRes.MaxMetadataTokens, overRes.Exceeded)
+	}
+
+	// Directory SKILL.md returns a read error.
+	if err := os.MkdirAll(filepath.Join(storeDir, "dir-skill", "SKILL.md"), 0o750); err != nil {
+		t.Fatalf("mkdir SKILL.md dir: %v", err)
+	}
+
+	if _, err := Calculate(Options{HomeDir: homeDir, Skills: []string{"dir-skill"}}); err == nil {
+		t.Error("expected error when SKILL.md is a directory")
 	}
 }

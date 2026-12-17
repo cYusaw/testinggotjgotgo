@@ -89,7 +89,7 @@ func TestRun_HelpAndVersion(t *testing.T) {
 		},
 		{
 			name:       "help flag prints usage",
-			args:       []string{"--help"},
+			args:       []string{testHelpArg},
 			wantCode:   ExitOK,
 			wantStdout: "ars — local-first skill manager",
 		},
@@ -108,7 +108,7 @@ func TestRun_HelpAndVersion(t *testing.T) {
 		},
 		{
 			name:       "help flag with json fails with json error envelope",
-			args:       []string{"--help", testFlagJSON},
+			args:       []string{testHelpArg, testFlagJSON},
 			wantCode:   ExitUsage,
 			wantStdout: `"code":2`,
 			wantStderr: `does not support --json`,
@@ -401,5 +401,62 @@ func TestWithSignalContextConcurrentCancel(t *testing.T) {
 
 	if ctx.Err() == nil {
 		t.Error("expected context to be canceled after cancel()")
+	}
+}
+
+func TestSubcommandHelpPrintsFlags(t *testing.T) {
+	t.Parallel()
+
+	var lintOut, lintErr bytes.Buffer
+
+	code := runWithOptions(t.Context(), []string{"lint", testHelpArg}, runOptions{
+		stdin:  strings.NewReader(""),
+		stdout: &lintOut,
+		stderr: &lintErr,
+	})
+	if code != ExitOK {
+		t.Fatalf("lint --help exited %d", code)
+	}
+
+	for _, want := range []string{"Flags:", "-a, --all", testRuleArg, testFixArg, "--strict"} {
+		if !strings.Contains(lintOut.String(), want) {
+			t.Errorf("lint --help missing %q:\n%s", want, lintOut.String())
+		}
+	}
+
+	var budgetOut, budgetErr bytes.Buffer
+
+	code = runWithOptions(t.Context(), []string{"budget", testHelpArg}, runOptions{
+		stdin:  strings.NewReader(""),
+		stdout: &budgetOut,
+		stderr: &budgetErr,
+	})
+	if code != ExitOK {
+		t.Fatalf("budget --help exited %d", code)
+	}
+
+	for _, want := range []string{"Flags:", "-p, --profile", "--max", "--include-references", "--strict"} {
+		if !strings.Contains(budgetOut.String(), want) {
+			t.Errorf("budget --help missing %q:\n%s", want, budgetOut.String())
+		}
+	}
+}
+
+func TestSubcommandFlagValueJSONDoesNotEnableJSONEnvelope(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+
+	code := runWithOptions(t.Context(), []string{"lint", testRuleArg, testFlagJSON, "--unknown-flag"}, runOptions{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+	})
+	if code != ExitUsage {
+		t.Fatalf("exit = %d, want %d", code, ExitUsage)
+	}
+
+	if stdout.Len() != 0 {
+		t.Errorf("expected no JSON error envelope on stdout when --json is a value to --rule, got %q", stdout.String())
 	}
 }

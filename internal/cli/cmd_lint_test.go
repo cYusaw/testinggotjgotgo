@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"ars/internal/fsx"
 	"ars/internal/lint"
 	"ars/internal/schema"
 	"ars/internal/skill"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -20,6 +22,10 @@ const (
 	testAllArg     = "--all"
 	testStrictArg  = "--strict"
 	testSkillAlpha = "alpha"
+	testRuleArg    = "--rule"
+	testFixArg     = "--fix"
+	testHelpArg    = "--help"
+	testSkillFixer = "fixer"
 )
 
 func setupLintBudgetHome(t *testing.T) (string, string) {
@@ -88,11 +94,11 @@ func TestLintUsageErrors(t *testing.T) {
 		},
 		{
 			name: "rule and ignore conflict exits 2",
-			args: []string{testHomeArg, homeDir, testCmdLint, testAllArg, "--rule", "broken-link", "--ignore", "body-too-long"},
+			args: []string{testHomeArg, homeDir, testCmdLint, testAllArg, testRuleArg, "broken-link", "--ignore", "body-too-long"},
 		},
 		{
 			name: "unknown rule suggests closest match",
-			args: []string{testHomeArg, homeDir, testCmdLint, testAllArg, "--rule", "broken-lnk"},
+			args: []string{testHomeArg, homeDir, testCmdLint, testAllArg, testRuleArg, "broken-lnk"},
 		},
 		{
 			name: "unknown skill suggests closest match",
@@ -161,7 +167,7 @@ func TestLintFixAndDryRunCLI(t *testing.T) {
 	}
 
 	homeDir, storeDir := setupLintBudgetHome(t)
-	dir := writeCLISkill(t, storeDir, "fixer", skill.RenderScaffold("fixer", "Runs local verification scripts."))
+	dir := writeCLISkill(t, storeDir, testSkillFixer, skill.RenderScaffold(testSkillFixer, "Runs local verification scripts."))
 
 	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0o750); err != nil {
 		t.Fatalf("mkdir scripts: %v", err)
@@ -172,14 +178,14 @@ func TestLintFixAndDryRunCLI(t *testing.T) {
 	}
 
 	lf := schema.NewLockFile()
-	lf.Skills["fixer"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills[testSkillFixer] = schema.LockEntry{Kind: schema.KindAuthored}
 
 	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
 		t.Fatalf("save lockfile: %v", err)
 	}
 
 	// --fix --dry-run --strict exits 3 with fixed: false.
-	code, stdout, _ := runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, "fixer", "--fix", "--dry-run", testStrictArg, testJSONArg}, "")
+	code, stdout, _ := runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testSkillFixer, testFixArg, "--dry-run", testStrictArg, testJSONArg}, "")
 	if code != ExitFindings {
 		t.Fatalf("dry-run fix exit = %d, want %d", code, ExitFindings)
 	}
@@ -194,12 +200,132 @@ func TestLintFixAndDryRunCLI(t *testing.T) {
 	}
 
 	// Real --fix --strict exits 0 with fixed: true and zero ANSI escapes.
-	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, "fixer", "--fix", testStrictArg}, "")
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testSkillFixer, testFixArg, testStrictArg}, "")
 	if code != ExitOK {
 		t.Fatalf("fix exit = %d, want 0 (stderr=%q)", code, stderr)
 	}
 
 	if strings.Contains(stdout, "\x1b[") {
 		t.Errorf("non-TTY stdout must not contain ANSI escapes: %q", stdout)
+	}
+}
+
+func TestLintEmptyStoreAndMissingFromStoreLockEntry(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupLintBudgetHome(t)
+
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testAllArg}, "")
+	if code != ExitOK || !strings.Contains(stdout, "No lint issues found.") {
+		t.Fatalf("empty store lint = (%d, %q, %q), want ExitOK + No lint issues", code, stdout, stderr)
+	}
+
+	code, stdout, _ = runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testAllArg, "--dry-run", testJSONArg}, "")
+	if code != ExitOK {
+		t.Fatalf("empty store lint --dry-run --json exit = %d, want 0", code)
+	}
+
+	var emptyPayload lint.Result
+	if err := json.Unmarshal([]byte(stdout), &emptyPayload); err != nil {
+		t.Fatalf("unmarshal empty lint JSON: %v", err)
+	}
+
+	if !emptyPayload.DryRun || len(emptyPayload.Findings) != 0 {
+		t.Errorf("unexpected empty dry-run payload: %+v", emptyPayload)
+	}
+
+	lf := schema.NewLockFile()
+	lf.Skills["ghost"] = schema.LockEntry{Kind: schema.KindAuthored}
+
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	code, stdout, _ = runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, "ghost", testJSONArg}, "")
+	if code != ExitFindings {
+		t.Fatalf("missing store skill exit = %d, want %d", code, ExitFindings)
+	}
+
+	var missingPayload lint.Result
+	if err := json.Unmarshal([]byte(stdout), &missingPayload); err != nil {
+		t.Fatalf("unmarshal missing lint JSON: %v", err)
+	}
+
+	if len(missingPayload.Findings) != 1 || missingPayload.Findings[0].Rule != lint.RuleMissingFromStore {
+		t.Errorf("expected missing-from-store finding, got %+v", missingPayload)
+	}
+}
+
+func TestLintCorruptConfigAndUnsupportedSchemaVersion(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupLintBudgetHome(t)
+	if err := os.WriteFile(filepath.Join(homeDir, "config.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt config: %v", err)
+	}
+
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testAllArg, testJSONArg}, "")
+	if code != ExitRuntime || !strings.Contains(stdout, `"code":1`) || stderr == "" {
+		t.Fatalf("corrupt config = (%d, %q, %q), want ExitRuntime + JSON envelope", code, stdout, stderr)
+	}
+
+	if err := os.WriteFile(filepath.Join(homeDir, "config.json"), []byte(`{"schemaVersion":99}`), 0o600); err != nil {
+		t.Fatalf("write future schemaVersion: %v", err)
+	}
+
+	code, stdout, _ = runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testAllArg, testJSONArg}, "")
+	if code != ExitRuntime || !strings.Contains(stdout, `"code":1`) {
+		t.Fatalf("unsupported schemaVersion = (%d, %q), want ExitRuntime + JSON envelope", code, stdout)
+	}
+}
+
+func TestLintFixVerboseLoggingAndLockContention(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("script-not-executable is skipped on Windows")
+	}
+
+	homeDir, storeDir := setupLintBudgetHome(t)
+	dir := writeCLISkill(t, storeDir, testSkillFixer, skill.RenderScaffold(testSkillFixer, "Runs local verification scripts."))
+
+	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0o750); err != nil {
+		t.Fatalf("mkdir scripts: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "check.sh"), []byte("#!/usr/bin/env bash\necho ok\n"), 0o600); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	lf := schema.NewLockFile()
+	lf.Skills[testSkillFixer] = schema.LockEntry{Kind: schema.KindAuthored}
+
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	// Dry-run verbose logs planned chmod +x to stderr.
+	code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testSkillFixer, testFixArg, "--dry-run", "--verbose"}, "")
+	if code != ExitOK || !strings.Contains(stderr, "[dry-run] would chmod +x") {
+		t.Fatalf("dry-run verbose = (%d, stderr=%q)", code, stderr)
+	}
+
+	// Lock contention during real --fix exits 1 with lock metadata.
+	lock, err := fsx.AcquireLock(t.Context(), filepath.Join(homeDir, ".lock"), "test-holder", time.Second)
+	if err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+
+	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testSkillFixer, testFixArg}, "")
+	_ = lock.Unlock()
+
+	if code != ExitRuntime || !strings.Contains(stderr, ".lock") {
+		t.Fatalf("lock contention = (%d, stderr=%q), want ExitRuntime mentioning .lock", code, stderr)
+	}
+
+	// Real --fix --verbose logs applied chmod +x to stderr.
+	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testSkillFixer, testFixArg, "--verbose"}, "")
+	if code != ExitOK || !strings.Contains(stderr, "verbose: chmod +x") {
+		t.Fatalf("real fix verbose = (%d, stderr=%q)", code, stderr)
 	}
 }

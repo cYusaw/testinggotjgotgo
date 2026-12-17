@@ -151,7 +151,7 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 		// as the primary error.
 		if len(leadingFlags) > 0 {
 			if _, err := ParseFlags(leadingFlags, GlobalFlagDefs()); err != nil {
-				return handleCommandError(ctx, env, err, hasJSONFlag(args))
+				return handleCommandError(ctx, env, err, hasJSONFlag(args, GlobalFlagDefs()))
 			}
 		}
 
@@ -162,7 +162,7 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 
 	parsed, err := ParseFlags(rest, defs)
 	if err != nil {
-		return handleCommandError(ctx, env, err, hasJSONFlag(args))
+		return handleCommandError(ctx, env, err, hasJSONFlag(rest, defs))
 	}
 
 	global, err := ResolveGlobalOptions(parsed)
@@ -203,7 +203,7 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 func dispatchNoCommand(ctx context.Context, env *runEnv, args []string) int {
 	parsed, err := ParseFlags(args, GlobalFlagDefs())
 	if err != nil {
-		return handleCommandError(ctx, env, err, hasJSONFlag(args))
+		return handleCommandError(ctx, env, err, hasJSONFlag(args, GlobalFlagDefs()))
 	}
 
 	global, err := ResolveGlobalOptions(parsed)
@@ -250,7 +250,7 @@ func dispatchUnknownCommand(ctx context.Context, env *runEnv, cmdName string, ar
 		Suggestions: naming.Suggest(cmdName, candidates, 3),
 	}
 
-	return handleCommandError(ctx, env, err, hasJSONFlag(args))
+	return handleCommandError(ctx, env, err, hasJSONFlag(args, GlobalFlagDefs()))
 }
 
 // extractCommandName scans args for the first non-flag token (the subcommand),
@@ -316,9 +316,9 @@ func flagTakesSeparateValue(tok string, byLong, byShort map[string]FlagDef) bool
 // hasJSONFlag performs a lightweight pre-parse scan of args to determine
 // whether --json is enabled when flag parsing or command lookup fails early.
 // It stops at "--", applies last-wins semantics for --json=<bool>, and skips
-// values belonging to global value-taking flags (for example "--home --json").
-func hasJSONFlag(args []string) bool {
-	globalByLong, globalByShort, _ := indexFlagDefs(GlobalFlagDefs())
+// values belonging to value-taking flags in defs (for example "--rule --json").
+func hasJSONFlag(args []string, defs []FlagDef) bool {
+	byLong, byShort, _ := indexFlagDefs(defs)
 	jsonMode := false
 
 	for i := 0; i < len(args); i++ {
@@ -341,7 +341,7 @@ func hasJSONFlag(args []string) bool {
 			continue
 		}
 
-		if flagTakesSeparateValue(tok, globalByLong, globalByShort) {
+		if flagTakesSeparateValue(tok, byLong, byShort) {
 			i++
 		}
 	}
@@ -479,11 +479,35 @@ func printRootUsage(w io.Writer, registry map[string]commandSpec) error {
 	return nil
 }
 
-// printCommandHelp writes the summary and usage line for a single subcommand.
+// printCommandHelp writes the summary, usage line, and command-specific flags
+// for a single subcommand.
 func printCommandHelp(w io.Writer, spec commandSpec) error {
 	if _, err := fmt.Fprintf(w, "%s — %s\n\nUsage: %s\n", spec.name, spec.summary, spec.usage); err != nil {
 		return fmt.Errorf("write command help: %w", err)
 	}
 
+	if len(spec.flags) == 0 {
+		return nil
+	}
+
+	if _, err := fmt.Fprint(w, "\nFlags:\n"); err != nil {
+		return fmt.Errorf("write command help: %w", err)
+	}
+
+	for _, def := range spec.flags {
+		if _, err := fmt.Fprintf(w, "  %-24s %s\n", formatFlagSpec(def), def.Usage); err != nil {
+			return fmt.Errorf("write command help: %w", err)
+		}
+	}
+
 	return nil
+}
+
+// formatFlagSpec formats a FlagDef's short and long names for help output.
+func formatFlagSpec(def FlagDef) string {
+	if def.Short != "" {
+		return fmt.Sprintf("-%s, --%s", def.Short, def.Long)
+	}
+
+	return "    --" + def.Long
 }

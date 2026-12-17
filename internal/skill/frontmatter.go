@@ -361,7 +361,7 @@ func parseBlockScalarHeader(raw string, lineNum int) (blockScalarHeader, error) 
 	hdr := blockScalarHeader{folded: raw[0] == '>'}
 	rest := raw[1:]
 
-	if commentIdx := findInlineComment(rest); commentIdx >= 0 {
+	if commentIdx := findInlineComment(rest, false); commentIdx >= 0 {
 		rest = rest[:commentIdx]
 	}
 
@@ -697,7 +697,9 @@ func validateQuotedTrailing(rest string, lineNum int) error {
 // whitespace-preceded inline # comment and rejecting unclosed flow delimiters.
 func parsePlainScalar(raw string, lineNum int) (string, error) {
 	val := raw
-	if commentIdx := findInlineComment(val); commentIdx >= 0 {
+
+	quoteAware := len(val) > 0 && (val[0] == '[' || val[0] == '{')
+	if commentIdx := findInlineComment(val, quoteAware); commentIdx >= 0 {
 		val = val[:commentIdx]
 	}
 
@@ -734,15 +736,20 @@ func checkBalancedFlow(val string, lineNum int) error {
 	return nil
 }
 
-// findInlineComment returns the index of the first unquoted '#' preceded by
-// horizontal whitespace, or -1 if none is present.
-func findInlineComment(s string) int {
+// findInlineComment returns the index of the first '#' preceded by horizontal
+// whitespace, or -1 if none is present. When quoteAware is true (for flow
+// collections), single- and double-quoted spans are skipped.
+func findInlineComment(s string, quoteAware bool) int {
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
 		case '"':
-			i = skipDoubleQuotedSpan(s, i)
+			if quoteAware {
+				i = skipDoubleQuotedSpan(s, i)
+			}
 		case '\'':
-			i = skipSingleQuotedSpan(s, i)
+			if quoteAware {
+				i = skipSingleQuotedSpan(s, i)
+			}
 		case '#':
 			if i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
 				return i

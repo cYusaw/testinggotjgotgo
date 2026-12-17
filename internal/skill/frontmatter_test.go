@@ -328,7 +328,7 @@ func TestParseSkillMDNestedBlockScalarAndFlowHash(t *testing.T) {
 
 	input := []byte("---\n" +
 		"name: " + testSkillName + "\n" +
-		"description: Valid description\n" +
+		"description: Don't break this # inline comment\n" +
 		"tags: [\"item #1\", 'item #2'] # trailing comment\n" +
 		"metadata:\n" +
 		"  notes: |\n" +
@@ -339,6 +339,10 @@ func TestParseSkillMDNestedBlockScalarAndFlowHash(t *testing.T) {
 	got, err := ParseSkillMD(input)
 	if err != nil {
 		t.Fatalf("ParseSkillMD() unexpected error: %v", err)
+	}
+
+	if got.Description != "Don't break this" {
+		t.Errorf("Description = %q, want %q", got.Description, "Don't break this")
 	}
 
 	// Mutating input must not affect parsed.Body.

@@ -1,0 +1,28 @@
+# Build outputs
+/bin/
+/dist/
+/ars
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/result
+/result-*
+
+# Test & coverage artifacts
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Go workspace / local files
+go.work
+go.work.sum
+
+# Editor / OS files
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/

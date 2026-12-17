@@ -157,3 +157,28 @@ func TestBudgetHumanOutputAndMissingProfileSkill(t *testing.T) {
 		t.Errorf("stderr missing ghost-skill warning or heaviest skills:\n%s", stderr)
 	}
 }
+
+func TestBudgetQuietAndZeroTotalShare(t *testing.T) {
+	t.Parallel()
+
+	homeDir, storeDir := setupLintBudgetHome(t)
+	writeCLISkill(t, storeDir, "broken-fm", "no frontmatter body\n")
+
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, testCmdBudget, "broken-fm"}, "")
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr)
+	}
+
+	if strings.Contains(stdout, "100.0%") || !strings.Contains(stdout, "0.0%") {
+		t.Errorf("expected TOTAL 0.0%% share when total metadata is 0, got:\n%s", stdout)
+	}
+
+	code, stdout, stderr = runTestCLI(t, []string{testHomeArg, homeDir, testCmdBudget, "broken-fm", "--quiet"}, "")
+	if code != ExitOK {
+		t.Fatalf("quiet exit = %d, want 0", code)
+	}
+
+	if stdout != "" || stderr != "" {
+		t.Errorf("--quiet should suppress stdout and warning stderr, got stdout=%q stderr=%q", stdout, stderr)
+	}
+}

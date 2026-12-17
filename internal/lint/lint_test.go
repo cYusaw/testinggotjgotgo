@@ -366,3 +366,97 @@ func TestLintRuleFiltersAndPrecedence(t *testing.T) {
 		t.Errorf("ValidateRuleFilters unknown = %v, want suggestion %q", err, RuleBrokenLink)
 	}
 }
+
+func TestLintRunOverlapSingleSkillModeAndIgnore(t *testing.T) {
+	t.Parallel()
+
+	homeDir, storeDir := setupTestHome(t)
+	writeTestSkill(t, storeDir, testSkillAlpha, skill.RenderScaffold(testSkillAlpha, "Reviews Go pull requests for concurrency bugs and race conditions."))
+	writeTestSkill(t, storeDir, "beta-skill", skill.RenderScaffold("beta-skill", "Reviews Go pull requests for concurrency bugs and data races."))
+
+	res, err := Run(t.Context(), Options{
+		HomeDir: homeDir,
+		Skills:  []string{testSkillAlpha, "beta-skill"},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	if res.WarningCount != 1 || res.Findings[0].Rule != RuleOverlappingTrigger {
+		t.Fatalf("expected 1 overlapping-trigger warning, got %+v", res)
+	}
+
+	resSingle, err := Run(t.Context(), Options{
+		HomeDir:         homeDir,
+		Skills:          []string{testSkillAlpha, "beta-skill"},
+		SingleSkillMode: true,
+	})
+	if err != nil {
+		t.Fatalf("Run(SingleSkillMode) error = %v", err)
+	}
+
+	if len(resSingle.Findings) != 0 {
+		t.Fatalf("SingleSkillMode should skip overlapping-trigger, got %+v", resSingle.Findings)
+	}
+
+	resIgnored, err := Run(t.Context(), Options{
+		HomeDir: homeDir,
+		Skills:  []string{testSkillAlpha, "beta-skill"},
+		Ignore:  []string{RuleOverlappingTrigger},
+	})
+	if err != nil {
+		t.Fatalf("Run(Ignore) error = %v", err)
+	}
+
+	if len(resIgnored.Findings) != 0 {
+		t.Fatalf("Options.Ignore should suppress overlapping-trigger, got %+v", resIgnored.Findings)
+	}
+}
+
+func TestLintRunBrokenLinkEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	homeDir, storeDir := setupTestHome(t)
+	content := "---\n" +
+		"name: " + testSkillAlpha + "\n" +
+		"description: Tests broken link edge cases.\n" +
+		"---\n" +
+		"```code``` see [missing](nope.md)\n" +
+		"[![alt](assets/missing.png)](https://example.com)\n"
+	writeTestSkill(t, storeDir, testSkillAlpha, content)
+
+	res, err := Run(t.Context(), Options{
+		HomeDir: homeDir,
+		Skills:  []string{testSkillAlpha},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	if res.ErrorCount != 2 || len(res.Findings) != 2 {
+		t.Fatalf("expected 2 broken-link errors, got %+v", res)
+	}
+}
+
+func TestLintUntrackedScriptHint(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("script-not-executable is skipped on Windows")
+	}
+
+	homeDir, storeDir := setupTestHome(t)
+	setupScriptSkillFixture(t, storeDir, testSkillAlpha)
+
+	res, err := Run(t.Context(), Options{
+		HomeDir: homeDir,
+		Skills:  []string{testSkillAlpha},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	if len(res.Findings) != 1 || strings.Contains(res.Findings[0].Hint, "ars lint --fix") {
+		t.Fatalf("untracked skill hint should not recommend ars lint --fix, got %+v", res.Findings)
+	}
+}

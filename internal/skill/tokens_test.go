@@ -123,4 +123,28 @@ func TestEstimateReferencesTokens(t *testing.T) {
 			t.Errorf("got %d, want 3", got)
 		}
 	})
+
+	t.Run("skips dangling symlinks in references", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		refDir := filepath.Join(dir, "references")
+
+		if err := os.MkdirAll(refDir, 0o750); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+
+		if err := os.Symlink("nonexistent.md", filepath.Join(refDir, "dangling.md")); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+
+		got, err := EstimateReferencesTokens(dir)
+		if err != nil {
+			t.Fatalf("EstimateReferencesTokens() error = %v", err)
+		}
+
+		if got != 0 {
+			t.Errorf("got %d, want 0", got)
+		}
+	})
 }

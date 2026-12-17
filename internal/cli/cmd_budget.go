@@ -96,8 +96,10 @@ func runBudget(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 		}
 	}
 
-	for _, warn := range res.Warnings {
-		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", warn)
+	if !env.global.Quiet {
+		for _, warn := range res.Warnings {
+			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", warn)
+		}
 	}
 
 	if err := writeBudgetOutput(env, res); err != nil {
@@ -270,11 +272,13 @@ func writeBudgetTable(w io.Writer, res budget.Result) error {
 		}
 	}
 
+	totalShare := budget.SharePercent(res.TotalMetadataTokens, res.TotalMetadataTokens)
 	if res.IncludeReferences {
 		if _, err := fmt.Fprintf(
 			tw,
-			"TOTAL\t%d\t100.0%%\t%d\t%d\n",
+			"TOTAL\t%d\t%.1f%%\t%d\t%d\n",
 			res.TotalMetadataTokens,
+			totalShare,
 			res.TotalBodyTokens,
 			res.TotalReferenceTokens,
 		); err != nil {
@@ -283,8 +287,9 @@ func writeBudgetTable(w io.Writer, res budget.Result) error {
 	} else {
 		if _, err := fmt.Fprintf(
 			tw,
-			"TOTAL\t%d\t100.0%%\t%d\n",
+			"TOTAL\t%d\t%.1f%%\t%d\n",
 			res.TotalMetadataTokens,
+			totalShare,
 			res.TotalBodyTokens,
 		); err != nil {
 			return fmt.Errorf("write budget total: %w", err)

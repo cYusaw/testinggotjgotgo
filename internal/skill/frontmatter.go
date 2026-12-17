@@ -102,7 +102,7 @@ func ParseSkillMD(data []byte) (ParsedSkill, error) {
 	parsed.FrontmatterStartLine = 1
 	parsed.FrontmatterEndLine = lines[closeIdx].lineNum
 	parsed.BodyStartLine = lines[closeIdx].lineNum + 1
-	parsed.Body = bodyBase[lines[closeIdx].endOff:]
+	parsed.Body = bytes.Clone(bodyBase[lines[closeIdx].endOff:])
 
 	return parsed, nil
 }
@@ -734,16 +734,61 @@ func checkBalancedFlow(val string, lineNum int) error {
 	return nil
 }
 
-// findInlineComment returns the index of the first '#' preceded by horizontal
-// whitespace, or -1 if none is present.
+// findInlineComment returns the index of the first unquoted '#' preceded by
+// horizontal whitespace, or -1 if none is present.
 func findInlineComment(s string) int {
-	for i := 1; i < len(s); i++ {
-		if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
-			return i
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			i = skipDoubleQuotedSpan(s, i)
+		case '\'':
+			i = skipSingleQuotedSpan(s, i)
+		case '#':
+			if i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+				return i
+			}
 		}
 	}
 
 	return -1
+}
+
+// skipDoubleQuotedSpan advances past a double-quoted span starting at s[start],
+// returning the index of the closing quote (or len(s)-1 if unterminated).
+func skipDoubleQuotedSpan(s string, start int) int {
+	for i := start + 1; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+
+			continue
+		}
+
+		if s[i] == '"' {
+			return i
+		}
+	}
+
+	return len(s) - 1
+}
+
+// skipSingleQuotedSpan advances past a single-quoted span starting at s[start],
+// returning the index of the closing quote (or len(s)-1 if unterminated).
+func skipSingleQuotedSpan(s string, start int) int {
+	for i := start + 1; i < len(s); i++ {
+		if s[i] != '\'' {
+			continue
+		}
+
+		if i+1 < len(s) && s[i+1] == '\'' {
+			i++
+
+			continue
+		}
+
+		return i
+	}
+
+	return len(s) - 1
 }
 
 // consumeNestedBlock skips and lightly validates an indented nested mapping or
@@ -770,7 +815,23 @@ func consumeNestedBlock(lines []sourceLine, startIdx, parentIndent int) (int, er
 			break
 		}
 
-		if err := validateNestedLine(trimmed, line.lineNum); err != nil {
+		val, err := extractNestedValue(trimmed, line.lineNum)
+		if err != nil {
+			return 0, err
+		}
+
+		if len(val) > 0 && (val[0] == '|' || val[0] == '>') {
+			nextIdx, blockErr := skipNestedBlockScalar(lines, i, indent, val)
+			if blockErr != nil {
+				return 0, blockErr
+			}
+
+			i = nextIdx
+
+			continue
+		}
+
+		if err := validateInlineValue(val, line.lineNum); err != nil {
 			return 0, err
 		}
 
@@ -780,31 +841,72 @@ func consumeNestedBlock(lines []sourceLine, startIdx, parentIndent int) (int, er
 	return i, nil
 }
 
-// validateNestedLine validates basic syntax of a line inside a nested block
-// (sequence item "- ..." or nested "key: value").
-func validateNestedLine(trimmed string, lineNum int) error {
+// extractNestedValue validates a nested sequence item or mapping entry and
+// returns its raw inline value.
+func extractNestedValue(trimmed string, lineNum int) (string, error) {
 	if trimmed == "-" || strings.HasPrefix(trimmed, "- ") {
-		item := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
-
-		return validateInlineValue(item, lineNum)
+		return strings.TrimSpace(strings.TrimPrefix(trimmed, "-")), nil
 	}
 
 	colonIdx := findMappingColon(trimmed)
 	if colonIdx <= 0 {
-		return &FrontmatterError{
+		return "", &FrontmatterError{
 			Line:    lineNum,
 			Message: "expected nested mapping entry or sequence item",
 		}
 	}
 
-	rest := strings.TrimLeft(trimmed[colonIdx+1:], " \t")
+	return strings.TrimLeft(trimmed[colonIdx+1:], " \t"), nil
+}
 
-	return validateInlineValue(rest, lineNum)
+// skipNestedBlockScalar validates a nested block scalar header and skips its
+// indented body lines.
+func skipNestedBlockScalar(lines []sourceLine, idx, parentIndent int, rawHeader string) (int, error) {
+	hdr, err := parseBlockScalarHeader(rawHeader, lines[idx].lineNum)
+	if err != nil {
+		return 0, err
+	}
+
+	blockIndent := 0
+	if hdr.explicitInd > 0 {
+		blockIndent = parentIndent + hdr.explicitInd
+	}
+
+	i := idx + 1
+	for i < len(lines) {
+		cur := lines[i]
+		if strings.TrimSpace(cur.text) == "" {
+			i++
+
+			continue
+		}
+
+		if err := checkNoTabIndent(cur); err != nil {
+			return 0, err
+		}
+
+		indent := leadingSpaces(cur.text)
+		if indent <= parentIndent {
+			break
+		}
+
+		if blockIndent == 0 {
+			blockIndent = indent
+		}
+
+		if indent < blockIndent {
+			break
+		}
+
+		i++
+	}
+
+	return i, nil
 }
 
 // validateInlineValue checks quoted or flow values inside a nested block.
 func validateInlineValue(val string, lineNum int) error {
-	if val == "" || strings.HasPrefix(val, "#") || val[0] == '|' || val[0] == '>' {
+	if val == "" || strings.HasPrefix(val, "#") {
 		return nil
 	}
 
@@ -820,5 +922,7 @@ func validateInlineValue(val string, lineNum int) error {
 		return err
 	}
 
-	return checkBalancedFlow(val, lineNum)
+	_, err := parsePlainScalar(val, lineNum)
+
+	return err
 }

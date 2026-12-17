@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -421,7 +422,10 @@ func scriptNeedsExecBit(root *os.Root, relPath string) (bool, error) {
 
 	var hdr [2]byte
 
-	n, _ := f.Read(hdr[:])
+	n, readErr := f.Read(hdr[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return false, readErr
+	}
 
 	return n == 2 && hdr[0] == '#' && hdr[1] == '!', nil
 }
@@ -429,7 +433,11 @@ func scriptNeedsExecBit(root *os.Root, relPath string) (bool, error) {
 // scriptExecHint returns an actionable hint for script-not-executable based on
 // the skill's lock kind.
 func scriptExecHint(relPath string, kind schema.SkillKind, hasLock bool) string {
-	if hasLock && (kind == schema.KindGit || kind == schema.KindLinked) {
+	if !hasLock {
+		return fmt.Sprintf("Skill is not recorded in lock.json and is skipped by --fix; run 'chmod +x %s' manually if intended.", relPath)
+	}
+
+	if kind == schema.KindGit || kind == schema.KindLinked {
 		return fmt.Sprintf("Skipped by --fix for %s skills; run 'chmod +x %s' manually if intended.", kind, relPath)
 	}
 
@@ -523,8 +531,8 @@ func isFixableKind(kind schema.SkillKind) bool {
 }
 
 // chmodScriptContained verifies relPath is a regular file contained in
-// skillDir and sets user/group/other execute bits matching existing read bits
-// (at minimum 0755).
+// skillDir and adds execute bits for classes that already have read permission
+// (always setting user execute).
 func chmodScriptContained(skillDir, relPath string) error {
 	root, err := os.OpenRoot(skillDir)
 	if err != nil {
@@ -541,7 +549,8 @@ func chmodScriptContained(skillDir, relPath string) error {
 		return fmt.Errorf("%s is not a regular file", relPath)
 	}
 
-	newMode := info.Mode().Perm() | 0o111
+	mode := info.Mode().Perm()
+	newMode := mode | ((mode & 0o444) >> 2) | 0o100
 
 	return root.Chmod(relPath, newMode)
 }

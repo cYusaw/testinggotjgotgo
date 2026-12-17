@@ -322,3 +322,29 @@ func FuzzParseSkillMD(f *testing.F) {
 		_, _ = ParseSkillMD(data)
 	})
 }
+
+func TestParseSkillMDNestedBlockScalarAndFlowHash(t *testing.T) {
+	t.Parallel()
+
+	input := []byte("---\n" +
+		"name: " + testSkillName + "\n" +
+		"description: Valid description\n" +
+		"tags: [\"item #1\", 'item #2'] # trailing comment\n" +
+		"metadata:\n" +
+		"  notes: |\n" +
+		"    line one\n" +
+		"    line two\n" +
+		"---\nBody content\n")
+
+	got, err := ParseSkillMD(input)
+	if err != nil {
+		t.Fatalf("ParseSkillMD() unexpected error: %v", err)
+	}
+
+	// Mutating input must not affect parsed.Body.
+	input[len(input)-2] = 'X'
+
+	if string(got.Body) != "Body content\n" {
+		t.Errorf("Body aliased caller slice: got %q", got.Body)
+	}
+}

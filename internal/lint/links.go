@@ -118,7 +118,7 @@ func extractRelativeLinks(body string, startLine int) []markdownLink {
 	for rawLine := range strings.SplitSeq(body, "\n") {
 		line := strings.TrimSuffix(rawLine, "\r")
 
-		if ch, count, ok := detectFenceMarker(line); ok {
+		if ch, count, ok := detectFenceMarker(line, !inFence); ok {
 			if !inFence {
 				inFence = true
 				fenceChar = ch
@@ -157,28 +157,30 @@ func extractRelativeLinks(body string, startLine int) []markdownLink {
 }
 
 // detectFenceMarker checks whether line starts with up to 3 leading spaces
-// followed by at least 3 backticks or 3 tildes.
-func detectFenceMarker(line string) (byte, int, bool) {
-	spaces := 0
-	for spaces < len(line) && line[spaces] == ' ' && spaces < 4 {
-		spaces++
-	}
+// followed by at least 3 backticks or 3 tildes. When opening is true, backtick
+// fences whose trailing info string contains a backtick are rejected so inline
+// multi-backtick code spans at line start are not mistaken for fenced blocks.
+func detectFenceMarker(line string, opening bool) (byte, int, bool) {
+	trimmed := strings.TrimLeft(line, " ")
+	spaces := len(line) - len(trimmed)
 
-	if spaces > 3 || spaces >= len(line) {
+	if spaces > 3 || trimmed == "" {
 		return 0, 0, false
 	}
 
-	ch := line[spaces]
+	ch := trimmed[0]
 	if ch != '`' && ch != '~' {
 		return 0, 0, false
 	}
 
-	count := 0
-	for spaces+count < len(line) && line[spaces+count] == ch {
-		count++
-	}
+	rest := strings.TrimLeft(trimmed, string(ch))
+	count := len(trimmed) - len(rest)
 
 	if count < 3 {
+		return 0, 0, false
+	}
+
+	if opening && ch == '`' && strings.ContainsRune(rest, '`') {
 		return 0, 0, false
 	}
 
@@ -291,6 +293,10 @@ func parseLineLinkDestinations(line string) []string {
 			i = closeBracket + 1
 
 			continue
+		}
+
+		if label := line[pos+1 : closeBracket]; strings.ContainsRune(label, '[') {
+			dests = append(dests, parseLineLinkDestinations(label)...)
 		}
 
 		dests = append(dests, dest)

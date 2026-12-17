@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 )
 
@@ -68,20 +69,24 @@ func EstimateReferencesTokens(skillDir string) (int, error) {
 		return 0, fmt.Errorf("walk references in %s: %w", skillDir, err)
 	}
 
-	return EstimateTokens(totalBytes), nil
+	if totalBytes > math.MaxInt-3 {
+		return 0, fmt.Errorf("references size in %s exceeds maximum supported byte count", skillDir)
+	}
+
+	return EstimateTokens(int(totalBytes)), nil
 }
 
 // sumReferenceBytes sums the byte lengths of all regular files under
-// references/ inside root.
-func sumReferenceBytes(root *os.Root) (int, error) {
-	totalBytes := 0
+// references/ inside root, skipping symlinks and non-regular entries.
+func sumReferenceBytes(root *os.Root) (int64, error) {
+	var totalBytes int64
 
 	err := fs.WalkDir(root.FS(), "references", func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 
-		if d.IsDir() {
+		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 
@@ -101,17 +106,17 @@ func sumReferenceBytes(root *os.Root) (int, error) {
 	return totalBytes, nil
 }
 
-// regularFileSize returns the byte length of path inside root if it resolves
-// to a regular file, or 0 for non-regular files.
-func regularFileSize(root *os.Root, path string) (int, error) {
-	info, err := root.Stat(path)
+// regularFileSize returns the byte length of path inside root if it is a
+// regular file, or 0 for symlinks and other non-regular entries.
+func regularFileSize(root *os.Root, path string) (int64, error) {
+	info, err := root.Lstat(path)
 	if err != nil {
 		return 0, err
 	}
 
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || info.Size() < 0 {
 		return 0, nil
 	}
 
-	return int(info.Size()), nil
+	return info.Size(), nil
 }

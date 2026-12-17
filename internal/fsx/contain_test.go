@@ -273,3 +273,25 @@ func TestContainedRejectsTrailingDotSegment(t *testing.T) {
 		t.Fatalf("OpenOrCreateContained(%q) = %v, want ErrInvalidPath", skillMarkdownName+"/.", err)
 	}
 }
+
+func TestContainedRejectsTrailingParentAndRootedSymlink(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	mustWriteFile(t, filepath.Join(root, skillMarkdownName), "# Root\n", 0o600)
+
+	if _, err := fsx.ReadFileContained(root, skillMarkdownName+"/x/.."); !errors.Is(err, fsx.ErrInvalidPath) {
+		t.Fatalf("ReadFileContained(%q) = %v, want ErrInvalidPath", skillMarkdownName+"/x/..", err)
+	}
+
+	if _, err := fsx.OpenOrCreateContained(root, skillMarkdownName+"/x/.."); !errors.Is(err, fsx.ErrInvalidPath) {
+		t.Fatalf("OpenOrCreateContained(%q) = %v, want ErrInvalidPath", skillMarkdownName+"/x/..", err)
+	}
+
+	winRoot := t.TempDir()
+	mustSymlink(t, `\Windows\System32\cmd.exe`, filepath.Join(winRoot, "escape-backslash"))
+
+	if err := fsx.ValidateSkillTree(winRoot); !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("ValidateSkillTree(backslash-rooted symlink) = %v, want ErrPathEscape", err)
+	}
+}

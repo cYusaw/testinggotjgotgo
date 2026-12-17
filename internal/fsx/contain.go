@@ -531,7 +531,7 @@ func stepSymlinkPath(
 		return false, "", nil, fmt.Errorf("readlink %s: %w", next, err)
 	}
 
-	if filepath.IsAbs(target) {
+	if isNonRelativeSymlinkTarget(target) {
 		return false, "", nil, fmt.Errorf("%w: %s -> %s", ErrPathEscape, origRel, target)
 	}
 
@@ -572,9 +572,18 @@ func validateUnresolvedTail(canonRoot, linkPath, current string, remaining []str
 	return nil
 }
 
+func isNonRelativeSymlinkTarget(target string) bool {
+	return filepath.IsAbs(target) ||
+		filepath.VolumeName(target) != "" ||
+		strings.HasPrefix(target, "/") ||
+		strings.HasPrefix(target, "\\")
+}
+
 func hasTrailingPathSeparator(p string) bool {
 	slash := filepath.ToSlash(p)
-	return strings.HasSuffix(slash, "/") || strings.HasSuffix(slash, "/.")
+	return strings.HasSuffix(slash, "/") ||
+		strings.HasSuffix(slash, "/.") ||
+		strings.HasSuffix(slash, "/..")
 }
 
 func normalizeContainedRelPath(relPath string) (string, error) {

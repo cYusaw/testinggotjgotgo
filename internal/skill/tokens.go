@@ -1,0 +1,117 @@
+// File tokens.go implements deterministic token estimation shared across
+// budget, inspection, and interactive views.
+
+package skill
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+)
+
+// EstimateTokens estimates the token count for nBytes of UTF-8 text using
+// ceil(nBytes / 4). Non-positive byte lengths return 0.
+func EstimateTokens(nBytes int) int {
+	if nBytes <= 0 {
+		return 0
+	}
+
+	return (nBytes + 3) / 4
+}
+
+// EstimateMetadataTokens estimates the metadata token overhead for a skill's
+// extracted frontmatter name and description using
+// ceil(len(utf8(name + "\n" + description)) / 4).
+//
+// When both name and description are empty (for example, when frontmatter is
+// missing or invalid), it returns 0.
+func EstimateMetadataTokens(name, description string) int {
+	if name == "" && description == "" {
+		return 0
+	}
+
+	return EstimateTokens(len(name) + 1 + len(description))
+}
+
+// EstimateBodyTokens estimates the token count of SKILL.md body bytes using
+// ceil(len(body) / 4).
+func EstimateBodyTokens(body []byte) int {
+	return EstimateTokens(len(body))
+}
+
+// EstimateReferencesTokens walks references/ inside skillDir using os.Root
+// containment and returns the estimated token count over all regular files
+// under references/. If references/ does not exist, it returns 0, nil.
+func EstimateReferencesTokens(skillDir string) (int, error) {
+	root, err := os.OpenRoot(skillDir)
+	if err != nil {
+		return 0, fmt.Errorf("open skill directory %s: %w", skillDir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Stat("references")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+
+		return 0, fmt.Errorf("stat references in %s: %w", skillDir, err)
+	}
+
+	if !info.IsDir() {
+		return 0, nil
+	}
+
+	totalBytes, err := sumReferenceBytes(root)
+	if err != nil {
+		return 0, fmt.Errorf("walk references in %s: %w", skillDir, err)
+	}
+
+	return EstimateTokens(totalBytes), nil
+}
+
+// sumReferenceBytes sums the byte lengths of all regular files under
+// references/ inside root.
+func sumReferenceBytes(root *os.Root) (int, error) {
+	totalBytes := 0
+
+	err := fs.WalkDir(root.FS(), "references", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+
+		if d.IsDir() {
+			return nil
+		}
+
+		size, err := regularFileSize(root, path)
+		if err != nil {
+			return err
+		}
+
+		totalBytes += size
+
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	return totalBytes, nil
+}
+
+// regularFileSize returns the byte length of path inside root if it resolves
+// to a regular file, or 0 for non-regular files.
+func regularFileSize(root *os.Root, path string) (int, error) {
+	info, err := root.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+
+	if !info.Mode().IsRegular() {
+		return 0, nil
+	}
+
+	return int(info.Size()), nil
+}

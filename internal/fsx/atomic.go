@@ -121,8 +121,8 @@ func applyAtomicTempMode(f *os.File, path string, targetPerm, existingPerm fs.Fi
 		return nil
 	}
 
-	// os.CreateTemp always creates files with mode 0600; only Chmod when a
-	// stricter owner-only mode (such as 0400) was requested.
+	// os.CreateTemp always creates files with mode 0600; only Chmod when an
+	// owner-only mode other than 0600 (such as 0400 or 0700) was requested.
 	if targetPerm&0o077 == 0 && targetPerm != defaultPrivatePerm {
 		if err := f.Chmod(targetPerm); err != nil {
 			return fmt.Errorf("chmod temp file for %s: %w", path, err)
@@ -148,7 +148,7 @@ func existingFilePerm(path string, preserveMode bool) (fs.FileMode, bool, error)
 		return 0, false, fmt.Errorf("write atomic: target %q is a directory", path)
 	}
 
-	// Do not preserve symlink mode bits (always 0777 on Unix) or dereference
+	// Do not preserve symlink mode bits (0777 on Linux) or dereference
 	// the link; atomic rename replaces the symlink itself.
 	if !preserveMode || info.Mode()&os.ModeSymlink != 0 {
 		return 0, false, nil

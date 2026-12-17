@@ -6,7 +6,7 @@ package naming
 import "slices"
 
 // allLintRuleIDs is the single source of truth for recognized lint rule IDs.
-// Order is preserved when presenting rules or validating config ignore lists.
+// Order is preserved by AllLintRuleIDs when presenting rules.
 var allLintRuleIDs = []string{
 	"missing-from-store",
 	"missing-skill-md",

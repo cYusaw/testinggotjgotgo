@@ -3,7 +3,8 @@
 // All operations enforce strict directory containment via os.Root and manual
 // hop-by-hop symlink traversal so malicious or misconfigured skill trees cannot
 // escape their root, follow absolute/volume-rooted links, form directory cycles,
-// or block on special files (FIFOs/devices) via TOCTOU races.
+// or block on pre-existing special files (FIFOs/devices) or read non-regular
+// files after a TOCTOU swap.
 
 package fsx
 
@@ -19,7 +20,8 @@ import (
 )
 
 const (
-	// maxSymlinkHops matches POSIX SYMLOOP_MAX to bound symlink expansion.
+	// maxSymlinkHops matches Linux's 40-hop symlink limit (MAXSYMLINKS) to bound
+	// symlink expansion.
 	maxSymlinkHops = 40
 
 	// skillDirPerm is the permission mode for created skill subdirectories.
@@ -706,7 +708,7 @@ func isWithinRoot(canonRoot, candidate string) bool {
 	return true
 }
 
-// isStrictAncestor reports whether ancestor is a strict parent directory of path.
+// isStrictAncestor reports whether ancestor is a strict ancestor directory of path.
 func isStrictAncestor(ancestor, path string) bool {
 	rel, err := filepath.Rel(ancestor, path)
 	if err != nil {

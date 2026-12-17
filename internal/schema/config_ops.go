@@ -816,8 +816,8 @@ func unsetLintKey(cfg *Config, key string) bool {
 	return changed
 }
 
-// checkConfigKey validates key, returning ErrProfilesConfigKey for profiles.*
-// keys so callers can direct users to profile subcommands.
+// checkConfigKey validates key, returning ErrProfilesConfigKey for "profiles"
+// and "profiles.*" keys so callers can direct users to profile subcommands.
 func checkConfigKey(key string) error {
 	if IsProfilesKey(key) {
 		return fmt.Errorf("%w: %q", ErrProfilesConfigKey, key)

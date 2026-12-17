@@ -1,3 +1,6 @@
+# Nix flake for building, testing, and developing ars.
+# Provides the ars binary package, default app, Go development shell,
+# build-and-test check, and nixfmt formatter across Linux and macOS targets.
 {
   description = "ars — local-first skill manager for AI coding agents";
 
@@ -33,13 +36,17 @@
             pname = "ars";
             inherit version;
             src = self;
+            # ars has zero external Go dependencies (standard library only).
             vendorHash = null;
             subPackages = [ "cmd/ars" ];
             ldflags = [
               "-s"
               "-w"
+              # Inject the flake version into internal/cli.Version at link time.
               "-X ars/internal/cli.Version=${version}"
             ];
+            # Override the default checkPhase so all internal packages are tested,
+            # not only subPackages (cmd/ars).
             checkPhase = ''
               runHook preCheck
               go test -v ./...
@@ -92,6 +99,7 @@
       checks = forAllSystems (
         { system, ... }:
         {
+          # Building the default package runs its checkPhase across all Go packages.
           build-and-test = self.packages.${system}.default;
         }
       );

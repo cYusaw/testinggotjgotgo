@@ -29,8 +29,9 @@ Local build, tooling, formatting, linting, testing, and verification workflows f
   - Nix: `nix-workflow`, `nix-language`
 - **Modern Go guidelines (`use-modern-go`):** Before editing Go files, consult `.agents/skills/use-modern-go` for version-specific Go idioms:
   ```sh
-  nix develop --command sh ".agents/skills/use-modern-go/scripts/run-tool.sh" list <file.go>
+  nix develop --command sh ".agents/skills/use-modern-go/scripts/run-tool.sh" list --file-path <file.go>
   ```
+- **No planning/doc references in code:** Never reference `spec/`, `specs/`, `docs/`, or `tasks/` anywhere in codebase source files, tests, or comments.
 
 ## 3. Build, Format, Lint & Verification Commands
 

@@ -162,18 +162,14 @@ func isASCIILetter(b byte) bool {
 }
 
 func validateTargetSegments(raw, normalized string) error {
-	first := true
-
 	for seg := range strings.SplitSeq(normalized, "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return fmt.Errorf("target path %q contains disallowed segment %q", raw, seg)
 		}
 
-		if first && seg == ".git" {
+		if strings.EqualFold(seg, ".git") {
 			return fmt.Errorf("target path %q must not target .git", raw)
 		}
-
-		first = false
 	}
 
 	return nil

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -118,5 +119,92 @@ func TestBackupEntryRoundTripAndUnknownKeys(t *testing.T) {
 
 	if _, err := LoadBackupEntry(filepath.Join(t.TempDir(), "missing.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected ErrNotExist for missing backup entry, got %v", err)
+	}
+}
+
+func TestLockFileAndBackupEntryValidationAndMigration(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	lockPath := filepath.Join(homeDir, "lock.json")
+
+	mustWriteFile(t, lockPath, `{"schemaVersion": 1, "skills": {"a": {"kind": "bogus"}}}`+"\n", 0o600)
+
+	if _, err := LoadLockFile(lockPath); !errors.Is(err, ErrCorruptJSON) {
+		t.Fatalf("LoadLockFile invalid kind err = %v, want ErrCorruptJSON", err)
+	}
+
+	// LockFile v0 -> v1 migration backup.
+	mustWriteFile(t, lockPath, `{"schemaVersion": 0, "skills": {}}`+"\n", 0o600)
+
+	lf, err := LoadLockFile(lockPath)
+	if err != nil {
+		t.Fatalf("LoadLockFile v0: %v", err)
+	}
+
+	if err := SaveLockFile(lockPath, lf); err != nil {
+		t.Fatalf("SaveLockFile v0->v1: %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(homeDir, "backups", "migrations"))
+	if err != nil || len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "lock-v0-") {
+		t.Fatalf("unexpected lock migration backups: %v (err=%v)", entries, err)
+	}
+}
+
+func TestBackupEntryValidationAndMigration(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	// BackupEntry validation.
+	invalidBackups := []struct {
+		name string
+		raw  string
+	}{
+		{name: "invalid reason", raw: `{"schemaVersion":1,"skill":"a","reason":"bogus","backedUpAt":"2026-12-17T10:00:00Z","entry":{"kind":"git"}}`},
+		{name: "missing skill", raw: `{"schemaVersion":1,"reason":"update","backedUpAt":"2026-12-17T10:00:00Z","entry":{"kind":"git"}}`},
+		{name: "missing backedUpAt", raw: `{"schemaVersion":1,"skill":"a","reason":"update","entry":{"kind":"git"}}`},
+		{name: "missing entry", raw: `{"schemaVersion":1,"skill":"a","reason":"update","backedUpAt":"2026-12-17T10:00:00Z"}`},
+	}
+
+	for _, tc := range invalidBackups {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			bp := filepath.Join(t.TempDir(), "lock-entry.json")
+			mustWriteFile(t, bp, tc.raw+"\n", 0o600)
+
+			if _, err := LoadBackupEntry(bp); !errors.Is(err, ErrCorruptJSON) {
+				t.Fatalf("LoadBackupEntry(%s) err = %v, want ErrCorruptJSON", tc.name, err)
+			}
+		})
+	}
+
+	// BackupEntry v0 -> v1 migration backup under <homeDir>/backups/migrations/.
+	bePath := filepath.Join(homeDir, "backups", "skills", "a-20261217T100000Z", "lock-entry.json")
+	if err := os.MkdirAll(filepath.Dir(bePath), 0o700); err != nil {
+		t.Fatalf("mkdir backup skill dir: %v", err)
+	}
+
+	mustWriteFile(
+		t,
+		bePath,
+		`{"schemaVersion":0,"skill":"a","reason":"update","backedUpAt":"2026-12-17T10:00:00Z","entry":{"kind":"git"}}`+"\n",
+		0o600,
+	)
+
+	be, err := LoadBackupEntry(bePath)
+	if err != nil {
+		t.Fatalf("LoadBackupEntry v0: %v", err)
+	}
+
+	if err := SaveBackupEntry(bePath, be); err != nil {
+		t.Fatalf("SaveBackupEntry v0->v1: %v", err)
+	}
+
+	migEntries, err := os.ReadDir(filepath.Join(homeDir, "backups", "migrations"))
+	if err != nil || len(migEntries) != 1 || !strings.HasPrefix(migEntries[0].Name(), "lock-entry-v0-") {
+		t.Fatalf("expected 1 lock-entry migration backup, got %v (err=%v)", migEntries, err)
 	}
 }

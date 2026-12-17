@@ -2,6 +2,8 @@ package schema
 
 import (
 	"encoding/json/jsontext"
+	"fmt"
+	"math"
 )
 
 // TokenBudgetConfig holds optional token-budget overrides in config.json.
@@ -123,7 +125,7 @@ func decodeConfigField(path, key string, raw jsontext.Value, cfg *Config) error 
 
 		cfg.Lint = lc
 	case profilesFieldKey:
-		profiles, err := decodeProfiles(path, raw)
+		profiles, err := decodeProfileSkillMap(path, profilesFieldKey, raw)
 		if err != nil {
 			return err
 		}
@@ -139,16 +141,35 @@ func decodeConfigField(path, key string, raw jsontext.Value, cfg *Config) error 
 func decodeConfigScalarField(path, key string, raw jsontext.Value, cfg *Config) error {
 	switch key {
 	case KeyDefaultTargets:
-		var targets []string
-		if err := unmarshalRawValue(path, key, raw, &targets); err != nil {
+		targets, err := unmarshalStringSlice(path, key, raw)
+		if err != nil {
 			return err
 		}
 
-		cfg.DefaultTargets = new(normalizeSortedUnique(targets))
+		if len(targets) == 0 {
+			return fmt.Errorf("%s: %w: %s must contain at least one target path", path, ErrCorruptJSON, key)
+		}
+
+		normalized, err := validateTargetPaths(targets)
+		if err != nil {
+			return fmt.Errorf("%s: %w: %s: %w", path, ErrCorruptJSON, key, err)
+		}
+
+		cfg.DefaultTargets = &normalized
 	case KeyIgnoreMode:
 		var mode string
 		if err := unmarshalRawValue(path, key, raw, &mode); err != nil {
 			return err
+		}
+
+		if !IsValidIgnoreMode(mode) {
+			return fmt.Errorf(
+				"%s: %w: %s %q must be one of exclude, gitignore, none",
+				path,
+				ErrCorruptJSON,
+				key,
+				mode,
+			)
 		}
 
 		cfg.IgnoreMode = &mode
@@ -174,8 +195,8 @@ func decodeTokenBudgetConfig(path string, raw jsontext.Value) (*TokenBudgetConfi
 
 	for key, val := range obj {
 		if key == "maxMetadataTokens" {
-			var n int
-			if err := unmarshalRawValue(path, KeyMaxMetadataTokens, val, &n); err != nil {
+			n, err := decodePositiveIntField(path, KeyMaxMetadataTokens, val)
+			if err != nil {
 				return nil, err
 			}
 
@@ -210,33 +231,38 @@ func decodeLintConfig(path string, raw jsontext.Value) (*LintConfig, error) {
 func decodeLintField(path, key string, val jsontext.Value, lc *LintConfig) error {
 	switch key {
 	case "maxDescriptionChars":
-		var n int
-		if err := unmarshalRawValue(path, KeyMaxDescriptionChars, val, &n); err != nil {
+		n, err := decodePositiveIntField(path, KeyMaxDescriptionChars, val)
+		if err != nil {
 			return err
 		}
 
 		lc.MaxDescriptionChars = &n
 	case "maxBodyLines":
-		var n int
-		if err := unmarshalRawValue(path, KeyMaxBodyLines, val, &n); err != nil {
+		n, err := decodePositiveIntField(path, KeyMaxBodyLines, val)
+		if err != nil {
 			return err
 		}
 
 		lc.MaxBodyLines = &n
 	case "overlapThreshold":
-		var f float64
-		if err := unmarshalRawValue(path, KeyOverlapThreshold, val, &f); err != nil {
+		f, err := decodeOverlapThresholdField(path, val)
+		if err != nil {
 			return err
 		}
 
 		lc.OverlapThreshold = &f
 	case "ignoreRules":
-		var rules []string
-		if err := unmarshalRawValue(path, KeyIgnoreRules, val, &rules); err != nil {
+		rules, err := unmarshalStringSlice(path, KeyIgnoreRules, val)
+		if err != nil {
 			return err
 		}
 
-		lc.IgnoreRules = new(normalizeSortedUnique(rules))
+		normalized, err := validateLintRuleIDs(rules)
+		if err != nil {
+			return fmt.Errorf("%s: %w: %s: %w", path, ErrCorruptJSON, KeyIgnoreRules, err)
+		}
+
+		lc.IgnoreRules = &normalized
 	default:
 		lc.extra[key] = val
 	}
@@ -244,18 +270,30 @@ func decodeLintField(path, key string, val jsontext.Value, lc *LintConfig) error
 	return nil
 }
 
-func decodeProfiles(path string, raw jsontext.Value) (map[string][]string, error) {
-	var rawProfiles map[string][]string
-	if err := unmarshalRawValue(path, profilesFieldKey, raw, &rawProfiles); err != nil {
-		return nil, err
+func decodePositiveIntField(path, key string, val jsontext.Value) (int, error) {
+	var n int
+	if err := unmarshalRawValue(path, key, val, &n); err != nil {
+		return 0, err
 	}
 
-	profiles := make(map[string][]string, len(rawProfiles))
-	for name, skills := range rawProfiles {
-		profiles[name] = normalizeSortedUnique(skills)
+	if n <= 0 {
+		return 0, fmt.Errorf("%s: %w: %s must be a positive integer", path, ErrCorruptJSON, key)
 	}
 
-	return profiles, nil
+	return n, nil
+}
+
+func decodeOverlapThresholdField(path string, val jsontext.Value) (float64, error) {
+	var f float64
+	if err := unmarshalRawValue(path, KeyOverlapThreshold, val, &f); err != nil {
+		return 0, err
+	}
+
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > 1 {
+		return 0, fmt.Errorf("%s: %w: %s must be in (0, 1]", path, ErrCorruptJSON, KeyOverlapThreshold)
+	}
+
+	return f, nil
 }
 
 // SaveConfig writes cfg atomically to path with mode 0600, preserving unknown

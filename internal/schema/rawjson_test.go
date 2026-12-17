@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -244,5 +245,96 @@ func TestLoadConfigRejectsNullTypedField(t *testing.T) {
 
 	if _, err := LoadConfig(cfgPath); !errors.Is(err, ErrCorruptJSON) {
 		t.Fatalf("LoadConfig with null ignoreMode err = %v, want ErrCorruptJSON", err)
+	}
+}
+
+func TestEncodeJSONObjectSortsNestedUnknownKeys(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	initial := `{"schemaVersion": 1, "future": {"z": 1, "a": [{"b": 2, "a": 1}]}}` + "\n"
+	mustWriteFile(t, cfgPath, initial, 0o600)
+
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	saved := mustReadFile(t, cfgPath)
+	idxA := strings.Index(saved, `"a":`)
+	idxZ := strings.Index(saved, `"z":`)
+
+	if idxA < 0 || idxZ < 0 || idxA > idxZ {
+		t.Fatalf("expected nested unknown keys sorted (a before z):\n%s", saved)
+	}
+}
+
+func TestGuardWriteVersionFailClosed(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+
+	if err := guardWriteVersion(filepath.Join(tmp, "neg.json"), -1); !errors.Is(err, ErrCorruptJSON) {
+		t.Fatalf("negative version err = %v, want ErrCorruptJSON", err)
+	}
+
+	corruptPath := filepath.Join(tmp, "corrupt.json")
+	mustWriteFile(t, corruptPath, "{broken", 0o600)
+
+	if err := guardWriteVersion(corruptPath, CurrentSchemaVersion); !errors.Is(err, ErrCorruptJSON) {
+		t.Fatalf("corrupt existing file err = %v, want ErrCorruptJSON", err)
+	}
+
+	target := filepath.Join(tmp, "real.json")
+	mustWriteFile(t, target, `{"schemaVersion": 1}`+"\n", 0o600)
+
+	linkPath := filepath.Join(tmp, "link.json")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := guardWriteVersion(linkPath, CurrentSchemaVersion); !errors.Is(err, ErrCorruptJSON) {
+		t.Fatalf("symlink existing file err = %v, want ErrCorruptJSON", err)
+	}
+}
+
+func TestBackupBeforeMigrationConcurrentSameSecondNoClobber(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	cfgPath := filepath.Join(homeDir, "config.json")
+	mustWriteFile(t, cfgPath, `{"schemaVersion": 0}`+"\n", 0o600)
+
+	now := time.Date(2026, 12, 17, 10, 15, 30, 0, time.UTC)
+
+	const workers = 6
+
+	paths := make([]string, workers)
+	errs := make([]error, workers)
+
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			paths[i], errs[i] = BackupBeforeMigration(homeDir, cfgPath, 0, "", now)
+		})
+	}
+
+	wg.Wait()
+
+	seen := make(map[string]struct{}, workers)
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v", i, errs[i])
+		}
+
+		if _, dup := seen[paths[i]]; dup {
+			t.Fatalf("duplicate backup path claimed concurrently: %q", paths[i])
+		}
+
+		seen[paths[i]] = struct{}{}
 	}
 }

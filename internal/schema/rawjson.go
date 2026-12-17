@@ -4,6 +4,7 @@ package schema
 
 import (
 	"ars/internal/fsx"
+	"ars/internal/naming"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -66,7 +67,7 @@ func (*UnsupportedVersionError) Unwrap() error {
 // using a non-colliding filename before an older schemaVersion is rewritten.
 // When projectRoot is non-empty, an 8-character lowercase hex SHA-256 prefix
 // of the canonical project root is prepended so multi-project migrations never
-// collide. Same-second collisions append -2, -3, ... before ".json".
+// collide. Same-second collisions atomically claim -2, -3, ... before ".json".
 func BackupBeforeMigration(
 	homeDir string,
 	filePath string,
@@ -99,36 +100,75 @@ func BackupBeforeMigration(
 		return "", fmt.Errorf("create migration backup directory %s: %w", backupDir, err)
 	}
 
-	backupPath, err := nextNonCollidingBackupPath(backupDir, base)
-	if err != nil {
-		return "", err
-	}
-
-	if err := fsx.WriteFileAtomic(backupPath, raw, libraryFileMode, false); err != nil {
-		return "", fmt.Errorf("write migration backup %s: %w", backupPath, err)
-	}
-
-	return backupPath, nil
+	return writeExclusiveBackup(backupDir, base, raw)
 }
 
-func nextNonCollidingBackupPath(backupDir, base string) (string, error) {
-	candidate := filepath.Join(backupDir, base+".json")
-	if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
-		return candidate, nil
-	} else if err != nil {
-		return "", fmt.Errorf("stat migration backup %s: %w", candidate, err)
+// writeExclusiveBackup writes raw to a same-directory temp file, fsyncs it,
+// and publishes it via os.Link to the first unoccupied candidate path so
+// concurrent migrations in the same second cannot clobber each other.
+func writeExclusiveBackup(backupDir, base string, raw []byte) (string, error) {
+	tmpFile, err := os.CreateTemp(backupDir, "."+base+".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp migration backup in %s: %w", backupDir, err)
 	}
 
-	for suffix := 2; suffix < 10000; suffix++ {
-		candidate = filepath.Join(backupDir, fmt.Sprintf("%s-%d.json", base, suffix))
-		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+	tmpPath := tmpFile.Name()
+	cleanup := true
+
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := writeAndSyncTemp(tmpFile, raw); err != nil {
+		return "", fmt.Errorf("write temp migration backup %s: %w", tmpPath, err)
+	}
+
+	for suffix := 1; suffix < 10000; suffix++ {
+		name := base + ".json"
+		if suffix > 1 {
+			name = fmt.Sprintf("%s-%d.json", base, suffix)
+		}
+
+		candidate := filepath.Join(backupDir, name)
+		if err := os.Link(tmpPath, candidate); err == nil {
+			cleanup = false
+			_ = os.Remove(tmpPath)
+
 			return candidate, nil
-		} else if err != nil {
-			return "", fmt.Errorf("stat migration backup %s: %w", candidate, err)
+		} else if !errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("publish migration backup %s: %w", candidate, err)
 		}
 	}
 
 	return "", fmt.Errorf("exhausted migration backup suffixes for %s", base)
+}
+
+func writeAndSyncTemp(f *os.File, data []byte) error {
+	if err := f.Chmod(libraryFileMode); err != nil {
+		_ = f.Close()
+
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+
+		return fmt.Errorf("write temp file: %w", err)
+	}
+
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+
+	return nil
 }
 
 func loadOptionalJSONDocument(path, label string) (map[string]jsontext.Value, int, bool, error) {
@@ -166,15 +206,6 @@ func saveLibraryJSONDocument(
 		return err
 	}
 
-	if *hasMigration && *migratedFrom < CurrentSchemaVersion {
-		if _, err := BackupBeforeMigration(filepath.Dir(path), path, *migratedFrom, "", time.Now()); err != nil {
-			return err
-		}
-
-		*hasMigration = false
-		*migratedFrom = 0
-	}
-
 	data, err := encodeJSONObject(obj)
 	if err != nil {
 		return err
@@ -184,9 +215,18 @@ func saveLibraryJSONDocument(
 		return fmt.Errorf("create directory for %s %s: %w", label, path, err)
 	}
 
+	if *hasMigration && *migratedFrom < CurrentSchemaVersion {
+		if _, err := BackupBeforeMigration(filepath.Dir(path), path, *migratedFrom, "", time.Now()); err != nil {
+			return err
+		}
+	}
+
 	if err := fsx.WriteFileAtomic(path, data, libraryFileMode, false); err != nil {
 		return fmt.Errorf("write %s %s: %w", label, path, err)
 	}
+
+	*hasMigration = false
+	*migratedFrom = 0
 
 	return nil
 }
@@ -233,11 +273,17 @@ func decodeJSONObject(path string, data []byte) (map[string]jsontext.Value, erro
 }
 
 func encodeJSONObject(obj map[string]jsontext.Value) ([]byte, error) {
-	if obj == nil {
-		obj = map[string]jsontext.Value{}
+	canonical := make(map[string]jsontext.Value, len(obj))
+	for k, v := range obj {
+		norm, err := canonicalizeRawValue(v)
+		if err != nil {
+			return nil, fmt.Errorf("canonicalize field %q: %w", k, err)
+		}
+
+		canonical[k] = norm
 	}
 
-	data, err := json.Marshal(obj, json.Deterministic(true), jsontext.WithIndent("  "))
+	data, err := json.Marshal(canonical, json.Deterministic(true), jsontext.WithIndent("  "))
 	if err != nil {
 		return nil, fmt.Errorf("encode JSON object: %w", err)
 	}
@@ -245,6 +291,65 @@ func encodeJSONObject(obj map[string]jsontext.Value) ([]byte, error) {
 	data = append(data, '\n')
 
 	return data, nil
+}
+
+func canonicalizeRawValue(raw jsontext.Value) (jsontext.Value, error) {
+	kind := raw.Kind()
+	if kind == '{' {
+		return canonicalizeRawObject(raw)
+	}
+
+	if kind == '[' {
+		return canonicalizeRawArray(raw)
+	}
+
+	return bytes.Clone(raw), nil
+}
+
+func canonicalizeRawObject(raw jsontext.Value) (jsontext.Value, error) {
+	var m map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("decode nested object: %w", err)
+	}
+
+	for k, v := range m {
+		norm, err := canonicalizeRawValue(v)
+		if err != nil {
+			return nil, err
+		}
+
+		m[k] = norm
+	}
+
+	data, err := json.Marshal(m, json.Deterministic(true))
+	if err != nil {
+		return nil, fmt.Errorf("encode nested object: %w", err)
+	}
+
+	return jsontext.Value(data), nil
+}
+
+func canonicalizeRawArray(raw jsontext.Value) (jsontext.Value, error) {
+	var arr []jsontext.Value
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return nil, fmt.Errorf("decode nested array: %w", err)
+	}
+
+	for i, elem := range arr {
+		norm, err := canonicalizeRawValue(elem)
+		if err != nil {
+			return nil, err
+		}
+
+		arr[i] = norm
+	}
+
+	data, err := json.Marshal(arr, json.Deterministic(true))
+	if err != nil {
+		return nil, fmt.Errorf("encode nested array: %w", err)
+	}
+
+	return jsontext.Value(data), nil
 }
 
 func marshalRawValue(v any) (jsontext.Value, error) {
@@ -270,6 +375,37 @@ func unmarshalRawValue(path, field string, raw jsontext.Value, dst any) error {
 	}
 
 	return nil
+}
+
+func unmarshalStringSlice(path, field string, raw jsontext.Value) ([]string, error) {
+	if isJSONNull(raw) {
+		return nil, fmt.Errorf("%s: %w: field %q must not be null", path, ErrCorruptJSON, field)
+	}
+
+	if raw.Kind() != '[' {
+		return nil, fmt.Errorf("%s: %w: field %q must be an array", path, ErrCorruptJSON, field)
+	}
+
+	var elems []jsontext.Value
+	if err := json.Unmarshal(raw, &elems); err != nil {
+		return nil, fmt.Errorf("%s: %w: field %q: %w", path, ErrCorruptJSON, field, err)
+	}
+
+	out := make([]string, 0, len(elems))
+	for i, elem := range elems {
+		if isJSONNull(elem) || elem.Kind() != '"' {
+			return nil, fmt.Errorf("%s: %w: field %q[%d] must be a string", path, ErrCorruptJSON, field, i)
+		}
+
+		var s string
+		if err := json.Unmarshal(elem, &s); err != nil {
+			return nil, fmt.Errorf("%s: %w: field %q[%d]: %w", path, ErrCorruptJSON, field, i, err)
+		}
+
+		out = append(out, s)
+	}
+
+	return out, nil
 }
 
 func checkSchemaVersion(path string, obj map[string]jsontext.Value) (int, error) {
@@ -303,6 +439,10 @@ func checkSchemaVersion(path string, obj map[string]jsontext.Value) (int, error)
 }
 
 func guardWriteVersion(path string, version int) error {
+	if version < 0 {
+		return fmt.Errorf("%s: %w: negative %q %d", path, ErrCorruptJSON, schemaVersionKey, version)
+	}
+
 	if version > CurrentSchemaVersion {
 		return &UnsupportedVersionError{
 			Path:         path,
@@ -311,19 +451,31 @@ func guardWriteVersion(path string, version int) error {
 		}
 	}
 
-	existing, err := os.ReadFile(path) //nolint:gosec // path is a validated library or project JSON path
+	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 
+		return fmt.Errorf("stat %s before write: %w", path, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s: %w: refusing to overwrite non-regular file", path, ErrCorruptJSON)
+	}
+
+	existing, err := os.ReadFile(path) //nolint:gosec // path is a validated regular library or project JSON path
+	if err != nil {
 		return fmt.Errorf("read %s before write: %w", path, err)
 	}
 
-	if obj, decodeErr := decodeJSONObject(path, existing); decodeErr == nil {
-		if _, verErr := checkSchemaVersion(path, obj); errors.Is(verErr, ErrUnsupportedSchemaVersion) {
-			return verErr
-		}
+	obj, err := decodeJSONObject(path, existing)
+	if err != nil {
+		return err
+	}
+
+	if _, err := checkSchemaVersion(path, obj); err != nil {
+		return err
 	}
 
 	return nil
@@ -381,6 +533,35 @@ func encodeEntryMap[V any](
 		}
 
 		out[key] = entryObj
+	}
+
+	return out, nil
+}
+
+func decodeProfileSkillMap(path, field string, raw jsontext.Value) (map[string][]string, error) {
+	obj, err := decodeJSONObject(path+" ("+field+")", raw)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[string][]string, len(obj))
+	for name, val := range obj {
+		if err := naming.ValidateProfileName(name); err != nil {
+			return nil, fmt.Errorf("%s: %w: %s.%s: %w", path, ErrCorruptJSON, field, name, err)
+		}
+
+		skills, err := unmarshalStringSlice(path, field+"."+name, val)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, skill := range skills {
+			if err := naming.ValidateSkillName(skill); err != nil {
+				return nil, fmt.Errorf("%s: %w: %s.%s: %w", path, ErrCorruptJSON, field, name, err)
+			}
+		}
+
+		out[name] = normalizeSortedUnique(skills)
 	}
 
 	return out, nil

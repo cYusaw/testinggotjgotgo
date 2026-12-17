@@ -159,3 +159,81 @@ func TestConfigMigratesOlderVersionWithBackup(t *testing.T) {
 		t.Fatalf("unexpected reloaded config: %+v", reloaded)
 	}
 }
+
+func TestLoadConfigValidatesHandEditedFields(t *testing.T) {
+	t.Parallel()
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty defaultTargets", raw: `{"schemaVersion": 1, "defaultTargets": []}`},
+		{name: "null in defaultTargets", raw: `{"schemaVersion": 1, "defaultTargets": [".agents/skills", null]}`},
+		{name: "traversal defaultTargets", raw: `{"schemaVersion": 1, "defaultTargets": ["../evil"]}`},
+		{name: "bad ignoreMode", raw: `{"schemaVersion": 1, "ignoreMode": "bogus"}`},
+		{name: "non-positive maxMetadataTokens", raw: `{"schemaVersion": 1, "tokenBudget": {"maxMetadataTokens": 0}}`},
+		{name: "non-positive maxDescriptionChars", raw: `{"schemaVersion": 1, "lint": {"maxDescriptionChars": -5}}`},
+		{name: "non-positive maxBodyLines", raw: `{"schemaVersion": 1, "lint": {"maxBodyLines": 0}}`},
+		{name: "out of range overlapThreshold", raw: `{"schemaVersion": 1, "lint": {"overlapThreshold": 1.5}}`},
+		{name: "unknown lint rule", raw: `{"schemaVersion": 1, "lint": {"ignoreRules": ["not-a-rule"]}}`},
+		{name: "null in ignoreRules", raw: `{"schemaVersion": 1, "lint": {"ignoreRules": [null]}}`},
+		{name: "bad profile name", raw: `{"schemaVersion": 1, "profiles": {"Bad_Name": ["alpha"]}}`},
+		{name: "null profile value", raw: `{"schemaVersion": 1, "profiles": {"go-dev": null}}`},
+		{name: "bad skill in profile", raw: `{"schemaVersion": 1, "profiles": {"go-dev": ["Bad_Skill"]}}`},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfgPath := filepath.Join(t.TempDir(), "config.json")
+			mustWriteFile(t, cfgPath, tc.raw+"\n", 0o600)
+
+			if _, err := LoadConfig(cfgPath); !errors.Is(err, ErrCorruptJSON) {
+				t.Fatalf("LoadConfig(%s) err = %v, want ErrCorruptJSON", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestLoadConfigNormalizesAndRoundTripsAllFields(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+  "schemaVersion": 1,
+  "defaultTargets": ["./.cursor/skills/", ".agents/skills"],
+  "ignoreMode": "gitignore",
+  "editor": "nvim",
+  "tokenBudget": {"maxMetadataTokens": 3000},
+  "lint": {
+    "maxDescriptionChars": 800,
+    "maxBodyLines": 350,
+    "overlapThreshold": 0.75,
+    "ignoreRules": ["body-too-long", "description-length"]
+  },
+  "profiles": {"go-dev": ["zeta", "alpha"]}
+}` + "\n"
+	mustWriteFile(t, cfgPath, raw, 0o600)
+
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig full: %v", err)
+	}
+
+	if cfg.DefaultTargets == nil || len(*cfg.DefaultTargets) != 2 || (*cfg.DefaultTargets)[1] != testTargetCursor {
+		t.Fatalf("normalized DefaultTargets = %v", cfg.DefaultTargets)
+	}
+
+	if cfg.Lint == nil || *cfg.Lint.MaxDescriptionChars != 800 || *cfg.Lint.OverlapThreshold != 0.75 {
+		t.Fatalf("unexpected Lint config: %+v", cfg.Lint)
+	}
+
+	if len(cfg.Profiles["go-dev"]) != 2 || cfg.Profiles["go-dev"][0] != "alpha" {
+		t.Fatalf("unexpected Profiles: %+v", cfg.Profiles)
+	}
+
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveConfig full: %v", err)
+	}
+}

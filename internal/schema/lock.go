@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // SkillKind identifies how a skill in lock.json is managed.
@@ -19,6 +20,16 @@ const (
 	KindAuthored SkillKind = "authored"
 	KindLinked   SkillKind = "linked"
 )
+
+// IsValidSkillKind reports whether kind is one of git, local, authored, or linked.
+func IsValidSkillKind(kind SkillKind) bool {
+	switch kind {
+	case KindGit, KindLocal, KindAuthored, KindLinked:
+		return true
+	default:
+		return false
+	}
+}
 
 // BackupReason identifies why a skill backup was created.
 type BackupReason string
@@ -34,6 +45,24 @@ const (
 	ReasonRemoveEdited  BackupReason = "remove-edited"
 	ReasonPreRestore    BackupReason = "pre-restore"
 )
+
+// IsValidBackupReason reports whether reason is one of the 8 supported backup
+// reason values.
+func IsValidBackupReason(reason BackupReason) bool {
+	switch reason {
+	case ReasonUpdate,
+		ReasonUpdateForce,
+		ReasonAddForce,
+		ReasonLinkReplace,
+		ReasonImportReplace,
+		ReasonRemove,
+		ReasonRemoveEdited,
+		ReasonPreRestore:
+		return true
+	default:
+		return false
+	}
+}
 
 // LockEntry describes a single skill entry in ~/.ars/lock.json or inside a
 // backup lock-entry.json, preserving unknown nested fields.
@@ -72,7 +101,9 @@ type BackupEntry struct {
 	BackedUpAt    string
 	Entry         LockEntry
 
-	extra map[string]jsontext.Value
+	extra        map[string]jsontext.Value
+	hasMigration bool
+	migratedFrom int
 }
 
 // NewLockFile returns an empty v1 LockFile.
@@ -164,7 +195,8 @@ func LoadBackupEntry(path string) (*BackupEntry, error) {
 		return nil, err
 	}
 
-	if _, err := checkSchemaVersion(path, obj); err != nil {
+	version, err := checkSchemaVersion(path, obj)
+	if err != nil {
 		return nil, err
 	}
 
@@ -173,13 +205,42 @@ func LoadBackupEntry(path string) (*BackupEntry, error) {
 		extra:         map[string]jsontext.Value{},
 	}
 
+	if version < CurrentSchemaVersion {
+		be.hasMigration = true
+		be.migratedFrom = version
+	}
+
 	for key, raw := range obj {
 		if err := decodeBackupEntryField(path, key, raw, be); err != nil {
 			return nil, err
 		}
 	}
 
+	if err := validateBackupEntry(path, be); err != nil {
+		return nil, err
+	}
+
 	return be, nil
+}
+
+func validateBackupEntry(path string, be *BackupEntry) error {
+	if be.Skill == "" {
+		return fmt.Errorf("%s: %w: missing required field \"skill\"", path, ErrCorruptJSON)
+	}
+
+	if !IsValidBackupReason(be.Reason) {
+		return fmt.Errorf("%s: %w: invalid backup reason %q", path, ErrCorruptJSON, be.Reason)
+	}
+
+	if be.BackedUpAt == "" {
+		return fmt.Errorf("%s: %w: missing required field \"backedUpAt\"", path, ErrCorruptJSON)
+	}
+
+	if !IsValidSkillKind(be.Entry.Kind) {
+		return fmt.Errorf("%s: %w: invalid backup entry kind %q", path, ErrCorruptJSON, be.Entry.Kind)
+	}
+
+	return nil
 }
 
 func decodeBackupEntryField(path, key string, raw jsontext.Value, be *BackupEntry) error {
@@ -216,33 +277,11 @@ func SaveBackupEntry(path string, be *BackupEntry) error {
 		return err
 	}
 
-	obj := cloneExtraMap(be.extra)
-	if err := setRawField(obj, schemaVersionKey, CurrentSchemaVersion); err != nil {
+	if err := validateBackupEntry(path, be); err != nil {
 		return err
 	}
 
-	if err := setRawField(obj, "skill", be.Skill); err != nil {
-		return err
-	}
-
-	if err := setRawField(obj, "reason", be.Reason); err != nil {
-		return err
-	}
-
-	if err := setRawField(obj, "backedUpAt", be.BackedUpAt); err != nil {
-		return err
-	}
-
-	entryObj, err := encodeLockEntry(be.Entry)
-	if err != nil {
-		return fmt.Errorf("encode backup entry: %w", err)
-	}
-
-	if err := setRawField(obj, "entry", entryObj); err != nil {
-		return err
-	}
-
-	data, err := encodeJSONObject(obj)
+	data, err := encodeBackupEntryBytes(be)
 	if err != nil {
 		return err
 	}
@@ -251,11 +290,66 @@ func SaveBackupEntry(path string, be *BackupEntry) error {
 		return fmt.Errorf("create directory for backup entry %s: %w", path, err)
 	}
 
+	if be.hasMigration && be.migratedFrom < CurrentSchemaVersion {
+		if _, err := BackupBeforeMigration(
+			backupEntryHomeDir(path),
+			path,
+			be.migratedFrom,
+			"",
+			time.Now(),
+		); err != nil {
+			return err
+		}
+	}
+
 	if err := fsx.WriteFileAtomic(path, data, libraryFileMode, false); err != nil {
 		return fmt.Errorf("write backup entry %s: %w", path, err)
 	}
 
+	be.hasMigration = false
+	be.migratedFrom = 0
+
 	return nil
+}
+
+func encodeBackupEntryBytes(be *BackupEntry) ([]byte, error) {
+	obj := cloneExtraMap(be.extra)
+	if err := setRawField(obj, schemaVersionKey, CurrentSchemaVersion); err != nil {
+		return nil, err
+	}
+
+	if err := setRawField(obj, "skill", be.Skill); err != nil {
+		return nil, err
+	}
+
+	if err := setRawField(obj, "reason", be.Reason); err != nil {
+		return nil, err
+	}
+
+	if err := setRawField(obj, "backedUpAt", be.BackedUpAt); err != nil {
+		return nil, err
+	}
+
+	entryObj, err := encodeLockEntry(be.Entry)
+	if err != nil {
+		return nil, fmt.Errorf("encode backup entry: %w", err)
+	}
+
+	if err := setRawField(obj, "entry", entryObj); err != nil {
+		return nil, err
+	}
+
+	return encodeJSONObject(obj)
+}
+
+func backupEntryHomeDir(path string) string {
+	// Standard layout: <homeDir>/backups/skills/<skill>-<ts>/lock-entry.json.
+	backupsDir := filepath.Dir(filepath.Dir(filepath.Dir(path)))
+	if filepath.Base(backupsDir) == "backups" {
+		return filepath.Dir(backupsDir)
+	}
+
+	return filepath.Dir(path)
 }
 
 func decodeLockSkills(path string, raw jsontext.Value) (map[string]LockEntry, error) {
@@ -289,6 +383,10 @@ func decodeLockEntry(path string, raw jsontext.Value) (LockEntry, error) {
 		if err := decodeLockEntryField(path, key, val, &entry); err != nil {
 			return LockEntry{}, err
 		}
+	}
+
+	if !IsValidSkillKind(entry.Kind) {
+		return LockEntry{}, fmt.Errorf("%s: %w: invalid skill kind %q", path, ErrCorruptJSON, entry.Kind)
 	}
 
 	return entry, nil
@@ -328,6 +426,10 @@ func decodeLockEntryField(path, key string, val jsontext.Value, entry *LockEntry
 }
 
 func encodeLockEntry(entry LockEntry) (map[string]jsontext.Value, error) {
+	if !IsValidSkillKind(entry.Kind) {
+		return nil, fmt.Errorf("%w: invalid skill kind %q", ErrCorruptJSON, entry.Kind)
+	}
+
 	obj := cloneExtraMap(entry.extra)
 
 	strFields := []struct {

@@ -9,6 +9,8 @@ import (
 	"testing"
 )
 
+const testRepoURL = "https://github.com/acme/repo.git"
+
 func TestManifestDualFormatSourcesAndPreservation(t *testing.T) {
 	t.Parallel()
 
@@ -57,7 +59,7 @@ func TestManifestDualFormatSourcesAndPreservation(t *testing.T) {
 	}
 
 	root := m.Sources["shorthand-root"]
-	if root.Source != "https://github.com/acme/repo.git" || root.Subpath != "" || root.Ref != "" {
+	if root.Source != testRepoURL || root.Subpath != "" || root.Ref != "" {
 		t.Fatalf("unexpected shorthand-root: %+v", root)
 	}
 
@@ -186,5 +188,93 @@ func TestSaveManifestNewFileDefaultModeAndMigration(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(homeDir, "backups", "migrations"))
 	if err != nil || len(entries) != 1 || !strings.Contains(entries[0].Name(), "-ars-v0-") {
 		t.Fatalf("unexpected manifest migration backups: %v (err=%v)", entries, err)
+	}
+}
+
+func TestManifestHardenedURLAndIdentifierValidation(t *testing.T) {
+	t.Parallel()
+
+	badSources := []struct {
+		name  string
+		entry SourceEntry
+	}{
+		{name: "https embedded creds", entry: SourceEntry{Source: "https://" + "u:p@github.com/acme/repo.git"}},
+		{name: "ssh embedded password", entry: SourceEntry{Source: "ssh://" + "git:p@github.com/acme/repo.git"}},
+		{name: "https empty port", entry: SourceEntry{Source: "https://github.com:/acme/repo.git"}},
+		{name: "https invalid port", entry: SourceEntry{Source: "https://github.com:99999/acme/repo.git"}},
+		{name: "https query", entry: SourceEntry{Source: "https://github.com/acme/repo.git?foo=bar"}},
+		{name: "https fragment", entry: SourceEntry{Source: "https://github.com/acme/repo.git#frag"}},
+		{name: "https encoded CRLF", entry: SourceEntry{Source: "https://github.com/acme/repo%0d%0a.git"}},
+		{name: "https traversal", entry: SourceEntry{Source: "https://github.com/acme/../secret.git"}},
+		{name: "https slash only", entry: SourceEntry{Source: "https://github.com///"}},
+		{name: "scp bracketed ipv6", entry: SourceEntry{Source: "git@[::1]:acme/repo.git"}},
+		{name: "scp leading dash path", entry: SourceEntry{Source: "git@github.com:-repo.git"}},
+		{name: "scp ext path", entry: SourceEntry{Source: "git@github.com:ext::evil"}},
+		{name: "shorthand dotgit repo", entry: SourceEntry{Source: "acme/.git.git"}},
+		{name: "ref double dot", entry: SourceEntry{Source: testRepoURL, Ref: "a..b"}},
+		{name: "ref reflog", entry: SourceEntry{Source: testRepoURL, Ref: "HEAD@{1}"}},
+		{name: "ref tilde", entry: SourceEntry{Source: testRepoURL, Ref: "main~1"}},
+	}
+
+	for _, tc := range badSources {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := NormalizeSourceEntry(tc.entry); !errors.Is(err, ErrInvalidSource) {
+				t.Fatalf("NormalizeSourceEntry(%+v) err = %v, want ErrInvalidSource", tc.entry, err)
+			}
+		})
+	}
+
+	// Shorthand with multiple trailing slashes and ref containing '@'.
+	parsed, err := ParseSourceShorthand("acme/skills//")
+	if err != nil || parsed.Source != "https://github.com/acme/skills.git" || parsed.Subpath != "" {
+		t.Fatalf("ParseSourceShorthand(acme/skills//) = (%+v, %v)", parsed, err)
+	}
+
+	withAtRef, err := ParseSourceShorthand("acme/skills/sub@feat/a@b")
+	if err != nil || withAtRef.Subpath != "sub" || withAtRef.Ref != "feat/a@b" {
+		t.Fatalf("ParseSourceShorthand(ref with @) = (%+v, %v)", withAtRef, err)
+	}
+
+	// LoadManifest rejects invalid ignoreMode, invalid identifiers, and null elements.
+	badManifests := []struct {
+		name string
+		raw  string
+	}{
+		{name: "bad ignoreMode", raw: `{"schemaVersion": 1, "ignoreMode": "bogus"}`},
+		{name: "bad profile name", raw: `{"schemaVersion": 1, "profiles": ["Bad_Profile"]}`},
+		{name: "bad enabled skill", raw: `{"schemaVersion": 1, "enabled": ["Bad_Skill"]}`},
+		{name: "null in targets", raw: `{"schemaVersion": 1, "targets": [null]}`},
+		{name: "bad source key", raw: `{"schemaVersion": 1, "sources": {"Bad_Skill": "acme/repo"}}`},
+		{name: "null snapshot", raw: `{"schemaVersion": 1, "profileSnapshots": {"go-dev": null}}`},
+	}
+
+	for _, tc := range badManifests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mp := filepath.Join(t.TempDir(), "ars.json")
+			mustWriteFile(t, mp, tc.raw+"\n", 0o600)
+
+			if _, err := LoadManifest(mp); !errors.Is(err, ErrCorruptJSON) {
+				t.Fatalf("LoadManifest(%s) err = %v, want ErrCorruptJSON", tc.name, err)
+			}
+		})
+	}
+
+	// SaveManifest rejects invalid targets and ignoreMode before touching disk.
+	m := NewManifest()
+	m.Targets = []string{"../escape"}
+
+	if err := SaveManifest(filepath.Join(t.TempDir(), "ars.json"), t.TempDir(), m); err == nil {
+		t.Fatal("expected SaveManifest with traversal target to fail")
+	}
+
+	m2 := NewManifest()
+	m2.IgnoreMode = new("bogus")
+
+	if err := SaveManifest(filepath.Join(t.TempDir(), "ars.json"), t.TempDir(), m2); err == nil {
+		t.Fatal("expected SaveManifest with invalid ignoreMode to fail")
 	}
 }

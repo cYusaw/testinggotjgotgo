@@ -1,7 +1,9 @@
 package schema
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,4 +52,26 @@ func TestProjectsFileRoundTripAndUnknownKeys(t *testing.T) {
 
 	assertContainsAll(t, mustReadFile(t, projPath), `"futureTop": 123`, `"futureProjKey": "kept"`)
 	assertFileMode(t, projPath, 0o600)
+}
+
+func TestProjectsFileMigratesOlderVersionWithBackup(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projPath := filepath.Join(homeDir, "projects.json")
+	mustWriteFile(t, projPath, `{"schemaVersion": 0, "projects": {}}`+"\n", 0o600)
+
+	pf, err := LoadProjectsFile(projPath)
+	if err != nil {
+		t.Fatalf("LoadProjectsFile v0: %v", err)
+	}
+
+	if err := SaveProjectsFile(projPath, pf); err != nil {
+		t.Fatalf("SaveProjectsFile v0->v1: %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(homeDir, "backups", "migrations"))
+	if err != nil || len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "projects-v0-") {
+		t.Fatalf("unexpected projects migration backups: %v (err=%v)", entries, err)
+	}
 }

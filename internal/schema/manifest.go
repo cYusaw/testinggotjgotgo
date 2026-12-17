@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -100,21 +101,16 @@ func decodeManifestField(path, key string, raw jsontext.Value, m *Manifest) erro
 	switch key {
 	case schemaVersionKey:
 		return nil
-	case "ignoreMode":
-		var mode string
-		if err := unmarshalRawValue(path, key, raw, &mode); err != nil {
-			return err
-		}
-
-		m.IgnoreMode = &mode
+	case KeyIgnoreMode:
+		return decodeManifestIgnoreMode(path, raw, &m.IgnoreMode)
 	case "targets":
 		return decodeManifestTargets(path, raw, &m.Targets)
 	case profilesFieldKey:
-		return decodeManifestStringSlice(path, key, raw, &m.Profiles)
+		return decodeValidatedIdentifierSlice(path, key, raw, naming.ValidateProfileName, &m.Profiles)
 	case "enabled":
-		return decodeManifestStringSlice(path, key, raw, &m.Enabled)
+		return decodeValidatedIdentifierSlice(path, key, raw, naming.ValidateSkillName, &m.Enabled)
 	case "disabled":
-		return decodeManifestStringSlice(path, key, raw, &m.Disabled)
+		return decodeValidatedIdentifierSlice(path, key, raw, naming.ValidateSkillName, &m.Disabled)
 	case "sources":
 		sources, err := decodeManifestSources(path, raw)
 		if err != nil {
@@ -123,7 +119,7 @@ func decodeManifestField(path, key string, raw jsontext.Value, m *Manifest) erro
 
 		m.Sources = sources
 	case "profileSnapshots":
-		snapshots, err := decodeProfileSnapshots(path, raw)
+		snapshots, err := decodeProfileSkillMap(path, "profileSnapshots", raw)
 		if err != nil {
 			return err
 		}
@@ -136,9 +132,30 @@ func decodeManifestField(path, key string, raw jsontext.Value, m *Manifest) erro
 	return nil
 }
 
+func decodeManifestIgnoreMode(path string, raw jsontext.Value, dst **string) error {
+	var mode string
+	if err := unmarshalRawValue(path, KeyIgnoreMode, raw, &mode); err != nil {
+		return err
+	}
+
+	if !IsValidIgnoreMode(mode) {
+		return fmt.Errorf(
+			"%s: %w: %s %q must be one of exclude, gitignore, none",
+			path,
+			ErrCorruptJSON,
+			KeyIgnoreMode,
+			mode,
+		)
+	}
+
+	*dst = &mode
+
+	return nil
+}
+
 func decodeManifestTargets(path string, raw jsontext.Value, dst *[]string) error {
-	var items []string
-	if err := unmarshalRawValue(path, "targets", raw, &items); err != nil {
+	items, err := unmarshalStringSlice(path, "targets", raw)
+	if err != nil {
 		return err
 	}
 
@@ -152,29 +169,27 @@ func decodeManifestTargets(path string, raw jsontext.Value, dst *[]string) error
 	return nil
 }
 
-func decodeManifestStringSlice(path, key string, raw jsontext.Value, dst *[]string) error {
-	var items []string
-	if err := unmarshalRawValue(path, key, raw, &items); err != nil {
+func decodeValidatedIdentifierSlice(
+	path string,
+	key string,
+	raw jsontext.Value,
+	validate func(string) error,
+	dst *[]string,
+) error {
+	items, err := unmarshalStringSlice(path, key, raw)
+	if err != nil {
 		return err
+	}
+
+	for _, item := range items {
+		if err := validate(item); err != nil {
+			return fmt.Errorf("%s: %w: %s: %w", path, ErrCorruptJSON, key, err)
+		}
 	}
 
 	*dst = normalizeSortedUnique(items)
 
 	return nil
-}
-
-func decodeProfileSnapshots(path string, raw jsontext.Value) (map[string][]string, error) {
-	var rawMap map[string][]string
-	if err := unmarshalRawValue(path, "profileSnapshots", raw, &rawMap); err != nil {
-		return nil, err
-	}
-
-	out := make(map[string][]string, len(rawMap))
-	for name, skills := range rawMap {
-		out[name] = normalizeSortedUnique(skills)
-	}
-
-	return out, nil
 }
 
 func decodeManifestSources(path string, raw jsontext.Value) (map[string]SourceEntry, error) {
@@ -185,6 +200,10 @@ func decodeManifestSources(path string, raw jsontext.Value) (map[string]SourceEn
 
 	sources := make(map[string]SourceEntry, len(obj))
 	for skill, val := range obj {
+		if err := naming.ValidateSkillName(skill); err != nil {
+			return nil, fmt.Errorf("%s: %w: sources.%s: %w", path, ErrCorruptJSON, skill, err)
+		}
+
 		entry, err := decodeSourceEntry(path, skill, val)
 		if err != nil {
 			return nil, err
@@ -268,7 +287,7 @@ func splitShorthandRef(raw string) (string, string, error) {
 		return "", "", fmt.Errorf("%w: invalid source %q", ErrInvalidSource, raw)
 	}
 
-	body, ref, hasAt := strings.CutLast(raw, "@")
+	body, ref, hasAt := strings.Cut(raw, "@")
 	if hasAt && ref == "" {
 		return "", "", fmt.Errorf("%w: empty ref after '@' in %q", ErrInvalidSource, raw)
 	}
@@ -285,7 +304,7 @@ func splitShorthandRef(raw string) (string, string, error) {
 		)
 	}
 
-	return strings.TrimSuffix(body, "/"), ref, nil
+	return strings.TrimRight(body, "/"), ref, nil
 }
 
 // ParseSourceShorthand parses a GitHub shorthand string of the form
@@ -312,6 +331,10 @@ func ParseSourceShorthand(raw string) (SourceEntry, error) {
 	}
 
 	repo = strings.TrimSuffix(repo, ".git")
+	if strings.EqualFold(repo, ".git") {
+		return SourceEntry{}, fmt.Errorf("%w: invalid repo %q", ErrInvalidSource, repo)
+	}
+
 	if err := validateGitHubSegment("repo", repo); err != nil {
 		return SourceEntry{}, err
 	}
@@ -439,16 +462,76 @@ func validateParsedURL(raw string) error {
 		return fmt.Errorf("%w: parse URL %q: %w", ErrInvalidSource, raw, err)
 	}
 
-	if u.User != nil && strings.HasPrefix(u.User.Username(), "-") {
-		return fmt.Errorf("%w: username must not start with '-' in %q", ErrInvalidSource, raw)
+	if err := validateURLUser(raw, u); err != nil {
+		return err
 	}
 
+	if err := validateURLHostAndPort(raw, u); err != nil {
+		return err
+	}
+
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%w: URL must not include query or fragment in %q", ErrInvalidSource, raw)
+	}
+
+	if err := validateURLPath(raw, u.Path); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func validateURLUser(raw string, u *url.URL) error {
+	if u.User == nil {
+		return nil
+	}
+
+	if strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("%w: embedded credentials are not allowed in %q", ErrInvalidSource, raw)
+	}
+
+	if _, hasPass := u.User.Password(); hasPass {
+		return fmt.Errorf("%w: embedded password is not allowed in %q", ErrInvalidSource, raw)
+	}
+
+	user := u.User.Username()
+	if user == "" || strings.HasPrefix(user, "-") || containsControlOrSpace(user) {
+		return fmt.Errorf("%w: invalid username in %q", ErrInvalidSource, raw)
+	}
+
+	return nil
+}
+
+func validateURLHostAndPort(raw string, u *url.URL) error {
 	host := u.Hostname()
 	if host == "" || strings.HasPrefix(host, "-") || containsControlOrSpace(host) {
 		return fmt.Errorf("%w: invalid hostname in %q", ErrInvalidSource, raw)
 	}
 
-	if u.Path == "" || u.Path == "/" {
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%w: empty port in %q", ErrInvalidSource, raw)
+	}
+
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("%w: invalid port %q in %q", ErrInvalidSource, port, raw)
+		}
+	}
+
+	return nil
+}
+
+func validateURLPath(raw, urlPath string) error {
+	if containsControlOrSpace(urlPath) {
+		return fmt.Errorf("%w: URL path contains control characters in %q", ErrInvalidSource, raw)
+	}
+
+	if hasParentTraversal(urlPath) {
+		return fmt.Errorf("%w: URL path must not contain '..' in %q", ErrInvalidSource, raw)
+	}
+
+	if strings.Trim(urlPath, "/.") == "" {
 		return fmt.Errorf("%w: missing repository path in %q", ErrInvalidSource, raw)
 	}
 
@@ -461,17 +544,33 @@ func validateSCPURL(raw string) error {
 	}
 
 	rest := strings.TrimPrefix(raw, "git@")
+	if strings.HasPrefix(rest, "[") {
+		return fmt.Errorf("%w: bracketed host requires ssh:// scheme in %q", ErrInvalidSource, raw)
+	}
 
 	host, repoPath, ok := strings.Cut(rest, ":")
-	if !ok || host == "" || strings.HasPrefix(host, "-") || strings.ContainsAny(host, `/\@`) {
+	if !ok || host == "" || strings.HasPrefix(host, "-") || strings.ContainsAny(host, `/\@[]`) {
 		return fmt.Errorf("%w: invalid git@host:path source %q", ErrInvalidSource, raw)
 	}
 
-	if repoPath == "" || repoPath == "/" || hasParentTraversal(repoPath) {
+	if isInvalidSCPRepoPath(repoPath) {
 		return fmt.Errorf("%w: invalid repository path in %q", ErrInvalidSource, raw)
 	}
 
 	return nil
+}
+
+func isInvalidSCPRepoPath(repoPath string) bool {
+	if repoPath == "" || strings.HasPrefix(repoPath, "-") {
+		return true
+	}
+
+	lower := strings.ToLower(repoPath)
+	if strings.HasPrefix(lower, "ext::") || strings.Contains(repoPath, "://") {
+		return true
+	}
+
+	return hasParentTraversal(repoPath) || strings.Trim(repoPath, "/.") == ""
 }
 
 func hasParentTraversal(p string) bool {
@@ -507,7 +606,11 @@ func validateSourceRef(ref string) error {
 		return nil
 	}
 
-	if strings.HasPrefix(ref, "-") || containsControlOrSpace(ref) {
+	if strings.HasPrefix(ref, "-") ||
+		containsControlOrSpace(ref) ||
+		strings.Contains(ref, "..") ||
+		strings.Contains(ref, "@{") ||
+		strings.ContainsAny(ref, `~^:\?*[]`) {
 		return fmt.Errorf("%w: invalid ref %q", ErrInvalidSource, ref)
 	}
 
@@ -538,16 +641,6 @@ func SaveManifest(path, homeDir string, m *Manifest) error {
 		return err
 	}
 
-	if m.hasMigration && m.migratedFrom < CurrentSchemaVersion {
-		projectRoot := filepath.Dir(path)
-		if _, err := BackupBeforeMigration(homeDir, path, m.migratedFrom, projectRoot, time.Now()); err != nil {
-			return err
-		}
-
-		m.hasMigration = false
-		m.migratedFrom = 0
-	}
-
 	obj, err := encodeManifestMap(m)
 	if err != nil {
 		return err
@@ -558,9 +651,19 @@ func SaveManifest(path, homeDir string, m *Manifest) error {
 		return err
 	}
 
+	if m.hasMigration && m.migratedFrom < CurrentSchemaVersion {
+		projectRoot := filepath.Dir(path)
+		if _, err := BackupBeforeMigration(homeDir, path, m.migratedFrom, projectRoot, time.Now()); err != nil {
+			return err
+		}
+	}
+
 	if err := fsx.WriteFileAtomic(path, data, manifestFileMode, true); err != nil {
 		return fmt.Errorf("write manifest %s: %w", path, err)
 	}
+
+	m.hasMigration = false
+	m.migratedFrom = 0
 
 	return nil
 }
@@ -573,16 +676,25 @@ func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 	}
 
 	if m.IgnoreMode != nil {
-		if err := setRawField(obj, "ignoreMode", *m.IgnoreMode); err != nil {
+		if !IsValidIgnoreMode(*m.IgnoreMode) {
+			return nil, fmt.Errorf("%w: invalid ignoreMode %q", ErrInvalidConfigVal, *m.IgnoreMode)
+		}
+
+		if err := setRawField(obj, KeyIgnoreMode, *m.IgnoreMode); err != nil {
 			return nil, err
 		}
+	}
+
+	normTargets, err := validateTargetPaths(m.Targets)
+	if err != nil {
+		return nil, fmt.Errorf("encode targets: %w", err)
 	}
 
 	sliceFields := []struct {
 		key string
 		val []string
 	}{
-		{key: "targets", val: normalizeSortedUnique(m.Targets)},
+		{key: "targets", val: normTargets},
 		{key: profilesFieldKey, val: normalizeSortedUnique(m.Profiles)},
 		{key: "enabled", val: normalizeSortedUnique(m.Enabled)},
 		{key: "disabled", val: normalizeSortedUnique(m.Disabled)},
@@ -594,19 +706,9 @@ func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 		}
 	}
 
-	sourcesMap := make(map[string]map[string]jsontext.Value, len(m.Sources))
-	for _, skill := range sortedMapKeys(m.Sources) {
-		norm, err := NormalizeSourceEntry(m.Sources[skill])
-		if err != nil {
-			return nil, fmt.Errorf("encode sources.%s: %w", skill, err)
-		}
-
-		entryObj, err := encodeSourceEntry(norm)
-		if err != nil {
-			return nil, fmt.Errorf("encode sources.%s: %w", skill, err)
-		}
-
-		sourcesMap[skill] = entryObj
+	sourcesMap, err := encodeManifestSources(m.Sources)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := setRawField(obj, "sources", sourcesMap); err != nil {
@@ -623,6 +725,25 @@ func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 	}
 
 	return obj, nil
+}
+
+func encodeManifestSources(sources map[string]SourceEntry) (map[string]map[string]jsontext.Value, error) {
+	sourcesMap := make(map[string]map[string]jsontext.Value, len(sources))
+	for _, skill := range sortedMapKeys(sources) {
+		norm, err := NormalizeSourceEntry(sources[skill])
+		if err != nil {
+			return nil, fmt.Errorf("encode sources.%s: %w", skill, err)
+		}
+
+		entryObj, err := encodeSourceEntry(norm)
+		if err != nil {
+			return nil, fmt.Errorf("encode sources.%s: %w", skill, err)
+		}
+
+		sourcesMap[skill] = entryObj
+	}
+
+	return sourcesMap, nil
 }
 
 func encodeSourceEntry(entry SourceEntry) (map[string]jsontext.Value, error) {

@@ -67,7 +67,15 @@ func configCommandSpec() commandSpec {
 
 func resolveHomeDir(global GlobalOptions) (string, error) {
 	if global.Home != "" {
-		return filepath.Clean(global.Home), nil
+		abs, err := filepath.Abs(global.Home)
+		if err != nil {
+			return "", &RuntimeError{
+				Message: fmt.Sprintf("resolve home directory %q: %v", global.Home, err),
+				Err:     err,
+			}
+		}
+
+		return abs, nil
 	}
 
 	userHome, err := os.UserHomeDir()
@@ -98,7 +106,7 @@ func runConfig(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 
 	switch sub {
 	case configSubList:
-		return runConfigList(env, homeDir, args)
+		return runConfigList(env, homeDir, args, parsed.Strings["home"] != "")
 	case configSubGet:
 		return runConfigGet(env, homeDir, args)
 	case configSubSet:
@@ -120,7 +128,7 @@ func runConfig(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 }
 
-func runConfigList(env *runEnv, homeDir string, args []string) error {
+func runConfigList(env *runEnv, homeDir string, args []string, homeFlagSet bool) error {
 	if len(args) > 0 {
 		return &UsageError{
 			Message: fmt.Sprintf("config list does not accept positional arguments (got %q)", args[0]),
@@ -134,7 +142,11 @@ func runConfigList(env *runEnv, homeDir string, args []string) error {
 	}
 
 	resolved := schema.ResolveAllConfigValues(cfg, os.Getenv)
+
 	envOverrides := schema.EnvOverrides(os.Getenv)
+	if homeFlagSet {
+		delete(envOverrides, "ARS_HOME")
+	}
 
 	if env.global.JSON {
 		values := make(map[string]any, len(resolved))
@@ -170,7 +182,7 @@ func writeConfigListHuman(
 			env.stdout,
 			"%-30s = %s (%s)\n",
 			item.Key,
-			formatConfigValue(item.Value),
+			formatConfigListValue(item.Value),
 			item.Source,
 		); err != nil {
 			return fmt.Errorf("write config list: %w", err)
@@ -282,6 +294,10 @@ func runConfigSet(ctx context.Context, env *runEnv, homeDir string, args []strin
 		changed, err := schema.SetConfigKey(cfg, key, rawVal)
 		if err != nil {
 			return false, ActionItem{}, "", mapSchemaConfigError(key, err)
+		}
+
+		if !changed {
+			return false, ActionItem{}, key + " unchanged", nil
 		}
 
 		resolved, err := schema.ResolveConfigValue(cfg, key, nil)
@@ -413,24 +429,12 @@ func mutateConfig(
 	cfgPath := filepath.Join(homeDir, "config.json")
 
 	if !env.global.DryRun {
-		lockPath := filepath.Join(homeDir, ".lock")
-
-		lock, err := fsx.AcquireLock(ctx, lockPath, cmdName, fsx.DefaultLockTimeout)
+		lock, err := acquireConfigLock(ctx, homeDir, cmdName)
 		if err != nil {
-			return &RuntimeError{
-				Message: err.Error(),
-				Err:     err,
-			}
+			return err
 		}
 
-		defer func() {
-			if unlockErr := lock.Unlock(); unlockErr != nil {
-				retErr = errors.Join(retErr, &RuntimeError{
-					Message: unlockErr.Error(),
-					Err:     unlockErr,
-				})
-			}
-		}()
+		defer releaseConfigLock(env, lock, &retErr)
 	}
 
 	cfg, err := loadConfigForCLI(cfgPath)
@@ -595,5 +599,63 @@ func formatConfigValue(v any) string {
 		return strings.Join(val, ",")
 	default:
 		return fmt.Sprint(v)
+	}
+}
+
+func formatConfigListValue(v any) string {
+	switch val := v.(type) {
+	case string:
+		if val == "" {
+			return `""`
+		}
+
+		return val
+	case []string:
+		if len(val) == 0 {
+			return "[]"
+		}
+
+		return strings.Join(val, ",")
+	default:
+		return formatConfigValue(v)
+	}
+}
+
+func acquireConfigLock(ctx context.Context, homeDir, cmdName string) (*fsx.Lock, error) {
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return nil, &RuntimeError{
+			Message: fmt.Sprintf("create home directory %s: %v", homeDir, err),
+			Err:     err,
+		}
+	}
+
+	lockPath := filepath.Join(homeDir, ".lock")
+
+	lock, err := fsx.AcquireLock(ctx, lockPath, cmdName, fsx.DefaultLockTimeout)
+	if err != nil {
+		return nil, &RuntimeError{
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+
+	return lock, nil
+}
+
+func releaseConfigLock(env *runEnv, lock *fsx.Lock, retErr *error) {
+	unlockErr := lock.Unlock()
+	if unlockErr == nil {
+		return
+	}
+
+	if *retErr != nil {
+		_, _ = fmt.Fprintf(env.stderr, "warning: release lock: %v\n", unlockErr)
+
+		return
+	}
+
+	*retErr = &RuntimeError{
+		Message: unlockErr.Error(),
+		Err:     unlockErr,
 	}
 }

@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"ars/internal/fsx"
 	"ars/internal/schema"
 	"bytes"
+	"context"
 	json "encoding/json/v2"
 	"errors"
 	"os"
@@ -340,5 +342,107 @@ func TestConfigSetEditorReportsPersistedValueNotEnvOverride(t *testing.T) {
 
 	if len(env.Actions) != 1 || env.Actions[0].Detail != "set editor = vim" {
 		t.Fatalf("unexpected action detail when ARS_EDITOR is set: %+v", env.Actions)
+	}
+}
+
+func TestConfigCLIHardenedBehaviors(t *testing.T) {
+	homeDir := filepath.Join(t.TempDir(), "fresh-ars-home")
+	t.Setenv("ARS_HOME", "/should/be/overridden")
+
+	// --home flag overrides ARS_HOME, so ARS_HOME must not appear in envOverrides.
+	code, out, errOut := runConfigTestCLI(t, testCmdConfig, testSubList, testFlagHome, homeDir, testFlagJSON)
+	assertExitCode(t, code, ExitOK, errOut)
+
+	var listPayload ConfigListOutput
+	if err := json.Unmarshal([]byte(out), &listPayload); err != nil {
+		t.Fatalf("unmarshal list payload: %v", err)
+	}
+
+	if _, present := listPayload.EnvOverrides["ARS_HOME"]; present {
+		t.Fatalf("expected ARS_HOME omitted from envOverrides when --home passed, got %+v", listPayload.EnvOverrides)
+	}
+
+	// Human config list formats empty string as "" and empty slice as [].
+	code, humanList, errOut := runConfigTestCLI(t, testCmdConfig, testSubList, testFlagHome, homeDir)
+	assertExitCode(t, code, ExitOK, errOut)
+
+	if !strings.Contains(humanList, `= "" (default)`) || !strings.Contains(humanList, `= [] (default)`) {
+		t.Fatalf("expected formatted empty values in human list:\n%s", humanList)
+	}
+
+	// Brand-new homeDir created during mutation must have mode 0700.
+	code, _, errOut = runConfigTestCLI(t, testCmdConfig, testSubSet, schema.KeyIgnoreMode, schema.IgnoreModeGitignore, testFlagHome, homeDir, "--verbose")
+	assertExitCode(t, code, ExitOK, errOut)
+
+	if !strings.Contains(errOut, "verbose: wrote") {
+		t.Fatalf("expected verbose write log on stderr, got %q", errOut)
+	}
+
+	info, err := os.Stat(homeDir)
+	if err != nil {
+		t.Fatalf("stat homeDir: %v", err)
+	}
+
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("new homeDir mode = %o, want 700", perm)
+	}
+
+	// Idempotent config set prints "<key> unchanged" and logs verbose no-op.
+	code, out, errOut = runConfigTestCLI(t, testCmdConfig, testSubSet, schema.KeyIgnoreMode, schema.IgnoreModeGitignore, testFlagHome, homeDir, "--verbose")
+	assertExitCode(t, code, ExitOK, errOut)
+
+	if strings.TrimSpace(out) != "ignoreMode unchanged" {
+		t.Fatalf("idempotent config set stdout = %q, want %q", strings.TrimSpace(out), "ignoreMode unchanged")
+	}
+
+	if !strings.Contains(errOut, "verbose: no-op") {
+		t.Fatalf("expected verbose no-op log, got %q", errOut)
+	}
+
+	// Arity and non-array error checks.
+	for _, args := range [][]string{
+		{testCmdConfig, testSubList, "extra"},
+		{testCmdConfig, testSubGet},
+		{testCmdConfig, testSubPath, "extra"},
+		{testCmdConfig, testSubSet, schema.KeyIgnoreMode},
+		{testCmdConfig, testSubAdd, schema.KeyIgnoreMode, "exclude"},
+		{testCmdConfig, testSubUnset},
+	} {
+		code, _, _ := runConfigTestCLI(t, append(args, testFlagHome, homeDir)...)
+		if code != ExitUsage {
+			t.Errorf("args %v exit = %d, want %d", args, code, ExitUsage)
+		}
+	}
+}
+
+func TestConfigMutationLockContentionReturnsExitRuntime(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	lockPath := filepath.Join(homeDir, ".lock")
+
+	lock, err := fsx.AcquireLock(t.Context(), lockPath, "holder", fsx.DefaultLockTimeout)
+	if err != nil {
+		t.Fatalf("acquire holder lock: %v", err)
+	}
+
+	defer func() {
+		_ = lock.Unlock()
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	var stdout, stderr bytes.Buffer
+
+	code := Run(
+		ctx,
+		[]string{testCmdConfig, testSubSet, schema.KeyIgnoreMode, schema.IgnoreModeGitignore, testFlagHome, homeDir},
+		strings.NewReader(""),
+		&stdout,
+		&stderr,
+	)
+	if code != ExitRuntime && code != ExitSIGINT {
+		t.Fatalf("contended canceled lock exit = %d, want ExitRuntime or ExitSIGINT (stderr=%q)", code, stderr.String())
 	}
 }

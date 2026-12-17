@@ -2,7 +2,7 @@ package schema
 
 import (
 	"ars/internal/naming"
-	json "encoding/json/v2"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"math"
@@ -343,13 +343,9 @@ func ParseArrayInput(raw string) ([]string, error) {
 	}
 
 	if strings.HasPrefix(trimmed, "[") {
-		var items []string
-		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		items, err := unmarshalStringSlice("input", "value", jsontext.Value(trimmed))
+		if err != nil {
 			return nil, fmt.Errorf("%w: invalid JSON array: %w", ErrInvalidConfigVal, err)
-		}
-
-		if items == nil {
-			return []string{}, nil
 		}
 
 		return items, nil
@@ -475,6 +471,13 @@ func setIgnoreMode(cfg *Config, rawValue string) (bool, error) {
 }
 
 func setEditor(cfg *Config, rawValue string) bool {
+	if rawValue == "" {
+		changed := cfg.Editor != nil
+		cfg.Editor = nil
+
+		return changed
+	}
+
 	changed := cfg.Editor == nil || *cfg.Editor != rawValue
 	cfg.Editor = new(rawValue)
 
@@ -553,6 +556,19 @@ func setIgnoreRules(cfg *Config, rawValue string) (bool, error) {
 	normalized, err := validateLintRuleIDs(items)
 	if err != nil {
 		return false, err
+	}
+
+	if len(normalized) == 0 {
+		if cfg.Lint == nil || cfg.Lint.IgnoreRules == nil {
+			return false, nil
+		}
+
+		cfg.Lint.IgnoreRules = nil
+		if cfg.Lint.IsEmpty() {
+			cfg.Lint = nil
+		}
+
+		return true, nil
 	}
 
 	if cfg.Lint == nil {
@@ -691,10 +707,6 @@ func removeIgnoreRules(cfg *Config, values []string) ([]string, error) {
 		}
 
 		return removed, nil
-	}
-
-	if cfg.Lint == nil {
-		cfg.Lint = &LintConfig{}
 	}
 
 	cfg.Lint.IgnoreRules = &remaining

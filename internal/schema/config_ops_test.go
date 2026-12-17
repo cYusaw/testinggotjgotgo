@@ -252,3 +252,75 @@ func TestConfigEdgeValuesAndUnknownLintRuleSuggestions(t *testing.T) {
 		t.Fatalf("expected UnknownLintRuleError suggesting body-too-long, got %v", err)
 	}
 }
+
+func TestConfigOpsSparseUnsetsAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	cfg := NewConfig()
+
+	// Setting editor to "" on unset config is a no-op; setting after non-empty unsets it.
+	if changed, err := SetConfigKey(cfg, KeyEditor, ""); err != nil || changed {
+		t.Fatalf("SetConfigKey(editor, empty) on unset = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	if changed, err := SetConfigKey(cfg, KeyEditor, "vim"); err != nil || !changed {
+		t.Fatalf("SetConfigKey(editor, vim) = (%v, %v)", changed, err)
+	}
+
+	if changed, err := SetConfigKey(cfg, KeyEditor, ""); err != nil || !changed || cfg.Editor != nil {
+		t.Fatalf("SetConfigKey(editor, empty) = (%v, %v, %v), want (true, nil, nil)", changed, err, cfg.Editor)
+	}
+
+	// Setting ignoreRules to "" or "[]" unsets and prunes empty lint object.
+	if _, err := SetConfigKey(cfg, KeyIgnoreRules, "description-length"); err != nil {
+		t.Fatalf("SetConfigKey(ignoreRules): %v", err)
+	}
+
+	if changed, err := SetConfigKey(cfg, KeyIgnoreRules, "[]"); err != nil || !changed || cfg.Lint != nil {
+		t.Fatalf("SetConfigKey(ignoreRules, []) = (%v, %v, lint=%v), want (true, nil, nil)", changed, err, cfg.Lint)
+	}
+}
+
+func TestConfigOpsUnsetAllKeysAndEditorFallback(t *testing.T) {
+	t.Parallel()
+
+	cfg := NewConfig()
+
+	// ParseArrayInput rejects JSON arrays containing null elements.
+	if _, err := ParseArrayInput(`["a", null]`); !errors.Is(err, ErrInvalidConfigVal) {
+		t.Fatalf("ParseArrayInput with null err = %v, want ErrInvalidConfigVal", err)
+	}
+
+	// Set and unset all remaining keys including lint.maxDescriptionChars.
+	if _, err := SetConfigKey(cfg, KeyMaxDescriptionChars, "512"); err != nil {
+		t.Fatalf("SetConfigKey(maxDescriptionChars): %v", err)
+	}
+
+	if _, err := SetConfigKey(cfg, KeyMaxMetadataTokens, "2048"); err != nil {
+		t.Fatalf("SetConfigKey(maxMetadataTokens): %v", err)
+	}
+
+	for _, key := range AllConfigKeys() {
+		if _, err := UnsetConfigKey(cfg, key); err != nil {
+			t.Fatalf("UnsetConfigKey(%s): %v", key, err)
+		}
+	}
+
+	if cfg.TokenBudget != nil || cfg.Lint != nil {
+		t.Fatalf("expected pruned parents after unsetting all keys: tb=%v lint=%v", cfg.TokenBudget, cfg.Lint)
+	}
+
+	// $EDITOR fallback when VISUAL and ARS_EDITOR are unset.
+	envEditor := func(k string) string {
+		if k == "EDITOR" {
+			return "nano"
+		}
+
+		return ""
+	}
+
+	got, err := ResolveConfigValue(cfg, KeyEditor, envEditor)
+	if err != nil || got.Value != "nano" || got.Source != SourceEnv {
+		t.Fatalf("EDITOR fallback = (%+v, %v), want nano/env", got, err)
+	}
+}

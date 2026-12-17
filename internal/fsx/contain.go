@@ -581,6 +581,7 @@ func isNonRelativeSymlinkTarget(target string) bool {
 
 func hasTrailingPathSeparator(p string) bool {
 	slash := filepath.ToSlash(p)
+
 	return strings.HasSuffix(slash, "/") ||
 		strings.HasSuffix(slash, "/.") ||
 		strings.HasSuffix(slash, "/..")

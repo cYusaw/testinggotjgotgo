@@ -211,3 +211,16 @@ func TestBackupEntryValidationAndMigration(t *testing.T) {
 		t.Fatalf("expected 1 lock-entry migration backup, got %v (err=%v)", migEntries, err)
 	}
 }
+
+func TestLoadLockFileRejectsPathTraversalSkillKey(t *testing.T) {
+	t.Parallel()
+
+	lockPath := filepath.Join(t.TempDir(), "lock.json")
+	if err := os.WriteFile(lockPath, []byte(`{"schemaVersion":1,"skills":{"../../outside":{"kind":"authored"}}}`), 0o600); err != nil {
+		t.Fatalf("write lock.json: %v", err)
+	}
+
+	if _, err := LoadLockFile(lockPath); !errors.Is(err, ErrCorruptJSON) {
+		t.Errorf("LoadLockFile(traversal key) = %v, want ErrCorruptJSON", err)
+	}
+}

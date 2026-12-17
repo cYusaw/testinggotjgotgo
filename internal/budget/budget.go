@@ -113,6 +113,10 @@ func measureSkill(
 	includeRefs bool,
 	sources map[string]schema.SourceEntry,
 ) (SkillUsage, bool, []string, error) {
+	if !isSafeStoreEntryName(name) {
+		return SkillUsage{}, false, nil, fmt.Errorf("invalid skill name %q: %w", name, fsx.ErrPathEscape)
+	}
+
 	usage := SkillUsage{Name: name}
 	skillDir := filepath.Join(storeDir, name)
 
@@ -245,4 +249,18 @@ func dedupSortedSkills(skills []string) []string {
 	slices.Sort(out)
 
 	return slices.Compact(out)
+}
+
+// isSafeStoreEntryName reports whether name is a single non-traversal path
+// segment safe to join under storeDir.
+func isSafeStoreEntryName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+
+	if strings.ContainsAny(name, "/\\") {
+		return false
+	}
+
+	return filepath.Base(name) == name
 }

@@ -1,8 +1,10 @@
 package budget
 
 import (
+	"ars/internal/fsx"
 	"ars/internal/schema"
 	"ars/internal/skill"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -239,5 +241,19 @@ func TestCalculateConfigPrecedenceEmptyAndNonRegularSkillMD(t *testing.T) {
 
 	if _, err := Calculate(Options{HomeDir: homeDir, Skills: []string{"dir-skill"}}); err == nil {
 		t.Error("expected error when SKILL.md is a directory")
+	}
+}
+
+func TestCalculateRejectsPathTraversalSkillName(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupBudgetHome(t)
+
+	_, err := Calculate(Options{
+		HomeDir: homeDir,
+		Skills:  []string{"../../outside"},
+	})
+	if !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("Calculate(traversal) err = %v, want fsx.ErrPathEscape", err)
 	}
 }

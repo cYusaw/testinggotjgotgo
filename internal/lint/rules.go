@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -58,6 +59,10 @@ type fixKey struct {
 
 // lintSingleSkill runs all applicable single-skill rules for in.skillName.
 func lintSingleSkill(in skillLintInput) (skillLintOutcome, error) {
+	if !isSafeStoreEntryName(in.skillName) {
+		return skillLintOutcome{}, fmt.Errorf("invalid skill name %q: %w", in.skillName, fsx.ErrPathEscape)
+	}
+
 	skillDir := filepath.Join(in.storeDir, in.skillName)
 
 	info, err := os.Stat(skillDir)
@@ -508,7 +513,17 @@ func chmodEligibleTargets(
 			continue
 		}
 
+		if !isSafeStoreEntryName(target.skillName) {
+			return nil, nil, fmt.Errorf("invalid skill name %q: %w", target.skillName, fsx.ErrPathEscape)
+		}
+
 		skillDir := filepath.Join(storeDir, target.skillName)
+		if linfo, lerr := os.Lstat(skillDir); lerr != nil {
+			return nil, nil, fmt.Errorf("lstat skill %q: %w", target.skillName, lerr)
+		} else if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, fmt.Errorf("refusing to chmod symlinked skill %q: %w", target.skillName, fsx.ErrPathEscape)
+		}
+
 		if err := chmodScriptContained(skillDir, target.relPath); err != nil {
 			return nil, nil, fmt.Errorf("chmod %s in %q: %w", target.relPath, target.skillName, err)
 		}
@@ -597,4 +612,18 @@ func markFixedFindings(findings []Finding, fixedKeys map[fixKey]bool) {
 			findings[i].Fixed = true
 		}
 	}
+}
+
+// isSafeStoreEntryName reports whether name is a single non-traversal path
+// segment safe to join under storeDir.
+func isSafeStoreEntryName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+
+	if strings.ContainsAny(name, "/\\") {
+		return false
+	}
+
+	return filepath.Base(name) == name
 }

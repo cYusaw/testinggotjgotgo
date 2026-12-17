@@ -9,6 +9,7 @@ package schema
 
 import (
 	"ars/internal/fsx"
+	"ars/internal/naming"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -379,6 +380,10 @@ func decodeLockSkills(path string, raw jsontext.Value) (map[string]LockEntry, er
 
 	skills := make(map[string]LockEntry, len(obj))
 	for name, entryRaw := range obj {
+		if err := naming.ValidateSkillName(name); err != nil {
+			return nil, fmt.Errorf("%s: %w: invalid skill name %q: %w", path, ErrCorruptJSON, name, err)
+		}
+
 		entry, err := decodeLockEntry(path+" (skills."+name+")", entryRaw)
 		if err != nil {
 			return nil, err

@@ -505,3 +505,34 @@ func TestLintRunNonRegularAndEscapingSkillMD(t *testing.T) {
 		}
 	}
 }
+
+func TestLintRejectsPathTraversalSkillName(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupTestHome(t)
+
+	outside := filepath.Join(filepath.Dir(homeDir), "outside_dir")
+	if err := os.MkdirAll(filepath.Join(outside, "scripts"), 0o750); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(outside, "SKILL.md"), []byte(skill.RenderScaffold("outside", "Outside.")), 0o600); err != nil {
+		t.Fatalf("write outside SKILL.md: %v", err)
+	}
+
+	pwnScript := filepath.Join(outside, "scripts", "pwn.sh")
+	if err := os.WriteFile(pwnScript, []byte("#!/usr/bin/env bash\necho pwn\n"), 0o600); err != nil {
+		t.Fatalf("write outside script: %v", err)
+	}
+
+	relEscape := "../../" + filepath.Base(outside)
+
+	_, err := Run(t.Context(), Options{
+		HomeDir: homeDir,
+		Skills:  []string{relEscape},
+		Fix:     true,
+	})
+	if !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("Run(traversal) err = %v, want fsx.ErrPathEscape", err)
+	}
+}

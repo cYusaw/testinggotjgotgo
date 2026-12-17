@@ -3,9 +3,14 @@ package main
 
 import (
 	"ars/internal/cli"
+	"context"
 	"os"
 )
 
 func main() {
-	os.Exit(cli.Run(os.Args[1:], os.Stdout, os.Stderr))
+	ctx, cancel := cli.WithSignalContext(context.Background())
+	code := cli.Run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+
+	cancel()
+	os.Exit(code)
 }

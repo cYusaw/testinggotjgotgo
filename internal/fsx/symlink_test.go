@@ -142,3 +142,45 @@ func TestUnlinkOnly(t *testing.T) {
 		t.Fatalf("UnlinkOnly(real file) = %v, want ErrNotSymlink", err)
 	}
 }
+
+func TestClassifyTargetEntryTrailingSlashAndSymlinkedParent(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	storeDir := filepath.Join(root, "store")
+	realProject := filepath.Join(root, "real", "nested", "project")
+	targetDir := filepath.Join(realProject, ".claude", "skills")
+	aliasProject := filepath.Join(root, "proj-alias")
+
+	mustMkdirAll(t, filepath.Join(storeDir, "alpha"))
+	mustMkdirAll(t, targetDir)
+	mustSymlink(t, realProject, aliasProject)
+
+	// Relative symlink from realProject/.claude/skills/alpha -> ../../../../../store/alpha.
+	relToStore, err := filepath.Rel(targetDir, filepath.Join(storeDir, "alpha"))
+	if err != nil {
+		t.Fatalf("filepath.Rel: %v", err)
+	}
+
+	entryViaReal := filepath.Join(targetDir, "alpha")
+	mustSymlink(t, relToStore, entryViaReal)
+
+	// Trailing slash must not dereference the symlink.
+	kind, _, err := fsx.ClassifyTargetEntry(entryViaReal+string(filepath.Separator), storeDir)
+	if err != nil || kind != fsx.EntryManaged {
+		t.Fatalf("ClassifyTargetEntry(trailing slash) = (%s, %v), want EntryManaged", kind, err)
+	}
+
+	// Accessing via shallower symlinked ancestor must still resolve relative to real parent.
+	entryViaAlias := filepath.Join(aliasProject, ".claude", "skills", "alpha")
+
+	kind, _, err = fsx.ClassifyTargetEntry(entryViaAlias, storeDir)
+	if err != nil || kind != fsx.EntryManaged {
+		t.Fatalf("ClassifyTargetEntry(symlinked parent) = (%s, %v), want EntryManaged", kind, err)
+	}
+
+	// UnlinkOnly with trailing slash must unlink the symlink, not fail with ErrNotSymlink.
+	if err := fsx.UnlinkOnly(entryViaReal + string(filepath.Separator)); err != nil {
+		t.Fatalf("UnlinkOnly(trailing slash) error = %v", err)
+	}
+}

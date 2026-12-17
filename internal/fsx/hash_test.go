@@ -90,3 +90,29 @@ func TestHashSkillDirSymlinkLoopImmunity(t *testing.T) {
 		t.Fatalf("non-deterministic hash on symlink loop: %s != %s", h1, h2)
 	}
 }
+
+func TestHashSkillDirSymlinkedRoot(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real-skill")
+	linkDir := filepath.Join(root, "linked-skill")
+
+	mustMkdirAll(t, realDir)
+	mustWriteFile(t, filepath.Join(realDir, skillMarkdownName), "# Real\n", 0o644)
+	mustSymlink(t, realDir, linkDir)
+
+	realHash, err := fsx.HashSkillDir(realDir)
+	if err != nil {
+		t.Fatalf("HashSkillDir(real) error = %v", err)
+	}
+
+	linkHash, err := fsx.HashSkillDir(linkDir)
+	if err != nil {
+		t.Fatalf("HashSkillDir(link) error = %v", err)
+	}
+
+	if realHash != linkHash {
+		t.Fatalf("symlinked dir hash mismatch: %s != %s", linkHash, realHash)
+	}
+}

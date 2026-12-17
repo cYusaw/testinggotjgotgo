@@ -190,3 +190,59 @@ func TestOpenOrCreateContained(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateSkillTreeSiblingDirCycle(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	mustMkdirAll(t, filepath.Join(dir, "dirA"))
+	mustMkdirAll(t, filepath.Join(dir, "dirB"))
+	mustSymlink(t, "../dirB", filepath.Join(dir, "dirA", "to-b"))
+	mustSymlink(t, "../dirA", filepath.Join(dir, "dirB", "to-a"))
+
+	if err := fsx.ValidateSkillTree(dir); !errors.Is(err, fsx.ErrSymlinkCycle) {
+		t.Fatalf("ValidateSkillTree(sibling dir cycle) = %v, want ErrSymlinkCycle", err)
+	}
+}
+
+func TestCopyDirContainedSymlinkedSrc(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	realSrc := filepath.Join(root, "real-src")
+	linkSrc := filepath.Join(root, "link-src")
+	dst := filepath.Join(root, "dst")
+
+	mustMkdirAll(t, realSrc)
+	mustWriteFile(t, filepath.Join(realSrc, skillMarkdownName), "# Linked\n", 0o644)
+	mustSymlink(t, realSrc, linkSrc)
+
+	if err := fsx.CopyDirContained(linkSrc, dst); err != nil {
+		t.Fatalf("CopyDirContained(symlinked src) error = %v", err)
+	}
+
+	if got := string(mustReadFile(t, filepath.Join(dst, skillMarkdownName))); got != "# Linked\n" {
+		t.Fatalf("copied content = %q, want %q", got, "# Linked\n")
+	}
+}
+
+func TestContainedTrailingSlashAndCanonicalReturn(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	mustWriteFile(t, filepath.Join(root, skillMarkdownName), "# Root\n", 0o600)
+	mustSymlink(t, skillMarkdownName, filepath.Join(root, "README.md"))
+
+	if _, err := fsx.ReadFileContained(root, skillMarkdownName+"/"); err == nil {
+		t.Fatal("ReadFileContained accepted trailing slash on regular file")
+	}
+
+	got, err := fsx.OpenOrCreateContained(root, "README.md")
+	if err != nil {
+		t.Fatalf("OpenOrCreateContained(internal symlink) error = %v", err)
+	}
+
+	if !filepath.IsAbs(got) || filepath.Base(got) != skillMarkdownName {
+		t.Fatalf("expected canonical absolute path ending in %s, got %q", skillMarkdownName, got)
+	}
+}

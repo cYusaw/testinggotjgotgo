@@ -99,3 +99,46 @@ func assertDiffSummary(t *testing.T, summary fsx.DiffSummary) {
 		t.Fatalf("unexpected summary totals: %+v", summary)
 	}
 }
+
+func TestDiffDirsEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	oldDir := filepath.Join(root, "old")
+	newDir := filepath.Join(root, "new")
+	linkNew := filepath.Join(root, "new-link")
+
+	mustMkdirAll(t, oldDir)
+	mustMkdirAll(t, newDir)
+	mustSymlink(t, newDir, linkNew)
+
+	// Trailing-newline-only change and binary-file-to-symlink transition.
+	mustWriteFile(t, filepath.Join(oldDir, "note.txt"), "hello", 0o644)
+	mustWriteFile(t, filepath.Join(newDir, "note.txt"), "hello\n", 0o644)
+	mustWriteFile(t, filepath.Join(oldDir, "bin.dat"), "\x00\xff\xfe", 0o644)
+	mustSymlink(t, "note.txt", filepath.Join(newDir, "bin.dat"))
+
+	summary, diffText, err := fsx.DiffDirs(oldDir, linkNew)
+	if err != nil {
+		t.Fatalf("DiffDirs() error = %v", err)
+	}
+
+	if !slices.Equal(summary.Modified, []string{"bin.dat", "note.txt"}) {
+		t.Fatalf("Modified = %v, want [bin.dat note.txt]", summary.Modified)
+	}
+
+	for _, want := range []string{
+		"\\ No newline at end of file",
+		"deleted file mode 100644",
+		"Binary files a/bin.dat and /dev/null differ",
+		"new file mode 120000",
+	} {
+		if !strings.Contains(diffText, want) {
+			t.Fatalf("diff missing %q:\n%s", want, diffText)
+		}
+	}
+
+	if strings.Contains(diffText, "\x00") {
+		t.Fatal("raw NUL byte leaked into unified diff output")
+	}
+}

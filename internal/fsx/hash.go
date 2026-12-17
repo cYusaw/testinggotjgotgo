@@ -27,15 +27,6 @@ type hashEntry struct {
 // relative path, normalized mode (0755 or 0644), and bytes; symbolic links hash
 // their relative path and normalized target string without dereferencing.
 func HashSkillDir(dir string) (string, error) {
-	info, err := os.Stat(dir)
-	if err != nil {
-		return "", fmt.Errorf("stat skill directory %s: %w", dir, err)
-	}
-
-	if !info.IsDir() {
-		return "", fmt.Errorf("skill path %s is not a directory", dir)
-	}
-
 	entries, err := collectSkillEntries(dir)
 	if err != nil {
 		return "", err
@@ -53,14 +44,21 @@ func HashSkillDir(dir string) (string, error) {
 }
 
 func collectSkillEntries(dir string) ([]hashEntry, error) {
+	// Resolve the root directory itself so callers passing a symlinked skill
+	// directory (such as a linked store entry) still walk its contents.
+	canonDir, err := resolveCanonicalDir(dir)
+	if err != nil {
+		return nil, err
+	}
+
 	entries := []hashEntry{}
 
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(canonDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 
-		if path == dir {
+		if path == canonDir {
 			return nil
 		}
 
@@ -76,7 +74,7 @@ func collectSkillEntries(dir string) ([]hashEntry, error) {
 			return nil
 		}
 
-		rel, err := filepath.Rel(dir, path)
+		rel, err := filepath.Rel(canonDir, path)
 		if err != nil {
 			return fmt.Errorf("relative path for %s: %w", path, err)
 		}

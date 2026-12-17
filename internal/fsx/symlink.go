@@ -109,13 +109,15 @@ func CheckSymlinkCapability(dir string) error {
 // in storeDir remain classified as managed. It returns the EntryKind, the
 // resolved target path (when entryPath is a symlink), and any unexpected I/O error.
 func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) {
-	info, err := os.Lstat(entryPath)
+	cleanEntry := filepath.Clean(entryPath)
+
+	info, err := os.Lstat(cleanEntry)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return EntryMissing, "", nil
 		}
 
-		return EntryMissing, "", fmt.Errorf("lstat %s: %w", entryPath, err)
+		return EntryMissing, "", fmt.Errorf("lstat %s: %w", cleanEntry, err)
 	}
 
 	if info.Mode()&os.ModeSymlink == 0 {
@@ -126,14 +128,27 @@ func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) 
 		return EntryUnmanagedFile, "", nil
 	}
 
-	rawTarget, err := os.Readlink(entryPath)
+	return classifySymlinkTarget(cleanEntry, storeDir)
+}
+
+func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, error) {
+	rawTarget, err := os.Readlink(cleanEntry)
 	if err != nil {
-		return EntryUnmanagedSymlink, "", fmt.Errorf("readlink %s: %w", entryPath, err)
+		return EntryUnmanagedSymlink, "", fmt.Errorf("readlink %s: %w", cleanEntry, err)
+	}
+
+	absEntry, err := filepath.Abs(cleanEntry)
+	if err != nil {
+		return EntryUnmanagedSymlink, "", fmt.Errorf("abs %s: %w", cleanEntry, err)
 	}
 
 	resolved := rawTarget
 	if !filepath.IsAbs(resolved) {
-		resolved = filepath.Join(filepath.Dir(entryPath), resolved)
+		// Canonicalize the symlink's parent directory before joining a relative
+		// target so ancestor symlinks (e.g. /var -> /private/var) match OS
+		// resolution rather than lexical .. collapsing.
+		entryParent := canonicalizeExistingDir(filepath.Dir(absEntry))
+		resolved = filepath.Join(entryParent, resolved)
 	}
 
 	resolved = filepath.Clean(resolved)
@@ -141,8 +156,8 @@ func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) 
 	targetName := filepath.Base(resolved)
 
 	canonParent := canonicalizeExistingDir(targetParent)
-	cleanStore := filepath.Clean(storeDir)
-	canonStore := canonicalizeExistingDir(storeDir)
+	cleanStore := absClean(storeDir)
+	canonStore := canonicalizeExistingDir(cleanStore)
 
 	pointsToStore := canonParent == canonStore || filepath.Clean(targetParent) == cleanStore
 	if !pointsToStore {
@@ -150,9 +165,7 @@ func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) 
 	}
 
 	resolvedCanon := filepath.Join(canonParent, targetName)
-	entryName := filepath.Base(entryPath)
-
-	if targetName != entryName {
+	if targetName != filepath.Base(absEntry) {
 		return EntryManagedWrongDest, resolvedCanon, nil
 	}
 
@@ -170,29 +183,40 @@ func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) 
 // UnlinkOnly removes the symbolic link at path without traversing into or
 // modifying its target. It returns ErrNotSymlink if path is not a symlink.
 func UnlinkOnly(path string) error {
-	info, err := os.Lstat(path)
+	cleanPath := filepath.Clean(path)
+
+	info, err := os.Lstat(cleanPath)
 	if err != nil {
-		return fmt.Errorf("lstat %s: %w", path, err)
+		return fmt.Errorf("lstat %s: %w", cleanPath, err)
 	}
 
 	if info.Mode()&os.ModeSymlink == 0 {
-		return fmt.Errorf("%w: %s", ErrNotSymlink, path)
+		return fmt.Errorf("%w: %s", ErrNotSymlink, cleanPath)
 	}
 
-	if err := os.Remove(path); err != nil {
-		return fmt.Errorf("unlink %s: %w", path, err)
+	if err := os.Remove(cleanPath); err != nil {
+		return fmt.Errorf("unlink %s: %w", cleanPath, err)
 	}
 
 	return nil
 }
 
+func absClean(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+
+	return filepath.Clean(abs)
+}
+
 func canonicalizeExistingDir(dir string) string {
-	cleaned := filepath.Clean(dir)
+	cleaned := absClean(dir)
 
 	resolved, err := filepath.EvalSymlinks(cleaned)
 	if err != nil {
 		return cleaned
 	}
 
-	return filepath.Clean(resolved)
+	return absClean(resolved)
 }

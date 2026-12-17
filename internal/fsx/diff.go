@@ -182,7 +182,7 @@ func writeAddedDiff(b *strings.Builder, rel string, entry dirSnapshotEntry) {
 
 	if entry.isSymlink {
 		b.WriteString("new file mode 120000\n")
-		fmt.Fprintf(b, "--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+%s\n", rel, entry.target)
+		fmt.Fprintf(b, "--- /dev/null\n+++ b/%s\n@@ -0,0 +1,1 @@\n+%s\n\\ No newline at end of file\n", rel, entry.target)
 
 		return
 	}
@@ -202,7 +202,7 @@ func writeRemovedDiff(b *strings.Builder, rel string, entry dirSnapshotEntry) {
 
 	if entry.isSymlink {
 		b.WriteString("deleted file mode 120000\n")
-		fmt.Fprintf(b, "--- a/%s\n+++ /dev/null\n@@ -1 +0,0 @@\n-%s\n", rel, entry.target)
+		fmt.Fprintf(b, "--- a/%s\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-%s\n\\ No newline at end of file\n", rel, entry.target)
 
 		return
 	}
@@ -218,10 +218,19 @@ func writeRemovedDiff(b *strings.Builder, rel string, entry dirSnapshotEntry) {
 }
 
 func writeModifiedDiff(b *strings.Builder, rel string, oldEntry, newEntry dirSnapshotEntry) {
+	// Type transitions (symlink <-> regular file) emit separate deleted/new blocks
+	// with explicit mode headers and binary-safety checks.
+	if oldEntry.isSymlink != newEntry.isSymlink {
+		writeRemovedDiff(b, rel, oldEntry)
+		writeAddedDiff(b, rel, newEntry)
+
+		return
+	}
+
 	fmt.Fprintf(b, "diff --git a/%s b/%s\n", rel, rel)
 
-	if oldEntry.isSymlink || newEntry.isSymlink {
-		writeSymlinkChangeDiff(b, rel, oldEntry, newEntry)
+	if oldEntry.isSymlink {
+		writeUnifiedLines(b, "a/"+rel, "b/"+rel, []string{oldEntry.target}, []string{newEntry.target})
 		return
 	}
 
@@ -241,20 +250,6 @@ func writeModifiedDiff(b *strings.Builder, rel string, oldEntry, newEntry dirSna
 	writeUnifiedLines(b, "a/"+rel, "b/"+rel, splitDiffLines(oldEntry.data), splitDiffLines(newEntry.data))
 }
 
-func writeSymlinkChangeDiff(b *strings.Builder, rel string, oldEntry, newEntry dirSnapshotEntry) {
-	oldLines := []string{oldEntry.target}
-	if !oldEntry.isSymlink {
-		oldLines = splitDiffLines(oldEntry.data)
-	}
-
-	newLines := []string{newEntry.target}
-	if !newEntry.isSymlink {
-		newLines = splitDiffLines(newEntry.data)
-	}
-
-	writeUnifiedLines(b, "a/"+rel, "b/"+rel, oldLines, newLines)
-}
-
 func isBinaryData(data []byte) bool {
 	if bytes.IndexByte(data, 0) >= 0 {
 		return true
@@ -263,14 +258,21 @@ func isBinaryData(data []byte) bool {
 	return !utf8.Valid(data)
 }
 
+// splitDiffLines splits text into lines retaining each line's trailing '\n'
+// so trailing-newline-only differences produce real diff hunks.
 func splitDiffLines(data []byte) []string {
 	if len(data) == 0 {
 		return []string{}
 	}
 
-	raw := strings.TrimSuffix(string(data), "\n")
+	raw := string(data)
+	parts := strings.SplitAfter(raw, "\n")
 
-	return strings.Split(raw, "\n")
+	if len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+
+	return parts
 }
 
 type editOp byte
@@ -309,8 +311,14 @@ func writeUnifiedLines(b *strings.Builder, oldLabel, newLabel string, oldLines, 
 
 		for _, line := range h.lines {
 			b.WriteByte(byte(line.op))
-			b.WriteString(line.text)
-			b.WriteByte('\n')
+
+			if trimmed, hasNL := strings.CutSuffix(line.text, "\n"); hasNL {
+				b.WriteString(trimmed)
+				b.WriteByte('\n')
+			} else {
+				b.WriteString(line.text)
+				b.WriteString("\n\\ No newline at end of file\n")
+			}
 		}
 	}
 }

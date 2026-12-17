@@ -189,3 +189,47 @@ func TestTryLock(t *testing.T) {
 		t.Fatalf("third Unlock() error = %v", err)
 	}
 }
+
+func TestAcquireLockPreCancelledUncontended(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, ".lock")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	lock, err := fsx.AcquireLock(ctx, lockPath, "add", time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+
+	if lock != nil {
+		t.Fatal("expected nil lock on pre-cancelled context")
+	}
+
+	if _, statErr := os.Stat(lockPath + ".meta"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no .lock.meta created, stat err = %v", statErr)
+	}
+}
+
+func TestLockMetaUnicodeWhitespaceRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, time.May, 1, 12, 30, 0, 0, time.UTC)
+	meta := fsx.LockMeta{
+		PID:     99,
+		Host:    "host\u00a0one",
+		Cmd:     "sync\u00a0all",
+		Started: ts,
+	}
+
+	parsed, ok := fsx.ParseLockMeta(meta.Format())
+	if !ok {
+		t.Fatalf("ParseLockMeta(%q) failed", meta.Format())
+	}
+
+	if parsed.Host != "host_one" || parsed.Cmd != "sync_all" {
+		t.Fatalf("parsed = %+v, want sanitized host_one/sync_all", parsed)
+	}
+}

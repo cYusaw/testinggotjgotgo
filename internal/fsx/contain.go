@@ -32,27 +32,25 @@ var (
 	ErrNotRegularFile = errors.New("entry is not a regular file")
 )
 
+type dirSymlinkEdge struct {
+	fromDir string
+	toDir   string
+	origRel string
+}
+
 // ValidateSkillTree walks dir and rejects any symbolic link that escapes dir,
-// uses an absolute target, or forms a cycle (including ancestor-directory loops).
-// The .git directory is skipped.
+// uses an absolute target, or forms a cycle (including ancestor-directory loops
+// and mutual sibling-directory cycles). The .git directory is skipped.
 func ValidateSkillTree(dir string) error {
-	canonRoot, err := filepath.EvalSymlinks(dir)
+	canonRoot, err := resolveCanonicalDir(dir)
 	if err != nil {
-		return fmt.Errorf("resolve skill root %s: %w", dir, err)
+		return err
 	}
 
-	canonRoot = filepath.Clean(canonRoot)
+	dirGraph := map[string][]string{}
+	symlinkEdges := []dirSymlinkEdge{}
 
-	rootInfo, err := os.Stat(canonRoot)
-	if err != nil {
-		return fmt.Errorf("stat skill root %s: %w", canonRoot, err)
-	}
-
-	if !rootInfo.IsDir() {
-		return fmt.Errorf("skill root %s is not a directory", canonRoot)
-	}
-
-	return filepath.WalkDir(canonRoot, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(canonRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -61,19 +59,95 @@ func ValidateSkillTree(dir string) error {
 			return fs.SkipDir
 		}
 
+		if d.IsDir() && path != canonRoot {
+			parent := filepath.Dir(path)
+			dirGraph[parent] = append(dirGraph[parent], path)
+
+			return nil
+		}
+
 		if d.Type()&fs.ModeSymlink != 0 {
-			return validateContainedSymlink(canonRoot, path)
+			resolved, isDir, err := validateContainedSymlink(canonRoot, path)
+			if err != nil {
+				return err
+			}
+
+			if isDir {
+				rel, _ := filepath.Rel(canonRoot, path)
+				symlinkEdges = append(symlinkEdges, dirSymlinkEdge{
+					fromDir: filepath.Dir(path),
+					toDir:   resolved,
+					origRel: rel,
+				})
+			}
 		}
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	return detectDirGraphCycle(dirGraph, symlinkEdges)
+}
+
+func detectDirGraphCycle(dirGraph map[string][]string, symlinkEdges []dirSymlinkEdge) error {
+	if len(symlinkEdges) == 0 {
+		return nil
+	}
+
+	for _, edge := range symlinkEdges {
+		dirGraph[edge.fromDir] = append(dirGraph[edge.fromDir], edge.toDir)
+	}
+
+	const (
+		unvisited uint8 = 0
+		visiting  uint8 = 1
+		visited   uint8 = 2
+	)
+
+	state := map[string]uint8{}
+
+	var dfs func(node string) bool
+
+	dfs = func(node string) bool {
+		state[node] = visiting
+
+		for _, next := range dirGraph[node] {
+			switch state[next] {
+			case visiting:
+				return true
+			case unvisited:
+				if dfs(next) {
+					return true
+				}
+			}
+		}
+
+		state[node] = visited
+
+		return false
+	}
+
+	for _, edge := range symlinkEdges {
+		if state[edge.fromDir] == unvisited && dfs(edge.fromDir) {
+			return fmt.Errorf("%w: %s", ErrSymlinkCycle, edge.origRel)
+		}
+	}
+
+	return nil
 }
 
 // CopyDirContained copies regular files (normalizing permissions to 0755 or
 // 0644) and valid internal symbolic links from src to dst using os.Root
 // containment. It validates src first and skips .git directories.
 func CopyDirContained(src, dst string) error {
-	if err := ValidateSkillTree(src); err != nil {
+	canonSrc, err := resolveCanonicalDir(src)
+	if err != nil {
+		return fmt.Errorf("validate source tree %s: %w", src, err)
+	}
+
+	if err := ValidateSkillTree(canonSrc); err != nil {
 		return fmt.Errorf("validate source tree %s: %w", src, err)
 	}
 
@@ -81,7 +155,7 @@ func CopyDirContained(src, dst string) error {
 		return fmt.Errorf("create destination directory %s: %w", dst, err)
 	}
 
-	srcRoot, err := os.OpenRoot(src)
+	srcRoot, err := os.OpenRoot(canonSrc)
 	if err != nil {
 		return fmt.Errorf("open source root %s: %w", src, err)
 	}
@@ -99,7 +173,7 @@ func CopyDirContained(src, dst string) error {
 		_ = dstRoot.Close()
 	}()
 
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+	return filepath.WalkDir(canonSrc, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -108,7 +182,7 @@ func CopyDirContained(src, dst string) error {
 			return fs.SkipDir
 		}
 
-		rel, err := filepath.Rel(src, path)
+		rel, err := filepath.Rel(canonSrc, path)
 		if err != nil {
 			return fmt.Errorf("relative path for %s: %w", path, err)
 		}
@@ -122,9 +196,13 @@ func CopyDirContained(src, dst string) error {
 }
 
 // ReadFileContained reads relPath from within rootDir using os.Root
-// containment. It rejects empty, absolute, escaping, directory, and non-regular
-// file paths.
+// containment. It rejects empty, absolute, trailing-separator, escaping,
+// directory, and non-regular file paths.
 func ReadFileContained(rootDir, relPath string) ([]byte, error) {
+	if hasTrailingPathSeparator(relPath) {
+		return nil, fmt.Errorf("%w: %q refers to a directory", ErrInvalidPath, relPath)
+	}
+
 	cleanRel, err := normalizeContainedRelPath(relPath)
 	if err != nil {
 		return nil, err
@@ -138,6 +216,17 @@ func ReadFileContained(rootDir, relPath string) ([]byte, error) {
 	defer func() {
 		_ = root.Close()
 	}()
+
+	// Stat before Open so special files such as FIFOs are rejected without
+	// blocking indefinitely in open(2).
+	preInfo, err := root.Stat(cleanRel)
+	if err != nil {
+		return nil, classifyRootError(relPath, err)
+	}
+
+	if !preInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, relPath)
+	}
 
 	f, err := root.Open(cleanRel)
 	if err != nil {
@@ -171,7 +260,7 @@ func ReadFileContained(rootDir, relPath string) ([]byte, error) {
 // directory, non-regular, and escaping paths, and returns the canonical
 // absolute path to the file.
 func OpenOrCreateContained(rootDir, relPath string) (string, error) {
-	if strings.HasSuffix(relPath, "/") || strings.HasSuffix(relPath, string(filepath.Separator)) {
+	if hasTrailingPathSeparator(relPath) {
 		return "", fmt.Errorf("%w: %q refers to a directory", ErrInvalidPath, relPath)
 	}
 
@@ -180,7 +269,7 @@ func OpenOrCreateContained(rootDir, relPath string) (string, error) {
 		return "", err
 	}
 
-	canonRoot, err := filepath.EvalSymlinks(rootDir)
+	canonRoot, err := resolveCanonicalDir(rootDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve root %s: %w", rootDir, err)
 	}
@@ -193,6 +282,10 @@ func OpenOrCreateContained(rootDir, relPath string) (string, error) {
 	defer func() {
 		_ = root.Close()
 	}()
+
+	if err := ensureRegularOrAbsent(root, cleanRel, relPath); err != nil {
+		return "", err
+	}
 
 	if parent := filepath.Dir(cleanRel); parent != "." {
 		if err := root.MkdirAll(parent, skillDirPerm); err != nil {
@@ -220,7 +313,65 @@ func OpenOrCreateContained(rootDir, relPath string) (string, error) {
 		return "", fmt.Errorf("close %s: %w", relPath, closeErr)
 	}
 
-	return filepath.Join(filepath.Clean(canonRoot), cleanRel), nil
+	return canonicalContainedPath(canonRoot, cleanRel)
+}
+
+func ensureRegularOrAbsent(root *os.Root, cleanRel, origRel string) error {
+	info, err := root.Stat(cleanRel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
+		return classifyRootError(origRel, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s", ErrNotRegularFile, origRel)
+	}
+
+	return nil
+}
+
+func canonicalContainedPath(canonRoot, cleanRel string) (string, error) {
+	joined := filepath.Join(canonRoot, cleanRel)
+
+	resolved, err := filepath.EvalSymlinks(joined)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", cleanRel, err)
+	}
+
+	absResolved := absClean(resolved)
+	if !isWithinRoot(canonRoot, absResolved) {
+		return "", fmt.Errorf("%w: %s", ErrPathEscape, cleanRel)
+	}
+
+	return absResolved, nil
+}
+
+func resolveCanonicalDir(dir string) (string, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("abs %s: %w", dir, err)
+	}
+
+	canonRoot, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve skill root %s: %w", dir, err)
+	}
+
+	canonRoot = absClean(canonRoot)
+
+	rootInfo, err := os.Stat(canonRoot)
+	if err != nil {
+		return "", fmt.Errorf("stat skill root %s: %w", canonRoot, err)
+	}
+
+	if !rootInfo.IsDir() {
+		return "", fmt.Errorf("skill root %s is not a directory", canonRoot)
+	}
+
+	return canonRoot, nil
 }
 
 func copyEntryContained(srcRoot, dstRoot *os.Root, rel string, d fs.DirEntry) error {
@@ -289,10 +440,10 @@ func copyRegularFileContained(srcRoot, dstRoot *os.Root, rel string, mode fs.Fil
 	return nil
 }
 
-func validateContainedSymlink(canonRoot, linkPath string) error {
+func validateContainedSymlink(canonRoot, linkPath string) (string, bool, error) {
 	relFromRoot, err := filepath.Rel(canonRoot, linkPath)
 	if err != nil {
-		return fmt.Errorf("relative path for %s: %w", linkPath, err)
+		return "", false, fmt.Errorf("relative path for %s: %w", linkPath, err)
 	}
 
 	base := canonRoot
@@ -309,7 +460,7 @@ func validateContainedSymlink(canonRoot, linkPath string) error {
 
 		if part == ".." {
 			if base == canonRoot {
-				return fmt.Errorf("%w: %s", ErrPathEscape, relFromRoot)
+				return "", false, fmt.Errorf("%w: %s", ErrPathEscape, relFromRoot)
 			}
 
 			base = filepath.Dir(base)
@@ -321,11 +472,11 @@ func validateContainedSymlink(canonRoot, linkPath string) error {
 
 		done, nextBase, nextRem, stepErr := stepSymlinkPath(canonRoot, linkPath, next, remaining, relFromRoot, visited)
 		if stepErr != nil {
-			return stepErr
+			return "", false, stepErr
 		}
 
 		if done {
-			return nil
+			return "", false, nil
 		}
 
 		base = nextBase
@@ -333,10 +484,19 @@ func validateContainedSymlink(canonRoot, linkPath string) error {
 	}
 
 	if base == canonRoot || isStrictAncestor(base, linkPath) {
-		return fmt.Errorf("%w: %s", ErrSymlinkCycle, relFromRoot)
+		return "", false, fmt.Errorf("%w: %s", ErrSymlinkCycle, relFromRoot)
 	}
 
-	return nil
+	info, err := os.Lstat(base)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return base, false, nil
+		}
+
+		return "", false, fmt.Errorf("lstat %s: %w", base, err)
+	}
+
+	return base, info.IsDir(), nil
 }
 
 func stepSymlinkPath(
@@ -396,6 +556,10 @@ func validateUnresolvedTail(canonRoot, linkPath, current string, remaining []str
 	}
 
 	return nil
+}
+
+func hasTrailingPathSeparator(p string) bool {
+	return strings.HasSuffix(p, "/") || strings.HasSuffix(p, string(filepath.Separator))
 }
 
 func normalizeContainedRelPath(relPath string) (string, error) {

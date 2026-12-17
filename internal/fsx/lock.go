@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // DefaultLockTimeout is the default wait duration for acquiring an advisory lock.
@@ -50,17 +51,12 @@ func (m LockMeta) Format() string {
 
 // ParseLockMeta parses a .lock.meta line into LockMeta.
 func ParseLockMeta(raw string) (LockMeta, bool) {
-	fields := strings.Fields(strings.TrimSpace(raw))
-	if len(fields) == 0 {
-		return LockMeta{}, false
-	}
-
 	var (
 		meta LockMeta
 		seen uint8
 	)
 
-	for _, field := range fields {
+	for field := range strings.FieldsSeq(raw) {
 		key, val, ok := strings.Cut(field, "=")
 		if !ok {
 			continue
@@ -212,6 +208,10 @@ func AcquireLock(ctx context.Context, lockPath, cmd string, timeout time.Duratio
 		return nil, errors.New("acquire lock: path must not be empty")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("acquire lock %s: %w", lockPath, err)
+	}
+
 	if timeout <= 0 {
 		timeout = DefaultLockTimeout
 	}
@@ -293,6 +293,10 @@ func TryLock(lockPath string) (*Lock, bool, error) {
 
 func waitForLock(ctx context.Context, f *os.File, lockPath string, deadline time.Time, timeout time.Duration) error {
 	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("wait for lock %s: %w", lockPath, ctxErr)
+		}
+
 		err := tryLockFile(f)
 		if err == nil {
 			return nil
@@ -300,10 +304,6 @@ func waitForLock(ctx context.Context, f *os.File, lockPath string, deadline time
 
 		if !errors.Is(err, ErrLockBusy) {
 			return fmt.Errorf("lock %s: %w", lockPath, err)
-		}
-
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("wait for lock %s: %w", lockPath, ctxErr)
 		}
 
 		remaining := time.Until(deadline)
@@ -372,7 +372,7 @@ func sanitizeMetaField(s string) string {
 	}
 
 	return strings.Map(func(r rune) rune {
-		if r <= ' ' || r == '=' {
+		if r <= ' ' || unicode.IsSpace(r) || r == '=' {
 			return '_'
 		}
 

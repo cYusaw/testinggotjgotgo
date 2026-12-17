@@ -1,0 +1,179 @@
+package fsx
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type hashEntry struct {
+	relPath   string
+	fullPath  string
+	isSymlink bool
+	mode      fs.FileMode
+}
+
+// HashSkillDir computes a deterministic sha256:<hex> content hash over all
+// non-noise regular files and internal symbolic links in dir, sorted
+// lexicographically by POSIX-normalized relative path. Regular files hash their
+// relative path, normalized mode (0755 or 0644), and bytes; symbolic links hash
+// their relative path and normalized target string without dereferencing.
+func HashSkillDir(dir string) (string, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("stat skill directory %s: %w", dir, err)
+	}
+
+	if !info.IsDir() {
+		return "", fmt.Errorf("skill path %s is not a directory", dir)
+	}
+
+	entries, err := collectSkillEntries(dir)
+	if err != nil {
+		return "", err
+	}
+
+	h := sha256.New()
+
+	for _, entry := range entries {
+		if err := hashSingleEntry(h, entry); err != nil {
+			return "", err
+		}
+	}
+
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func collectSkillEntries(dir string) ([]hashEntry, error) {
+	entries := []hashEntry{}
+
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+
+		if path == dir {
+			return nil
+		}
+
+		if isNoiseEntry(d.Name(), d.IsDir()) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+
+			return nil
+		}
+
+		if d.IsDir() {
+			return nil
+		}
+
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return fmt.Errorf("relative path for %s: %w", path, err)
+		}
+
+		posixRel := filepath.ToSlash(rel)
+
+		if d.Type()&fs.ModeSymlink != 0 {
+			entries = append(entries, hashEntry{
+				relPath:   posixRel,
+				fullPath:  path,
+				isSymlink: true,
+			})
+
+			return nil
+		}
+
+		info, err := d.Info()
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", path, err)
+		}
+
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s", ErrNotRegularFile, posixRel)
+		}
+
+		entries = append(entries, hashEntry{
+			relPath:  posixRel,
+			fullPath: path,
+			mode:     normalizeExecMode(info.Mode()),
+		})
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk skill directory %s: %w", dir, err)
+	}
+
+	slices.SortFunc(entries, func(a, b hashEntry) int {
+		return cmp.Compare(a.relPath, b.relPath)
+	})
+
+	return entries, nil
+}
+
+func hashSingleEntry(w io.Writer, entry hashEntry) error {
+	if entry.isSymlink {
+		target, err := os.Readlink(entry.fullPath)
+		if err != nil {
+			return fmt.Errorf("readlink %s: %w", entry.relPath, err)
+		}
+
+		normTarget := filepath.ToSlash(filepath.Clean(target))
+		_, err = fmt.Fprintf(w, "L\x00%s\x00%s\x00", entry.relPath, normTarget)
+
+		return err
+	}
+
+	f, err := os.Open(entry.fullPath)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", entry.relPath, err)
+	}
+
+	defer func() {
+		_ = f.Close()
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", entry.relPath, err)
+	}
+
+	modeStr := "0644"
+	if entry.mode == skillExecPerm {
+		modeStr = "0755"
+	}
+
+	if _, err := fmt.Fprintf(w, "F\x00%s\x00%s\x00%s\x00", entry.relPath, modeStr, strconv.FormatInt(info.Size(), 10)); err != nil {
+		return err
+	}
+
+	if _, err := io.Copy(w, f); err != nil {
+		return fmt.Errorf("hash %s: %w", entry.relPath, err)
+	}
+
+	_, err = io.WriteString(w, "\x00")
+
+	return err
+}
+
+func isNoiseEntry(name string, isDir bool) bool {
+	if isDir {
+		return name == ".git" || name == "__pycache__"
+	}
+
+	if name == ".DS_Store" || name == "Thumbs.db" {
+		return true
+	}
+
+	return strings.HasPrefix(name, "._") || strings.HasSuffix(name, ".pyc")
+}

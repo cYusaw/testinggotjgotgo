@@ -1,0 +1,198 @@
+package fsx
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+const probeRandomBytes = 8
+
+var (
+	// ErrSymlinkUnsupported indicates the filesystem or OS policy does not permit native symlinks.
+	ErrSymlinkUnsupported = errors.New("native symlinks are not supported")
+
+	// ErrNotSymlink indicates UnlinkOnly was called on an entry that is not a symbolic link.
+	ErrNotSymlink = errors.New("entry is not a symbolic link")
+)
+
+// EntryKind classifies an entry inside a project target directory relative to
+// the library store directory.
+type EntryKind int
+
+const (
+	// EntryMissing indicates no entry exists at the target path.
+	EntryMissing EntryKind = iota
+	// EntryManaged indicates a valid managed symlink pointing to <store>/<skill>.
+	EntryManaged
+	// EntryManagedWrongDest indicates a managed symlink pointing into <store>/ but to a different skill name.
+	EntryManagedWrongDest
+	// EntryManagedDangling indicates a managed symlink whose store entry or linked target does not exist.
+	EntryManagedDangling
+	// EntryUnmanagedSymlink indicates a symlink pointing outside the library store.
+	EntryUnmanagedSymlink
+	// EntryUnmanagedDir indicates a real directory in the target folder.
+	EntryUnmanagedDir
+	// EntryUnmanagedFile indicates a real non-directory, non-symlink file in the target folder.
+	EntryUnmanagedFile
+)
+
+// String returns a human-readable label for EntryKind.
+func (k EntryKind) String() string {
+	switch k {
+	case EntryMissing:
+		return "missing"
+	case EntryManaged:
+		return "managed"
+	case EntryManagedWrongDest:
+		return "managed-wrong-dest"
+	case EntryManagedDangling:
+		return "managed-dangling"
+	case EntryUnmanagedSymlink:
+		return "unmanaged-symlink"
+	case EntryUnmanagedDir:
+		return "unmanaged-dir"
+	case EntryUnmanagedFile:
+		return "unmanaged-file"
+	default:
+		return fmt.Sprintf("unknown(%d)", int(k))
+	}
+}
+
+// CheckSymlinkCapability probes native os.Symlink creation in dir and always
+// removes the probe symlink before returning. On failure it wraps
+// ErrSymlinkUnsupported with an actionable hint for Windows Developer Mode or
+// symlink privileges.
+func CheckSymlinkCapability(dir string) error {
+	if dir == "" {
+		return errors.New("check symlink capability: dir must not be empty")
+	}
+
+	var raw [probeRandomBytes]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Errorf("generate symlink probe name: %w", err)
+	}
+
+	probePath := filepath.Join(dir, ".ars-symlink-probe-"+hex.EncodeToString(raw[:]))
+
+	defer func() {
+		_ = os.Remove(probePath)
+	}()
+
+	if err := os.Symlink(".", probePath); err != nil {
+		return fmt.Errorf(
+			"%w in %s (on Windows, enable Developer Mode or run with symlink creation privileges): %w",
+			ErrSymlinkUnsupported,
+			dir,
+			err,
+		)
+	}
+
+	info, err := os.Lstat(probePath)
+	if err != nil {
+		return fmt.Errorf("verify symlink probe in %s: %w", dir, err)
+	}
+
+	if info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("%w in %s: probe entry is not a symbolic link", ErrSymlinkUnsupported, dir)
+	}
+
+	return nil
+}
+
+// ClassifyTargetEntry inspects entryPath via os.Lstat and a single-hop
+// os.Readlink without dereferencing the final skill segment, so linked skills
+// in storeDir remain classified as managed. It returns the EntryKind, the
+// resolved target path (when entryPath is a symlink), and any unexpected I/O error.
+func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) {
+	info, err := os.Lstat(entryPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return EntryMissing, "", nil
+		}
+
+		return EntryMissing, "", fmt.Errorf("lstat %s: %w", entryPath, err)
+	}
+
+	if info.Mode()&os.ModeSymlink == 0 {
+		if info.IsDir() {
+			return EntryUnmanagedDir, "", nil
+		}
+
+		return EntryUnmanagedFile, "", nil
+	}
+
+	rawTarget, err := os.Readlink(entryPath)
+	if err != nil {
+		return EntryUnmanagedSymlink, "", fmt.Errorf("readlink %s: %w", entryPath, err)
+	}
+
+	resolved := rawTarget
+	if !filepath.IsAbs(resolved) {
+		resolved = filepath.Join(filepath.Dir(entryPath), resolved)
+	}
+
+	resolved = filepath.Clean(resolved)
+	targetParent := filepath.Dir(resolved)
+	targetName := filepath.Base(resolved)
+
+	canonParent := canonicalizeExistingDir(targetParent)
+	cleanStore := filepath.Clean(storeDir)
+	canonStore := canonicalizeExistingDir(storeDir)
+
+	pointsToStore := canonParent == canonStore || filepath.Clean(targetParent) == cleanStore
+	if !pointsToStore {
+		return EntryUnmanagedSymlink, rawTarget, nil
+	}
+
+	resolvedCanon := filepath.Join(canonParent, targetName)
+	entryName := filepath.Base(entryPath)
+
+	if targetName != entryName {
+		return EntryManagedWrongDest, resolvedCanon, nil
+	}
+
+	if _, err := os.Stat(resolvedCanon); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return EntryManagedDangling, resolvedCanon, nil
+		}
+
+		return EntryManagedDangling, resolvedCanon, fmt.Errorf("stat managed target %s: %w", resolvedCanon, err)
+	}
+
+	return EntryManaged, resolvedCanon, nil
+}
+
+// UnlinkOnly removes the symbolic link at path without traversing into or
+// modifying its target. It returns ErrNotSymlink if path is not a symlink.
+func UnlinkOnly(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("lstat %s: %w", path, err)
+	}
+
+	if info.Mode()&os.ModeSymlink == 0 {
+		return fmt.Errorf("%w: %s", ErrNotSymlink, path)
+	}
+
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("unlink %s: %w", path, err)
+	}
+
+	return nil
+}
+
+func canonicalizeExistingDir(dir string) string {
+	cleaned := filepath.Clean(dir)
+
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return cleaned
+	}
+
+	return filepath.Clean(resolved)
+}

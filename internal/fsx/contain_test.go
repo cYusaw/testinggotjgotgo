@@ -1,0 +1,192 @@
+package fsx_test
+
+import (
+	"ars/internal/fsx"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestValidateSkillTreeValid(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "references")
+
+	mustMkdirAll(t, sub)
+	mustWriteFile(t, filepath.Join(dir, skillMarkdownName), "# Skill\n", 0o600)
+	mustSymlink(t, "../"+skillMarkdownName, filepath.Join(sub, "doc.md"))
+
+	if err := fsx.ValidateSkillTree(dir); err != nil {
+		t.Fatalf("ValidateSkillTree() error = %v", err)
+	}
+}
+
+func TestValidateSkillTreeRejections(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects escaping relative symlink", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		mustSymlink(t, "../../etc/passwd", filepath.Join(dir, "escape.txt"))
+
+		if err := fsx.ValidateSkillTree(dir); !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("ValidateSkillTree() = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("rejects absolute symlink", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		mustSymlink(t, "/etc/passwd", filepath.Join(dir, "abs.txt"))
+
+		if err := fsx.ValidateSkillTree(dir); !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("ValidateSkillTree() = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("rejects mutual symlink cycle", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		mustSymlink(t, "b", filepath.Join(dir, "a"))
+		mustSymlink(t, "a", filepath.Join(dir, "b"))
+
+		if err := fsx.ValidateSkillTree(dir); !errors.Is(err, fsx.ErrSymlinkCycle) {
+			t.Fatalf("ValidateSkillTree() = %v, want ErrSymlinkCycle", err)
+		}
+	})
+
+	t.Run("rejects ancestor directory symlink cycle", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		sub := filepath.Join(dir, "sub")
+		mustMkdirAll(t, sub)
+		mustSymlink(t, "..", filepath.Join(sub, "loop"))
+
+		if err := fsx.ValidateSkillTree(dir); !errors.Is(err, fsx.ErrSymlinkCycle) {
+			t.Fatalf("ValidateSkillTree() = %v, want ErrSymlinkCycle", err)
+		}
+	})
+}
+
+func TestCopyDirContained(t *testing.T) {
+	t.Parallel()
+
+	src := t.TempDir()
+	dst := filepath.Join(t.TempDir(), "copied")
+
+	mustMkdirAll(t, filepath.Join(src, "scripts"))
+	mustMkdirAll(t, filepath.Join(src, ".git"))
+	mustWriteFile(t, filepath.Join(src, ".git", "HEAD"), "ref: refs/heads/main\n", 0o600)
+	mustWriteFile(t, filepath.Join(src, skillMarkdownName), "# Demo\n", 0o600)
+	mustWriteFile(t, filepath.Join(src, "scripts", "run.sh"), "#!/bin/sh\necho ok\n", 0o755)
+	mustSymlink(t, skillMarkdownName, filepath.Join(src, "README.md"))
+
+	if err := fsx.CopyDirContained(src, dst); err != nil {
+		t.Fatalf("CopyDirContained() error = %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dst, ".git")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected .git skipped, stat err = %v", err)
+	}
+
+	info, err := os.Stat(filepath.Join(dst, "scripts", "run.sh"))
+	if err != nil {
+		t.Fatalf("stat copied script: %v", err)
+	}
+
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("script mode = %04o, want 0755", info.Mode().Perm())
+	}
+
+	linkTarget, err := os.Readlink(filepath.Join(dst, "README.md"))
+	if err != nil {
+		t.Fatalf("readlink copied README.md: %v", err)
+	}
+
+	if linkTarget != skillMarkdownName {
+		t.Fatalf("symlink target = %q, want %q", linkTarget, skillMarkdownName)
+	}
+}
+
+func TestReadFileContained(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+
+	mustWriteFile(t, outside, "secret", 0o600)
+	mustMkdirAll(t, filepath.Join(root, "sub"))
+	mustWriteFile(t, filepath.Join(root, "sub", "note.txt"), "hello", 0o600)
+	mustSymlink(t, outside, filepath.Join(root, "escape.txt"))
+
+	data, err := fsx.ReadFileContained(root, "sub/note.txt")
+	if err != nil {
+		t.Fatalf("ReadFileContained(valid) error = %v", err)
+	}
+
+	if string(data) != "hello" {
+		t.Fatalf("content = %q, want %q", data, "hello")
+	}
+
+	rejectCases := []struct {
+		name    string
+		relPath string
+	}{
+		{name: "empty", relPath: ""},
+		{name: "dot", relPath: "."},
+		{name: "parent traversal", relPath: "../secret.txt"},
+		{name: "absolute", relPath: outside},
+		{name: "escaping symlink", relPath: "escape.txt"},
+		{name: "directory", relPath: "sub"},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := fsx.ReadFileContained(root, tc.relPath); err == nil {
+				t.Fatalf("ReadFileContained(%q) succeeded, expected error", tc.relPath)
+			}
+		})
+	}
+}
+
+func TestOpenOrCreateContained(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	existing := filepath.Join(root, skillMarkdownName)
+	mustWriteFile(t, existing, "existing content\n", 0o600)
+
+	gotPath, err := fsx.OpenOrCreateContained(root, skillMarkdownName)
+	if err != nil {
+		t.Fatalf("OpenOrCreateContained(existing) error = %v", err)
+	}
+
+	if got := string(mustReadFile(t, gotPath)); got != "existing content\n" {
+		t.Fatalf("existing file was truncated: got %q", got)
+	}
+
+	createdPath, err := fsx.OpenOrCreateContained(root, "notes/deep/todo.md")
+	if err != nil {
+		t.Fatalf("OpenOrCreateContained(new) error = %v", err)
+	}
+
+	if _, err := os.Stat(createdPath); err != nil {
+		t.Fatalf("expected created file to exist: %v", err)
+	}
+
+	mustMkdirAll(t, filepath.Join(root, "adir"))
+
+	for _, bad := range []string{"", ".", "adir", "adir/", "../outside.txt", "/tmp/abs.txt"} {
+		if _, err := fsx.OpenOrCreateContained(root, bad); err == nil {
+			t.Fatalf("OpenOrCreateContained(%q) succeeded, expected error", bad)
+		}
+	}
+}

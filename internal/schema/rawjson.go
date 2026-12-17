@@ -66,7 +66,7 @@ func (*UnsupportedVersionError) Unwrap() error {
 // using a non-colliding filename before an older schemaVersion is rewritten.
 // When projectRoot is non-empty, an 8-character lowercase hex SHA-256 prefix
 // of the canonical project root is prepended so multi-project migrations never
-// collide.
+// collide. Same-second collisions append -2, -3, ... before ".json".
 func BackupBeforeMigration(
 	homeDir string,
 	filePath string,
@@ -85,13 +85,13 @@ func BackupBeforeMigration(
 
 	stem := strings.TrimSuffix(filepath.Base(filePath), ".json")
 	ts := now.UTC().Format(migrationTimestamp)
-	name := fmt.Sprintf("%s-v%d-%s.json", stem, oldVersion, ts)
+	base := fmt.Sprintf("%s-v%d-%s", stem, oldVersion, ts)
 
 	if projectRoot != "" {
 		canon := canonicalizePath(projectRoot)
 		sum := sha256.Sum256([]byte(canon))
 		prefix := hex.EncodeToString(sum[:4])
-		name = fmt.Sprintf("%s-%s", prefix, name)
+		base = fmt.Sprintf("%s-%s", prefix, base)
 	}
 
 	backupDir := filepath.Join(homeDir, "backups", "migrations")
@@ -99,12 +99,36 @@ func BackupBeforeMigration(
 		return "", fmt.Errorf("create migration backup directory %s: %w", backupDir, err)
 	}
 
-	backupPath := filepath.Join(backupDir, name)
+	backupPath, err := nextNonCollidingBackupPath(backupDir, base)
+	if err != nil {
+		return "", err
+	}
+
 	if err := fsx.WriteFileAtomic(backupPath, raw, libraryFileMode, false); err != nil {
 		return "", fmt.Errorf("write migration backup %s: %w", backupPath, err)
 	}
 
 	return backupPath, nil
+}
+
+func nextNonCollidingBackupPath(backupDir, base string) (string, error) {
+	candidate := filepath.Join(backupDir, base+".json")
+	if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+		return candidate, nil
+	} else if err != nil {
+		return "", fmt.Errorf("stat migration backup %s: %w", candidate, err)
+	}
+
+	for suffix := 2; suffix < 10000; suffix++ {
+		candidate = filepath.Join(backupDir, fmt.Sprintf("%s-%d.json", base, suffix))
+		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
+		} else if err != nil {
+			return "", fmt.Errorf("stat migration backup %s: %w", candidate, err)
+		}
+	}
+
+	return "", fmt.Errorf("exhausted migration backup suffixes for %s", base)
 }
 
 func loadOptionalJSONDocument(path, label string) (map[string]jsontext.Value, int, bool, error) {
@@ -232,7 +256,15 @@ func marshalRawValue(v any) (jsontext.Value, error) {
 	return jsontext.Value(data), nil
 }
 
+func isJSONNull(raw jsontext.Value) bool {
+	return raw.Kind() == 'n'
+}
+
 func unmarshalRawValue(path, field string, raw jsontext.Value, dst any) error {
+	if isJSONNull(raw) {
+		return fmt.Errorf("%s: %w: field %q must not be null", path, ErrCorruptJSON, field)
+	}
+
 	if err := json.Unmarshal(raw, dst); err != nil {
 		return fmt.Errorf("%s: %w: field %q: %w", path, ErrCorruptJSON, field, err)
 	}
@@ -244,6 +276,10 @@ func checkSchemaVersion(path string, obj map[string]jsontext.Value) (int, error)
 	raw, ok := obj[schemaVersionKey]
 	if !ok {
 		return 0, fmt.Errorf("%s: %w: missing %q", path, ErrCorruptJSON, schemaVersionKey)
+	}
+
+	if isJSONNull(raw) {
+		return 0, fmt.Errorf("%s: %w: %q must not be null", path, ErrCorruptJSON, schemaVersionKey)
 	}
 
 	var version int

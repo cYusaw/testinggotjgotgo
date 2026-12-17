@@ -7,6 +7,8 @@ import (
 	"testing"
 )
 
+const testEditorNvim = "nvim"
+
 func TestResolveAllConfigDefaults(t *testing.T) {
 	t.Parallel()
 
@@ -30,7 +32,7 @@ func TestResolveEditorPrecedence(t *testing.T) {
 	cfg := NewConfig()
 	envVisual := func(k string) string {
 		if k == "VISUAL" {
-			return "nvim"
+			return testEditorNvim
 		}
 
 		if k == "EDITOR" {
@@ -41,7 +43,7 @@ func TestResolveEditorPrecedence(t *testing.T) {
 	}
 
 	got, err := ResolveConfigValue(cfg, KeyEditor, envVisual)
-	if err != nil || got.Value != "nvim" || got.Source != SourceEnv {
+	if err != nil || got.Value != testEditorNvim || got.Source != SourceEnv {
 		t.Fatalf("VISUAL fallback = (%+v, %v), want nvim/env", got, err)
 	}
 
@@ -183,5 +185,70 @@ func TestConfigValidationErrors(t *testing.T) {
 
 	if _, err := AddConfigKey(cfg, KeyIgnoreMode, []string{IgnoreModeExclude}); !errors.Is(err, ErrNonArrayConfigKey) {
 		t.Fatalf("AddConfigKey non-array err = %v, want ErrNonArrayConfigKey", err)
+	}
+}
+
+func TestResolveEditorEmptyConfigFallsBackToVisual(t *testing.T) {
+	t.Parallel()
+
+	cfg := NewConfig()
+	cfg.Editor = new("")
+
+	envVisual := func(k string) string {
+		if k == "VISUAL" {
+			return testEditorNvim
+		}
+
+		return ""
+	}
+
+	got, err := ResolveConfigValue(cfg, KeyEditor, envVisual)
+	if err != nil || got.Value != testEditorNvim || got.Source != SourceEnv {
+		t.Fatalf("empty config.editor fallback = (%+v, %v), want nvim/env", got, err)
+	}
+}
+
+func TestConfigMutatorsRejectNilConfig(t *testing.T) {
+	t.Parallel()
+
+	if _, err := SetConfigKey(nil, KeyIgnoreMode, IgnoreModeExclude); err == nil {
+		t.Fatal("expected error for SetConfigKey(nil, ...)")
+	}
+
+	if _, err := AddConfigKey(nil, KeyDefaultTargets, []string{testTargetCursor}); err == nil {
+		t.Fatal("expected error for AddConfigKey(nil, ...)")
+	}
+
+	if _, err := RemoveConfigKey(nil, KeyDefaultTargets, []string{testTargetCursor}); err == nil {
+		t.Fatal("expected error for RemoveConfigKey(nil, ...)")
+	}
+
+	if _, err := UnsetConfigKey(nil, KeyIgnoreMode); err == nil {
+		t.Fatal("expected error for UnsetConfigKey(nil, ...)")
+	}
+}
+
+func TestConfigEdgeValuesAndUnknownLintRuleSuggestions(t *testing.T) {
+	t.Parallel()
+
+	cfg := NewConfig()
+
+	if _, err := SetConfigKey(cfg, KeyOverlapThreshold, "1.0"); err != nil {
+		t.Fatalf("SetConfigKey(overlapThreshold=1.0): %v", err)
+	}
+
+	if _, err := SetConfigKey(cfg, KeyOverlapThreshold, "+Inf"); !errors.Is(err, ErrInvalidConfigVal) {
+		t.Fatalf("SetConfigKey(overlapThreshold=+Inf) err = %v, want ErrInvalidConfigVal", err)
+	}
+
+	if _, err := SetConfigKey(cfg, KeyDefaultTargets, `["./`+testTargetCursor+`/","`+DefaultTarget+`"]`); err != nil {
+		t.Fatalf("SetConfigKey(JSON defaultTargets): %v", err)
+	}
+
+	_, err := SetConfigKey(cfg, KeyIgnoreRules, "body-too-lon")
+	ruleErr, ok := errors.AsType[*UnknownLintRuleError](err)
+
+	if !ok || !slices.Contains(ruleErr.Suggestions, "body-too-long") {
+		t.Fatalf("expected UnknownLintRuleError suggesting body-too-long, got %v", err)
 	}
 }

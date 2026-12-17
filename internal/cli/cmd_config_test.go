@@ -295,3 +295,50 @@ func TestConfigListReportsEnvOverrides(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigSetInvalidValueDoesNotCreateLockAndSuggestsLintRule(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	code, out, errOut := runConfigTestCLI(
+		t,
+		testCmdConfig, testSubSet, testKeyIgnoreRules, "body-too-lon",
+		testFlagHome, homeDir, testFlagJSON,
+	)
+	assertExitCode(t, code, ExitUsage, errOut)
+
+	var errEnv ErrorEnvelope
+	if err := json.Unmarshal([]byte(out), &errEnv); err != nil {
+		t.Fatalf("unmarshal error envelope: %v (%q)", err, out)
+	}
+
+	if !slices.Contains(errEnv.Error.Suggestions, "body-too-long") {
+		t.Fatalf("expected body-too-long in suggestions, got %v", errEnv.Error.Suggestions)
+	}
+
+	if _, err := os.Stat(filepath.Join(homeDir, ".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid config set created .lock: %v", err)
+	}
+}
+
+func TestConfigSetEditorReportsPersistedValueNotEnvOverride(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("ARS_EDITOR", "nvim")
+
+	code, out, errOut := runConfigTestCLI(
+		t,
+		testCmdConfig, testSubSet, "editor", "vim",
+		testFlagHome, homeDir, testFlagJSON,
+	)
+	assertExitCode(t, code, ExitOK, errOut)
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("unmarshal set envelope: %v (%q)", err, out)
+	}
+
+	if len(env.Actions) != 1 || env.Actions[0].Detail != "set editor = vim" {
+		t.Fatalf("unexpected action detail when ARS_EDITOR is set: %+v", env.Actions)
+	}
+}

@@ -274,13 +274,21 @@ func runConfigSet(ctx context.Context, env *runEnv, homeDir string, args []strin
 		return err
 	}
 
+	if err := schema.ValidateConfigValue(key, rawVal); err != nil {
+		return mapSchemaConfigError(key, err)
+	}
+
 	return mutateConfig(ctx, env, homeDir, "config set", func(cfg *schema.Config) (bool, ActionItem, string, error) {
 		changed, err := schema.SetConfigKey(cfg, key, rawVal)
 		if err != nil {
 			return false, ActionItem{}, "", mapSchemaConfigError(key, err)
 		}
 
-		resolved, _ := schema.ResolveConfigValue(cfg, key, os.Getenv)
+		resolved, err := schema.ResolveConfigValue(cfg, key, nil)
+		if err != nil {
+			return false, ActionItem{}, "", mapSchemaConfigError(key, err)
+		}
+
 		formatted := formatConfigValue(resolved.Value)
 		action := ActionItem{
 			Kind:   "set",
@@ -334,6 +342,10 @@ func runConfigArrayMutation(
 	key, values := args[0], args[1:]
 	if err := validateArrayConfigKeyForCLI(key); err != nil {
 		return err
+	}
+
+	if err := schema.ValidateArrayValues(key, values); err != nil {
+		return mapSchemaConfigError(key, err)
 	}
 
 	return mutateConfig(ctx, env, homeDir, "config "+spec.kind, func(cfg *schema.Config) (bool, ActionItem, string, error) {
@@ -397,7 +409,7 @@ func mutateConfig(
 	homeDir string,
 	cmdName string,
 	mutate func(cfg *schema.Config) (changed bool, action ActionItem, summary string, err error),
-) error {
+) (retErr error) {
 	cfgPath := filepath.Join(homeDir, "config.json")
 
 	if !env.global.DryRun {
@@ -412,7 +424,12 @@ func mutateConfig(
 		}
 
 		defer func() {
-			_ = lock.Unlock()
+			if unlockErr := lock.Unlock(); unlockErr != nil {
+				retErr = errors.Join(retErr, &RuntimeError{
+					Message: unlockErr.Error(),
+					Err:     unlockErr,
+				})
+			}
 		}()
 	}
 
@@ -536,6 +553,13 @@ func validateArrayConfigKeyForCLI(key string) error {
 }
 
 func mapSchemaConfigError(key string, err error) error {
+	if ruleErr, ok := errors.AsType[*schema.UnknownLintRuleError](err); ok {
+		return &UsageError{
+			Message:     ruleErr.Error(),
+			Suggestions: ruleErr.Suggestions,
+		}
+	}
+
 	switch {
 	case errors.Is(err, schema.ErrProfilesConfigKey):
 		return &UsageError{

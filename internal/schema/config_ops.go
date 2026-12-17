@@ -61,6 +61,23 @@ var (
 	ErrLastDefaultTarget = errors.New("cannot remove the last defaultTargets entry")
 )
 
+// UnknownLintRuleError is returned when lint.ignoreRules contains an unknown
+// rule ID, carrying fuzzy-matched rule ID suggestions.
+type UnknownLintRuleError struct {
+	Rule        string
+	Suggestions []string
+}
+
+// Error implements the error interface.
+func (e *UnknownLintRuleError) Error() string {
+	return fmt.Sprintf("unknown lint rule %q", e.Rule)
+}
+
+// Unwrap returns ErrInvalidConfigVal for errors.Is matching.
+func (*UnknownLintRuleError) Unwrap() error {
+	return ErrInvalidConfigVal
+}
+
 // ResolvedConfigValue pairs a config key with its effective value and origin.
 type ResolvedConfigValue struct {
 	Key    string
@@ -142,40 +159,43 @@ func ResolveConfigValue(cfg *Config, key string, getenv func(string) string) (Re
 		cfg = NewConfig()
 	}
 
-	switch key {
-	case KeyDefaultTargets:
-		return resolveDefaultTargets(cfg), nil
-	case KeyIgnoreMode:
-		return resolveIgnoreMode(cfg), nil
-	case KeyEditor:
-		return resolveEditor(cfg, getenv), nil
-	case KeyMaxMetadataTokens:
-		return resolveMaxMetadataTokens(cfg), nil
-	case KeyMaxDescriptionChars:
-		return resolveMaxDescriptionChars(cfg), nil
-	case KeyMaxBodyLines:
-		return resolveMaxBodyLines(cfg), nil
-	case KeyOverlapThreshold:
-		return resolveOverlapThreshold(cfg), nil
-	case KeyIgnoreRules:
-		return resolveIgnoreRules(cfg), nil
-	default:
-		return ResolvedConfigValue{}, fmt.Errorf("%w: %q", ErrUnknownConfigKey, key)
-	}
+	return resolveKnownConfigValue(cfg, key, getenv), nil
 }
 
 // ResolveAllConfigValues returns all 8 effective global config entries in
 // canonical sorted key order.
 func ResolveAllConfigValues(cfg *Config, getenv func(string) string) []ResolvedConfigValue {
+	if cfg == nil {
+		cfg = NewConfig()
+	}
+
 	res := make([]ResolvedConfigValue, 0, len(allConfigKeys))
 	for _, key := range allConfigKeys {
-		val, err := ResolveConfigValue(cfg, key, getenv)
-		if err == nil {
-			res = append(res, val)
-		}
+		res = append(res, resolveKnownConfigValue(cfg, key, getenv))
 	}
 
 	return res
+}
+
+func resolveKnownConfigValue(cfg *Config, key string, getenv func(string) string) ResolvedConfigValue {
+	switch key {
+	case KeyDefaultTargets:
+		return resolveDefaultTargets(cfg)
+	case KeyIgnoreMode:
+		return resolveIgnoreMode(cfg)
+	case KeyEditor:
+		return resolveEditor(cfg, getenv)
+	case KeyMaxMetadataTokens:
+		return resolveMaxMetadataTokens(cfg)
+	case KeyMaxDescriptionChars:
+		return resolveMaxDescriptionChars(cfg)
+	case KeyMaxBodyLines:
+		return resolveMaxBodyLines(cfg)
+	case KeyOverlapThreshold:
+		return resolveOverlapThreshold(cfg)
+	default:
+		return resolveIgnoreRules(cfg)
+	}
 }
 
 func resolveDefaultTargets(cfg *Config) ResolvedConfigValue {
@@ -217,7 +237,7 @@ func resolveEditor(cfg *Config, getenv func(string) string) ResolvedConfigValue 
 		}
 	}
 
-	if cfg.Editor != nil {
+	if cfg.Editor != nil && *cfg.Editor != "" {
 		return ResolvedConfigValue{Key: KeyEditor, Value: *cfg.Editor, Source: SourceConfig}
 	}
 
@@ -335,10 +355,9 @@ func ParseArrayInput(raw string) ([]string, error) {
 		return items, nil
 	}
 
-	parts := strings.Split(trimmed, ",")
-	out := make([]string, 0, len(parts))
+	out := []string{}
 
-	for _, part := range parts {
+	for part := range strings.SplitSeq(trimmed, ",") {
 		item := strings.TrimSpace(part)
 		if item == "" {
 			return nil, fmt.Errorf("%w: empty item in list %q", ErrInvalidConfigVal, raw)
@@ -350,9 +369,43 @@ func ParseArrayInput(raw string) ([]string, error) {
 	return out, nil
 }
 
+// ValidateConfigValue checks whether rawValue is syntactically and semantically
+// valid for key without mutating any Config.
+func ValidateConfigValue(key, rawValue string) error {
+	_, err := SetConfigKey(NewConfig(), key, rawValue)
+
+	return err
+}
+
+// ValidateArrayValues checks whether all values are valid for an array config
+// key without mutating any Config.
+func ValidateArrayValues(key string, values []string) error {
+	if err := checkArrayConfigKey(key); err != nil {
+		return err
+	}
+
+	if len(values) == 0 {
+		return fmt.Errorf("%w: at least one value is required", ErrInvalidConfigVal)
+	}
+
+	if key == KeyDefaultTargets {
+		_, err := validateTargetPaths(values)
+
+		return err
+	}
+
+	_, err := validateLintRuleIDs(values)
+
+	return err
+}
+
 // SetConfigKey validates rawValue and updates key on cfg. It reports whether
 // cfg was modified.
 func SetConfigKey(cfg *Config, key, rawValue string) (bool, error) {
+	if cfg == nil {
+		return false, errors.New("config is nil")
+	}
+
 	if err := checkConfigKey(key); err != nil {
 		return false, err
 	}
@@ -516,6 +569,10 @@ func setIgnoreRules(cfg *Config, rawValue string) (bool, error) {
 // lint.ignoreRules), seeding from the effective value when unset. It returns
 // the newly added items (empty on idempotent no-op).
 func AddConfigKey(cfg *Config, key string, values []string) ([]string, error) {
+	if cfg == nil {
+		return nil, errors.New("config is nil")
+	}
+
 	if err := checkArrayConfigKey(key); err != nil {
 		return nil, err
 	}
@@ -568,6 +625,10 @@ func AddConfigKey(cfg *Config, key string, values []string) ([]string, error) {
 // lint.ignoreRules entry unsets lint.ignoreRules and prunes an empty lint
 // parent object.
 func RemoveConfigKey(cfg *Config, key string, values []string) ([]string, error) {
+	if cfg == nil {
+		return nil, errors.New("config is nil")
+	}
+
 	if err := checkArrayConfigKey(key); err != nil {
 		return nil, err
 	}
@@ -644,6 +705,10 @@ func removeIgnoreRules(cfg *Config, values []string) ([]string, error) {
 // UnsetConfigKey deletes key from cfg and prunes any resulting empty parent
 // object (tokenBudget or lint). It reports whether cfg was modified.
 func UnsetConfigKey(cfg *Config, key string) (bool, error) {
+	if cfg == nil {
+		return false, errors.New("config is nil")
+	}
+
 	if err := checkConfigKey(key); err != nil {
 		return false, err
 	}
@@ -757,7 +822,10 @@ func validateLintRuleIDs(raw []string) ([]string, error) {
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
 		if !naming.IsValidLintRuleID(item) {
-			return nil, fmt.Errorf("%w: unknown lint rule %q", ErrInvalidConfigVal, item)
+			return nil, &UnknownLintRuleError{
+				Rule:        item,
+				Suggestions: naming.Suggest(item, naming.AllLintRuleIDs(), 3),
+			}
 		}
 
 		out = append(out, item)

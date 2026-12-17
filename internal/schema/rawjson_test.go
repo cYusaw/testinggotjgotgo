@@ -179,3 +179,70 @@ func TestDecodeJSONObjectRejectsInvalidInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupBeforeMigrationSameSecondCollision(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	cfgPath := filepath.Join(homeDir, "config.json")
+	mustWriteFile(t, cfgPath, `{"schemaVersion": 0}`+"\n", 0o600)
+
+	now := time.Date(2026, 12, 17, 10, 15, 30, 0, time.UTC)
+
+	first, err := BackupBeforeMigration(homeDir, cfgPath, 0, "", now)
+	if err != nil {
+		t.Fatalf("first backup: %v", err)
+	}
+
+	second, err := BackupBeforeMigration(homeDir, cfgPath, 0, "", now)
+	if err != nil {
+		t.Fatalf("second backup: %v", err)
+	}
+
+	if first == second {
+		t.Fatalf("expected distinct paths on same-second collision, both got %q", first)
+	}
+
+	if filepath.Base(second) != "config-v0-20261217T101530Z-2.json" {
+		t.Fatalf("second backup name = %q, want config-v0-20261217T101530Z-2.json", filepath.Base(second))
+	}
+}
+
+func TestCheckSchemaVersionRejectsNullFloatStringNegative(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "null", raw: `{"schemaVersion": null}`},
+		{name: "float", raw: `{"schemaVersion": 1.5}`},
+		{name: "string", raw: `{"schemaVersion": "1"}`},
+		{name: "negative", raw: `{"schemaVersion": -1}`},
+		{name: "missing", raw: `{}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfgPath := filepath.Join(t.TempDir(), "config.json")
+			mustWriteFile(t, cfgPath, tc.raw, 0o600)
+
+			if _, err := LoadConfig(cfgPath); !errors.Is(err, ErrCorruptJSON) {
+				t.Fatalf("LoadConfig(%s) err = %v, want ErrCorruptJSON", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestLoadConfigRejectsNullTypedField(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mustWriteFile(t, cfgPath, `{"schemaVersion": 1, "ignoreMode": null}`+"\n", 0o600)
+
+	if _, err := LoadConfig(cfgPath); !errors.Is(err, ErrCorruptJSON) {
+		t.Fatalf("LoadConfig with null ignoreMode err = %v, want ErrCorruptJSON", err)
+	}
+}

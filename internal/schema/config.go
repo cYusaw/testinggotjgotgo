@@ -144,8 +144,7 @@ func decodeConfigScalarField(path, key string, raw jsontext.Value, cfg *Config) 
 			return err
 		}
 
-		normalized := normalizeSortedUnique(targets)
-		cfg.DefaultTargets = &normalized
+		cfg.DefaultTargets = new(normalizeSortedUnique(targets))
 	case KeyIgnoreMode:
 		var mode string
 		if err := unmarshalRawValue(path, key, raw, &mode); err != nil {
@@ -237,8 +236,7 @@ func decodeLintField(path, key string, val jsontext.Value, lc *LintConfig) error
 			return err
 		}
 
-		normalized := normalizeSortedUnique(rules)
-		lc.IgnoreRules = &normalized
+		lc.IgnoreRules = new(normalizeSortedUnique(rules))
 	default:
 		lc.extra[key] = val
 	}

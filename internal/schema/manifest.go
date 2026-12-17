@@ -4,6 +4,7 @@ import (
 	"ars/internal/fsx"
 	"ars/internal/naming"
 	"bytes"
+	"cmp"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -107,7 +108,7 @@ func decodeManifestField(path, key string, raw jsontext.Value, m *Manifest) erro
 
 		m.IgnoreMode = &mode
 	case "targets":
-		return decodeManifestStringSlice(path, key, raw, &m.Targets)
+		return decodeManifestTargets(path, raw, &m.Targets)
 	case profilesFieldKey:
 		return decodeManifestStringSlice(path, key, raw, &m.Profiles)
 	case "enabled":
@@ -131,6 +132,22 @@ func decodeManifestField(path, key string, raw jsontext.Value, m *Manifest) erro
 	default:
 		m.extra[key] = raw
 	}
+
+	return nil
+}
+
+func decodeManifestTargets(path string, raw jsontext.Value, dst *[]string) error {
+	var items []string
+	if err := unmarshalRawValue(path, "targets", raw, &items); err != nil {
+		return err
+	}
+
+	normalized, err := validateTargetPaths(items)
+	if err != nil {
+		return fmt.Errorf("%s: %w: targets: %w", path, ErrCorruptJSON, err)
+	}
+
+	*dst = normalized
 
 	return nil
 }
@@ -268,7 +285,7 @@ func splitShorthandRef(raw string) (string, string, error) {
 		)
 	}
 
-	return body, ref, nil
+	return strings.TrimSuffix(body, "/"), ref, nil
 }
 
 // ParseSourceShorthand parses a GitHub shorthand string of the form
@@ -282,6 +299,10 @@ func ParseSourceShorthand(raw string) (SourceEntry, error) {
 	owner, rest, ok := strings.Cut(body, "/")
 	if !ok || owner == "" || rest == "" {
 		return SourceEntry{}, fmt.Errorf("%w: expected owner/repo[/subpath][@ref], got %q", ErrInvalidSource, raw)
+	}
+
+	if strings.Contains(owner, ".") {
+		return SourceEntry{}, fmt.Errorf("%w: scheme-less host %q requires explicit https:// or ssh:// scheme", ErrInvalidSource, owner)
 	}
 
 	repo, subpath, hasSubpath := strings.Cut(rest, "/")
@@ -315,12 +336,8 @@ func ParseSourceShorthand(raw string) (SourceEntry, error) {
 // NormalizeSourceEntry validates and normalizes a SourceEntry, accepting
 // https://, ssh://, git@host:path, or GitHub owner/repo shorthand in Source.
 func NormalizeSourceEntry(entry SourceEntry) (SourceEntry, error) {
-	if entry.Source == "" {
-		return SourceEntry{}, fmt.Errorf("%w: missing required field \"source\"", ErrInvalidSource)
-	}
-
-	if strings.HasPrefix(entry.Source, "-") {
-		return SourceEntry{}, fmt.Errorf("%w: source must not start with '-': %q", ErrInvalidSource, entry.Source)
+	if entry.Source == "" || strings.HasPrefix(entry.Source, "-") {
+		return SourceEntry{}, fmt.Errorf("%w: invalid source %q", ErrInvalidSource, entry.Source)
 	}
 
 	if err := validateSourceRef(entry.Ref); err != nil {
@@ -343,19 +360,28 @@ func NormalizeSourceEntry(entry SourceEntry) (SourceEntry, error) {
 		return SourceEntry{}, err
 	}
 
-	if normSubpath == "" {
-		normSubpath = extraSubpath
+	if normSubpath != "" && extraSubpath != "" && normSubpath != extraSubpath {
+		return SourceEntry{}, fmt.Errorf(
+			"%w: conflicting subpath %q and inline subpath %q",
+			ErrInvalidSource,
+			normSubpath,
+			extraSubpath,
+		)
 	}
 
-	ref := entry.Ref
-	if ref == "" {
-		ref = extraRef
+	if entry.Ref != "" && extraRef != "" && entry.Ref != extraRef {
+		return SourceEntry{}, fmt.Errorf(
+			"%w: conflicting ref %q and inline ref %q",
+			ErrInvalidSource,
+			entry.Ref,
+			extraRef,
+		)
 	}
 
 	return SourceEntry{
 		Source:  normSource,
-		Subpath: normSubpath,
-		Ref:     ref,
+		Subpath: cmp.Or(normSubpath, extraSubpath),
+		Ref:     cmp.Or(entry.Ref, extraRef),
 		extra:   cloneExtraMap(entry.extra),
 	}, nil
 }
@@ -413,6 +439,10 @@ func validateParsedURL(raw string) error {
 		return fmt.Errorf("%w: parse URL %q: %w", ErrInvalidSource, raw, err)
 	}
 
+	if u.User != nil && strings.HasPrefix(u.User.Username(), "-") {
+		return fmt.Errorf("%w: username must not start with '-' in %q", ErrInvalidSource, raw)
+	}
+
 	host := u.Hostname()
 	if host == "" || strings.HasPrefix(host, "-") || containsControlOrSpace(host) {
 		return fmt.Errorf("%w: invalid hostname in %q", ErrInvalidSource, raw)
@@ -433,11 +463,26 @@ func validateSCPURL(raw string) error {
 	rest := strings.TrimPrefix(raw, "git@")
 
 	host, repoPath, ok := strings.Cut(rest, ":")
-	if !ok || host == "" || strings.HasPrefix(host, "-") || repoPath == "" {
+	if !ok || host == "" || strings.HasPrefix(host, "-") || strings.ContainsAny(host, `/\@`) {
 		return fmt.Errorf("%w: invalid git@host:path source %q", ErrInvalidSource, raw)
 	}
 
+	if repoPath == "" || repoPath == "/" || hasParentTraversal(repoPath) {
+		return fmt.Errorf("%w: invalid repository path in %q", ErrInvalidSource, raw)
+	}
+
 	return nil
+}
+
+func hasParentTraversal(p string) bool {
+	cleaned := strings.ReplaceAll(p, `\`, "/")
+	for seg := range strings.SplitSeq(cleaned, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+
+	return false
 }
 
 func validateGitHubSegment(label, seg string) error {

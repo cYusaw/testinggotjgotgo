@@ -278,14 +278,14 @@ func TestGuardWriteVersionFailClosed(t *testing.T) {
 
 	tmp := t.TempDir()
 
-	if err := guardWriteVersion(filepath.Join(tmp, "neg.json"), -1); !errors.Is(err, ErrCorruptJSON) {
+	if _, _, err := guardWriteVersion(filepath.Join(tmp, "neg.json"), -1); !errors.Is(err, ErrCorruptJSON) {
 		t.Fatalf("negative version err = %v, want ErrCorruptJSON", err)
 	}
 
 	corruptPath := filepath.Join(tmp, "corrupt.json")
 	mustWriteFile(t, corruptPath, "{broken", 0o600)
 
-	if err := guardWriteVersion(corruptPath, CurrentSchemaVersion); !errors.Is(err, ErrCorruptJSON) {
+	if _, _, err := guardWriteVersion(corruptPath, CurrentSchemaVersion); !errors.Is(err, ErrCorruptJSON) {
 		t.Fatalf("corrupt existing file err = %v, want ErrCorruptJSON", err)
 	}
 
@@ -297,7 +297,7 @@ func TestGuardWriteVersionFailClosed(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	if err := guardWriteVersion(linkPath, CurrentSchemaVersion); !errors.Is(err, ErrCorruptJSON) {
+	if _, _, err := guardWriteVersion(linkPath, CurrentSchemaVersion); !errors.Is(err, ErrCorruptJSON) {
 		t.Fatalf("symlink existing file err = %v, want ErrCorruptJSON", err)
 	}
 }
@@ -336,5 +336,23 @@ func TestBackupBeforeMigrationConcurrentSameSecondNoClobber(t *testing.T) {
 		}
 
 		seen[paths[i]] = struct{}{}
+	}
+}
+
+func TestSaveConfigDirectOverwriteOfV0CreatesMigrationBackup(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	cfgPath := filepath.Join(homeDir, "config.json")
+	mustWriteFile(t, cfgPath, `{"schemaVersion": 0}`+"\n", 0o600)
+
+	// Saving a fresh Config without prior LoadConfig must still back up v0.
+	if err := SaveConfig(cfgPath, NewConfig()); err != nil {
+		t.Fatalf("SaveConfig direct overwrite v0: %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(homeDir, "backups", "migrations"))
+	if err != nil || len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "config-v0-") {
+		t.Fatalf("expected direct overwrite migration backup, got %v (err=%v)", entries, err)
 	}
 }

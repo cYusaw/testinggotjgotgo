@@ -470,7 +470,7 @@ func validateParsedURL(raw string) error {
 		return err
 	}
 
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(raw, "?#") {
 		return fmt.Errorf("%w: URL must not include query or fragment in %q", ErrInvalidSource, raw)
 	}
 
@@ -637,7 +637,8 @@ func SaveManifest(path, homeDir string, m *Manifest) error {
 		m = NewManifest()
 	}
 
-	if err := guardWriteVersion(path, m.SchemaVersion); err != nil {
+	onDiskVersion, exists, err := guardWriteVersion(path, m.SchemaVersion)
+	if err != nil {
 		return err
 	}
 
@@ -651,9 +652,9 @@ func SaveManifest(path, homeDir string, m *Manifest) error {
 		return err
 	}
 
-	if m.hasMigration && m.migratedFrom < CurrentSchemaVersion {
+	if oldVer, needBackup := migrationSourceVersion(m.hasMigration, m.migratedFrom, onDiskVersion, exists); needBackup {
 		projectRoot := filepath.Dir(path)
-		if _, err := BackupBeforeMigration(homeDir, path, m.migratedFrom, projectRoot, time.Now()); err != nil {
+		if _, err := BackupBeforeMigration(homeDir, path, oldVer, projectRoot, time.Now()); err != nil {
 			return err
 		}
 	}

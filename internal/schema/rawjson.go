@@ -202,7 +202,8 @@ func saveLibraryJSONDocument(
 	migratedFrom *int,
 	obj map[string]jsontext.Value,
 ) error {
-	if err := guardWriteVersion(path, schemaVersion); err != nil {
+	onDiskVersion, exists, err := guardWriteVersion(path, schemaVersion)
+	if err != nil {
 		return err
 	}
 
@@ -215,8 +216,8 @@ func saveLibraryJSONDocument(
 		return fmt.Errorf("create directory for %s %s: %w", label, path, err)
 	}
 
-	if *hasMigration && *migratedFrom < CurrentSchemaVersion {
-		if _, err := BackupBeforeMigration(filepath.Dir(path), path, *migratedFrom, "", time.Now()); err != nil {
+	if oldVer, needBackup := migrationSourceVersion(*hasMigration, *migratedFrom, onDiskVersion, exists); needBackup {
+		if _, err := BackupBeforeMigration(filepath.Dir(path), path, oldVer, "", time.Now()); err != nil {
 			return err
 		}
 	}
@@ -438,13 +439,13 @@ func checkSchemaVersion(path string, obj map[string]jsontext.Value) (int, error)
 	return version, nil
 }
 
-func guardWriteVersion(path string, version int) error {
+func guardWriteVersion(path string, version int) (int, bool, error) {
 	if version < 0 {
-		return fmt.Errorf("%s: %w: negative %q %d", path, ErrCorruptJSON, schemaVersionKey, version)
+		return 0, false, fmt.Errorf("%s: %w: negative %q %d", path, ErrCorruptJSON, schemaVersionKey, version)
 	}
 
 	if version > CurrentSchemaVersion {
-		return &UnsupportedVersionError{
+		return 0, false, &UnsupportedVersionError{
 			Path:         path,
 			Found:        version,
 			MaxSupported: CurrentSchemaVersion,
@@ -454,31 +455,44 @@ func guardWriteVersion(path string, version int) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return 0, false, nil
 		}
 
-		return fmt.Errorf("stat %s before write: %w", path, err)
+		return 0, false, fmt.Errorf("stat %s before write: %w", path, err)
 	}
 
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s: %w: refusing to overwrite non-regular file", path, ErrCorruptJSON)
+		return 0, false, fmt.Errorf("%s: %w: refusing to overwrite non-regular file", path, ErrCorruptJSON)
 	}
 
 	existing, err := os.ReadFile(path) //nolint:gosec // path is a validated regular library or project JSON path
 	if err != nil {
-		return fmt.Errorf("read %s before write: %w", path, err)
+		return 0, false, fmt.Errorf("read %s before write: %w", path, err)
 	}
 
 	obj, err := decodeJSONObject(path, existing)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 
-	if _, err := checkSchemaVersion(path, obj); err != nil {
-		return err
+	onDiskVersion, err := checkSchemaVersion(path, obj)
+	if err != nil {
+		return 0, false, err
 	}
 
-	return nil
+	return onDiskVersion, true, nil
+}
+
+func migrationSourceVersion(hasMigration bool, migratedFrom, onDiskVersion int, exists bool) (int, bool) {
+	if exists && onDiskVersion < CurrentSchemaVersion {
+		return onDiskVersion, true
+	}
+
+	if hasMigration && migratedFrom < CurrentSchemaVersion {
+		return migratedFrom, true
+	}
+
+	return 0, false
 }
 
 func cloneExtraMap(src map[string]jsontext.Value) map[string]jsontext.Value {

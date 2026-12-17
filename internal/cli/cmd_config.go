@@ -428,13 +428,21 @@ func mutateConfig(
 ) (retErr error) {
 	cfgPath := filepath.Join(homeDir, "config.json")
 
+	var lock *fsx.Lock
+
 	if !env.global.DryRun {
-		lock, err := acquireConfigLock(ctx, homeDir, cmdName)
+		var err error
+
+		lock, err = acquireConfigLock(ctx, homeDir, cmdName)
 		if err != nil {
 			return err
 		}
 
-		defer releaseConfigLock(env, lock, &retErr)
+		defer func() {
+			if lock != nil {
+				releaseConfigLock(env, lock, &retErr)
+			}
+		}()
 	}
 
 	cfg, err := loadConfigForCLI(cfgPath)
@@ -452,6 +460,18 @@ func mutateConfig(
 			return &RuntimeError{
 				Message: err.Error(),
 				Err:     err,
+			}
+		}
+	}
+
+	if lock != nil {
+		unlockErr := lock.Unlock()
+		lock = nil
+
+		if unlockErr != nil {
+			return &RuntimeError{
+				Message: unlockErr.Error(),
+				Err:     unlockErr,
 			}
 		}
 	}

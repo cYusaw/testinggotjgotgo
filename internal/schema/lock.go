@@ -273,7 +273,8 @@ func SaveBackupEntry(path string, be *BackupEntry) error {
 		return errors.New("backup entry is nil")
 	}
 
-	if err := guardWriteVersion(path, be.SchemaVersion); err != nil {
+	onDiskVersion, exists, err := guardWriteVersion(path, be.SchemaVersion)
+	if err != nil {
 		return err
 	}
 
@@ -290,11 +291,11 @@ func SaveBackupEntry(path string, be *BackupEntry) error {
 		return fmt.Errorf("create directory for backup entry %s: %w", path, err)
 	}
 
-	if be.hasMigration && be.migratedFrom < CurrentSchemaVersion {
+	if oldVer, needBackup := migrationSourceVersion(be.hasMigration, be.migratedFrom, onDiskVersion, exists); needBackup {
 		if _, err := BackupBeforeMigration(
 			backupEntryHomeDir(path),
 			path,
-			be.migratedFrom,
+			oldVer,
 			"",
 			time.Now(),
 		); err != nil {

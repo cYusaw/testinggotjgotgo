@@ -204,6 +204,8 @@ func TestManifestHardenedURLAndIdentifierValidation(t *testing.T) {
 		{name: "https invalid port", entry: SourceEntry{Source: "https://github.com:99999/acme/repo.git"}},
 		{name: "https query", entry: SourceEntry{Source: "https://github.com/acme/repo.git?foo=bar"}},
 		{name: "https fragment", entry: SourceEntry{Source: "https://github.com/acme/repo.git#frag"}},
+		{name: "https trailing question", entry: SourceEntry{Source: "https://github.com/acme/repo.git?"}},
+		{name: "https trailing hash", entry: SourceEntry{Source: "https://github.com/acme/repo.git#"}},
 		{name: "https encoded CRLF", entry: SourceEntry{Source: "https://github.com/acme/repo%0d%0a.git"}},
 		{name: "https traversal", entry: SourceEntry{Source: "https://github.com/acme/../secret.git"}},
 		{name: "https slash only", entry: SourceEntry{Source: "https://github.com///"}},

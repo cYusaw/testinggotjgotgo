@@ -116,3 +116,28 @@ func TestHashSkillDirSymlinkedRoot(t *testing.T) {
 		t.Fatalf("symlinked dir hash mismatch: %s != %s", linkHash, realHash)
 	}
 }
+
+func TestHashSkillDirSkipsRegularGitFile(t *testing.T) {
+	t.Parallel()
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	mustWriteFile(t, filepath.Join(dirA, skillMarkdownName), "# Same\n", 0o644)
+	mustWriteFile(t, filepath.Join(dirB, skillMarkdownName), "# Same\n", 0o644)
+	mustWriteFile(t, filepath.Join(dirB, ".git"), "gitdir: /host/path/.git/worktrees/y\n", 0o644)
+
+	hashA, err := fsx.HashSkillDir(dirA)
+	if err != nil {
+		t.Fatalf("HashSkillDir(dirA) error = %v", err)
+	}
+
+	hashB, err := fsx.HashSkillDir(dirB)
+	if err != nil {
+		t.Fatalf("HashSkillDir(dirB) error = %v", err)
+	}
+
+	if hashA != hashB {
+		t.Fatalf("regular .git file affected hash: %s != %s", hashA, hashB)
+	}
+}

@@ -282,20 +282,51 @@ func splitMappingEntry(line sourceLine) (string, string, error) {
 	return key, strings.TrimLeft(rest, " \t"), nil
 }
 
-// findMappingColon locates the mapping separator colon in s. A valid YAML
-// mapping colon must be followed by end-of-line, space, or tab.
+// findMappingColon locates the mapping separator colon in s outside single- or
+// double-quoted strings. A valid YAML mapping colon must be followed by
+// end-of-line, space, or tab.
 func findMappingColon(s string) int {
-	for i := range len(s) {
-		if s[i] != ':' {
+	quote := byte(0)
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			i, quote = advanceQuotedChar(s, i, quote)
+
 			continue
 		}
 
-		if i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t' {
+		if ch == '"' || ch == '\'' {
+			quote = ch
+
+			continue
+		}
+
+		if ch == ':' && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
 			return i
 		}
 	}
 
 	return -1
+}
+
+// advanceQuotedChar advances past one character inside a single- or
+// double-quoted YAML span, handling backslash and doubled-apostrophe escapes.
+func advanceQuotedChar(s string, i int, quote byte) (int, byte) {
+	ch := s[i]
+	if quote == '"' && ch == '\\' && i+1 < len(s) {
+		return i + 1, quote
+	}
+
+	if ch != quote {
+		return i, quote
+	}
+
+	if quote == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+		return i + 1, quote
+	}
+
+	return i, 0
 }
 
 // parseEntryValue parses the value portion of a top-level mapping entry,

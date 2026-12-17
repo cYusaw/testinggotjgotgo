@@ -458,3 +458,32 @@ func TestParseSkillMDYAML12EscapesAndNullLiterals(t *testing.T) {
 		t.Errorf("quoted null/~ must be preserved as strings: %+v", quotedNull)
 	}
 }
+
+func TestParseSkillMDQuotedSequenceScalarsWithColons(t *testing.T) {
+	t.Parallel()
+
+	input := "---\n" +
+		"name: " + testSkillName + "\n" +
+		"description: Valid\n" +
+		"tags:\n" +
+		"  - \"a: 'b'\"\n" +
+		"  - \"note: | keep\"\n" +
+		"  - 'a: \"b\"'\n" +
+		"  - \"quoted:key\": val\n" +
+		"---\nBody\n"
+
+	got, err := ParseSkillMD([]byte(input))
+	if err != nil {
+		t.Fatalf("ParseSkillMD() error = %v", err)
+	}
+
+	if got.Name != testSkillName || got.Description != "Valid" {
+		t.Errorf("got (%q, %q)", got.Name, got.Description)
+	}
+
+	// Unterminated quoted sequence item containing ": [" must still be rejected.
+	bad := "---\nname: " + testSkillName + "\ndescription: Valid\ntags:\n  - \"note: [unclosed\n---\n"
+	if _, err := ParseSkillMD([]byte(bad)); err == nil {
+		t.Error("expected error for unterminated quoted sequence item")
+	}
+}

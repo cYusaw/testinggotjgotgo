@@ -1,0 +1,77 @@
+package lint
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestExtractRelativeLinks(t *testing.T) {
+	t.Parallel()
+
+	body := "" +
+		"See [ref](references/guide.md#section-1) and [local](./extra.md).\n" +
+		"Ignore [web](https://example.com) and [http](http://example.com) and [mail](mailto:a@b.com) and [anchor](#top).\n" +
+		"Inline `[fake](missing-inline.md)` and ``[fake2](missing-inline2.md)`` ignored.\n" +
+		"```markdown\n" +
+		"[fenced](missing-fenced.md)\n" +
+		"```\n" +
+		"~~~\n" +
+		"[tilde-fenced](missing-tilde.md)\n" +
+		"~~~\n" +
+		"After fence [escape](../outside.md) and [titled](scripts/run.sh \"Run\").\n"
+
+	got := extractRelativeLinks(body, 5)
+	want := []markdownLink{
+		{target: "references/guide.md", line: 5},
+		{target: "./extra.md", line: 5},
+		{target: "../outside.md", line: 14},
+		{target: "scripts/run.sh", line: 14},
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("got %d links (%+v), want %d (%+v)", len(got), got, len(want), want)
+	}
+
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("link[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestCheckBrokenLinks(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "references"), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "references", "guide.md"), []byte("# Guide\n"), 0o600); err != nil {
+		t.Fatalf("write guide.md: %v", err)
+	}
+
+	body := []byte(
+		"Valid: [guide](references/guide.md#intro)\n" +
+			"Missing: [nope](references/missing.md)\n" +
+			"Escape: [bad](../outside.md)\n",
+	)
+
+	findings, err := checkBrokenLinks("demo", dir, body, 5)
+	if err != nil {
+		t.Fatalf("checkBrokenLinks() error = %v", err)
+	}
+
+	if len(findings) != 2 {
+		t.Fatalf("got %d findings (%+v), want 2", len(findings), findings)
+	}
+
+	if findings[0].Line != 6 || findings[0].Rule != RuleBrokenLink {
+		t.Errorf("finding[0] = %+v, want broken-link at line 6", findings[0])
+	}
+
+	if findings[1].Line != 7 || findings[1].Rule != RuleBrokenLink {
+		t.Errorf("finding[1] = %+v, want broken-link at line 7", findings[1])
+	}
+}

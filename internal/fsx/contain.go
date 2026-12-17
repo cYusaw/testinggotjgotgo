@@ -542,16 +542,30 @@ func stepSymlinkPath(
 }
 
 func validateUnresolvedTail(canonRoot, linkPath, current string, remaining []string, origRel string) error {
-	parts := make([]string, 0, len(remaining)+1)
-	parts = append(parts, current)
-	parts = append(parts, remaining...)
-
-	final := filepath.Clean(filepath.Join(parts...))
-	if !isWithinRoot(canonRoot, final) {
+	cur := filepath.Clean(current)
+	if !isWithinRoot(canonRoot, cur) {
 		return fmt.Errorf("%w: %s", ErrPathEscape, origRel)
 	}
 
-	if final == canonRoot || isStrictAncestor(final, linkPath) {
+	for _, part := range remaining {
+		if part == "" || part == "." {
+			continue
+		}
+
+		if part == ".." {
+			if cur == canonRoot {
+				return fmt.Errorf("%w: %s", ErrPathEscape, origRel)
+			}
+
+			cur = filepath.Dir(cur)
+
+			continue
+		}
+
+		cur = filepath.Join(cur, part)
+	}
+
+	if cur == canonRoot || isStrictAncestor(cur, linkPath) {
 		return fmt.Errorf("%w: %s", ErrSymlinkCycle, origRel)
 	}
 
@@ -559,7 +573,8 @@ func validateUnresolvedTail(canonRoot, linkPath, current string, remaining []str
 }
 
 func hasTrailingPathSeparator(p string) bool {
-	return strings.HasSuffix(p, "/") || strings.HasSuffix(p, string(filepath.Separator))
+	slash := filepath.ToSlash(p)
+	return strings.HasSuffix(slash, "/") || strings.HasSuffix(slash, "/.")
 }
 
 func normalizeContainedRelPath(relPath string) (string, error) {

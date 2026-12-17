@@ -246,3 +246,30 @@ func TestContainedTrailingSlashAndCanonicalReturn(t *testing.T) {
 		t.Fatalf("expected canonical absolute path ending in %s, got %q", skillMarkdownName, got)
 	}
 }
+
+func TestValidateSkillTreeRejectsDanglingEscapeReenter(t *testing.T) {
+	t.Parallel()
+
+	src := filepath.Join(t.TempDir(), "src-skill")
+	mustMkdirAll(t, src)
+	mustSymlink(t, "missing/../../src-skill/"+skillMarkdownName, filepath.Join(src, "escape"))
+
+	if err := fsx.ValidateSkillTree(src); !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("ValidateSkillTree(dangling escape-and-reenter) = %v, want ErrPathEscape", err)
+	}
+}
+
+func TestContainedRejectsTrailingDotSegment(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	mustWriteFile(t, filepath.Join(root, skillMarkdownName), "# Root\n", 0o600)
+
+	if _, err := fsx.ReadFileContained(root, skillMarkdownName+"/."); !errors.Is(err, fsx.ErrInvalidPath) {
+		t.Fatalf("ReadFileContained(%q) = %v, want ErrInvalidPath", skillMarkdownName+"/.", err)
+	}
+
+	if _, err := fsx.OpenOrCreateContained(root, skillMarkdownName+"/."); !errors.Is(err, fsx.ErrInvalidPath) {
+		t.Fatalf("OpenOrCreateContained(%q) = %v, want ErrInvalidPath", skillMarkdownName+"/.", err)
+	}
+}

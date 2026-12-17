@@ -2,7 +2,7 @@ package cli
 
 import (
 	"bufio"
-	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -40,6 +40,21 @@ type PickerOptions struct {
 	OnConflictRename ConflictRenameFunc
 }
 
+type indexedItem struct {
+	origIdx int
+	item    PickerItem
+}
+
+type pickerState struct {
+	stderr   io.Writer
+	scanner  *bufio.Scanner
+	items    []PickerItem
+	opts     PickerOptions
+	pageSize int
+	filter   string
+	page     int
+}
+
 // RunPicker presents a zero-dependency line-oriented numbered menu on stderr
 // and reads user commands from stdin. It supports 20-row pagination (n/p),
 // single-select or multi-select (e.g. "2", "1,3-5", "a"), case-insensitive
@@ -55,51 +70,58 @@ func RunPicker(
 		return nil, nil
 	}
 
-	pageSize := cmp.Or(opts.PageSize, defaultPickerPageSize)
-	scanner := bufio.NewScanner(stdin)
-	filter := ""
-	page := 0
+	pageSize := opts.PageSize
+	if pageSize <= 0 {
+		pageSize = defaultPickerPageSize
+	}
 
+	state := &pickerState{
+		stderr:   stderr,
+		scanner:  bufio.NewScanner(stdin),
+		items:    items,
+		opts:     opts,
+		pageSize: pageSize,
+	}
+
+	return state.loop()
+}
+
+func (s *pickerState) loop() ([]PickerSelection, error) {
 	for {
-		visible := filterPickerItems(items, filter)
-		totalPages := max(1, (len(visible)+pageSize-1)/pageSize)
-		page = min(page, totalPages-1)
+		visible := filterPickerItems(s.items, s.filter)
+		totalPages := max(1, (len(visible)+s.pageSize-1)/s.pageSize)
+		s.page = min(s.page, totalPages-1)
 
-		renderPickerPage(stderr, opts, visible, filter, page, pageSize, totalPages)
+		s.renderPage(visible, totalPages)
 
-		if !scanner.Scan() {
-			if err := scanner.Err(); err != nil {
+		if !s.scanner.Scan() {
+			if err := s.scanner.Err(); err != nil {
 				return nil, &RuntimeError{Message: fmt.Sprintf("read picker input: %v", err), Err: err}
 			}
 
-			return abortPicker(stderr)
+			return abortPicker(s.stderr)
 		}
 
-		input := strings.TrimSpace(strings.TrimSuffix(scanner.Text(), "\r"))
+		input := strings.TrimSpace(strings.TrimSuffix(s.scanner.Text(), "\r"))
 
-		if handled, nextFilter, nextPage, aborted := handlePickerNav(input, filter, page, totalPages); aborted {
-			return abortPicker(stderr)
-		} else if handled {
-			filter = nextFilter
-			page = nextPage
+		handled, aborted := s.handleNav(input, totalPages)
+		if aborted {
+			return abortPicker(s.stderr)
+		}
 
+		if handled {
 			continue
 		}
 
-		chosen, err := parsePickerSelection(input, visible, opts.MultiSelect)
+		chosen, err := parsePickerSelection(input, visible, s.opts.MultiSelect)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "%v\n", err)
+			_, _ = fmt.Fprintf(s.stderr, "%v\n", err)
 
 			continue
 		}
 
-		return finalizePickerSelections(chosen, opts.OnConflictRename, scanner, stderr)
+		return s.finalizeSelections(chosen)
 	}
-}
-
-type indexedItem struct {
-	origIdx int
-	item    PickerItem
 }
 
 func filterPickerItems(items []PickerItem, filter string) []indexedItem {
@@ -124,36 +146,30 @@ func pickerItemMatches(item PickerItem, needle string) bool {
 		strings.Contains(strings.ToLower(item.Meta), needle)
 }
 
-func renderPickerPage(
-	stderr io.Writer,
-	opts PickerOptions,
-	visible []indexedItem,
-	filter string,
-	page, pageSize, totalPages int,
-) {
-	if opts.Title != "" {
-		_, _ = fmt.Fprintf(stderr, "%s\n", opts.Title)
+func (s *pickerState) renderPage(visible []indexedItem, totalPages int) {
+	if s.opts.Title != "" {
+		_, _ = fmt.Fprintf(s.stderr, "%s\n", s.opts.Title)
 	}
 
-	if filter != "" {
-		_, _ = fmt.Fprintf(stderr, "Filter: %q (%d matching)\n", filter, len(visible))
+	if s.filter != "" {
+		_, _ = fmt.Fprintf(s.stderr, "Filter: %q (%d matching)\n", s.filter, len(visible))
 	}
 
 	if len(visible) == 0 {
-		_, _ = fmt.Fprintln(stderr, "No matching items. Enter '/' to clear filter or 'q' to abort.")
-		_, _ = fmt.Fprint(stderr, "> ")
+		_, _ = fmt.Fprintln(s.stderr, "No matching items. Enter '/' to clear filter or 'q' to abort.")
+		_, _ = fmt.Fprint(s.stderr, "> ")
 
 		return
 	}
 
-	start := page * pageSize
-	end := min(start+pageSize, len(visible))
+	start := s.page * s.pageSize
+	end := min(start+s.pageSize, len(visible))
 
 	for i := start; i < end; i++ {
-		renderPickerRow(stderr, i+1, visible[i].item)
+		renderPickerRow(s.stderr, i+1, visible[i].item)
 	}
 
-	renderPickerPrompt(stderr, opts.MultiSelect, page, totalPages)
+	s.renderPrompt(totalPages)
 }
 
 func renderPickerRow(stderr io.Writer, num int, item PickerItem) {
@@ -175,44 +191,54 @@ func renderPickerRow(stderr io.Writer, num int, item PickerItem) {
 	_, _ = fmt.Fprintln(stderr, b.String())
 }
 
-func renderPickerPrompt(stderr io.Writer, multiSelect bool, page, totalPages int) {
+func (s *pickerState) renderPrompt(totalPages int) {
 	var controls []string
-	if multiSelect {
+	if s.opts.MultiSelect {
 		controls = append(controls, "number(s) e.g. 1,3-5", "a=all")
 	} else {
 		controls = append(controls, "number")
 	}
 
 	if totalPages > 1 {
-		controls = append(controls, fmt.Sprintf("page %d/%d: n=next, p=prev", page+1, totalPages))
+		controls = append(controls, fmt.Sprintf("page %d/%d: n=next, p=prev", s.page+1, totalPages))
 	}
 
 	controls = append(controls, "/term=filter", "/=clear", "q=abort")
-	_, _ = fmt.Fprintf(stderr, "Select [%s]: ", strings.Join(controls, ", "))
+	_, _ = fmt.Fprintf(s.stderr, "Select [%s]: ", strings.Join(controls, ", "))
 }
 
-func handlePickerNav(input, filter string, page, totalPages int) (bool, string, int, bool) {
+func (s *pickerState) handleNav(input string, totalPages int) (bool, bool) {
 	if input == "q" || input == "Q" {
-		return true, filter, page, true
+		return true, true
 	}
 
 	if input == "/" {
-		return true, "", 0, false
+		s.filter = ""
+		s.page = 0
+
+		return true, false
 	}
 
 	if term, ok := strings.CutPrefix(input, "/"); ok {
-		return true, strings.TrimSpace(term), 0, false
+		s.filter = strings.TrimSpace(term)
+		s.page = 0
+
+		return true, false
 	}
 
 	if totalPages > 1 && (input == "n" || input == "N") {
-		return true, filter, min(page+1, totalPages-1), false
+		s.page = min(s.page+1, totalPages-1)
+
+		return true, false
 	}
 
 	if totalPages > 1 && (input == "p" || input == "P") {
-		return true, filter, max(page-1, 0), false
+		s.page = max(s.page-1, 0)
+
+		return true, false
 	}
 
-	return false, filter, page, false
+	return false, false
 }
 
 func parsePickerSelection(input string, visible []indexedItem, multiSelect bool) ([]indexedItem, error) {
@@ -307,19 +333,18 @@ func parseOneIndex(raw string, maxIdx int) (int, error) {
 	return n, nil
 }
 
-func finalizePickerSelections(
-	chosen []indexedItem,
-	onConflict ConflictRenameFunc,
-	scanner *bufio.Scanner,
-	stderr io.Writer,
-) ([]PickerSelection, error) {
+func (s *pickerState) finalizeSelections(chosen []indexedItem) ([]PickerSelection, error) {
 	selections := make([]PickerSelection, 0, len(chosen))
 
 	for _, entry := range chosen {
 		chosenName := entry.item.Name
-		if entry.item.Conflict && onConflict != nil {
-			renamed, err := onConflict(entry.item, scanner, stderr)
+		if entry.item.Conflict && s.opts.OnConflictRename != nil {
+			renamed, err := s.opts.OnConflictRename(entry.item, s.scanner, s.stderr)
 			if err != nil {
+				if _, isAbort := errors.AsType[*AbortError](err); isAbort {
+					return abortPicker(s.stderr)
+				}
+
 				return nil, err
 			}
 

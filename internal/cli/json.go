@@ -91,29 +91,24 @@ func WriteJSON(w io.Writer, v any, pretty bool) error {
 	return nil
 }
 
-func writeErrorOutput(
-	stdout, stderr io.Writer,
-	code int,
-	body ErrorBody,
-	jsonMode, stdoutIsTTY bool,
-) int {
+func (e *runEnv) writeErrorOutput(code int, body ErrorBody, jsonMode bool) int {
 	body.Code = code
 
 	if jsonMode {
-		if err := WriteJSON(stdout, ErrorEnvelope{Error: body}, stdoutIsTTY); err != nil {
-			_, _ = fmt.Fprintf(stderr, "ars: %v\n", err)
+		if err := WriteJSON(e.stdout, ErrorEnvelope{Error: body}, e.stdoutIsTTY); err != nil {
+			_, _ = fmt.Fprintf(e.stderr, "ars: %v\n", err)
 
 			return ExitRuntime
 		}
 	}
 
-	_, _ = fmt.Fprintf(stderr, "ars: %s\n", body.Message)
+	_, _ = fmt.Fprintf(e.stderr, "ars: %s\n", body.Message)
 	if len(body.Suggestions) > 0 {
-		_, _ = fmt.Fprintf(stderr, "Did you mean: %s?\n", strings.Join(body.Suggestions, ", "))
+		_, _ = fmt.Fprintf(e.stderr, "Did you mean: %s?\n", strings.Join(body.Suggestions, ", "))
 	}
 
 	if body.Hint != "" {
-		_, _ = fmt.Fprintf(stderr, "Hint: %s\n", body.Hint)
+		_, _ = fmt.Fprintf(e.stderr, "Hint: %s\n", body.Hint)
 	}
 
 	return code

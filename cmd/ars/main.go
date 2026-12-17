@@ -9,7 +9,13 @@ import (
 
 func main() {
 	ctx, cancel := cli.WithSignalContext(context.Background())
-	code := cli.Run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	code := cli.Run(
+		ctx,
+		os.Args[1:],
+		os.Stdin,
+		os.Stdout,
+		os.Stderr,
+	)
 
 	cancel()
 	os.Exit(code)

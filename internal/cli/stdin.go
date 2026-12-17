@@ -4,33 +4,24 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
 // ReadSkillNamesFromStdin resolves skill names when positional arguments
 // contain the "-" stdin sentinel. It rejects "-" on a TTY or combined with
-// explicit skill names. When stdin yields zero non-blank lines, it returns
-// ErrEmptyStdinSelection so callers can exit cleanly with ExitOK.
+// any other argument (including duplicate "-"). When stdin yields zero
+// non-blank lines, it returns ErrEmptyStdinSelection so callers can exit
+// cleanly with ExitOK.
 func ReadSkillNamesFromStdin(r io.Reader, stdinIsTTY bool, positional []string) ([]string, error) {
-	hasDash := false
-	hasOther := false
-
-	for _, arg := range positional {
-		if arg == "-" {
-			hasDash = true
-		} else {
-			hasOther = true
-		}
-	}
-
-	if !hasDash {
+	if !slices.Contains(positional, "-") {
 		return positional, nil
 	}
 
-	if hasOther {
+	if len(positional) > 1 {
 		return nil, &UsageError{
-			Message: "cannot combine '-' stdin input with explicit skill names",
-			Hint:    "pass either skill names or '-' alone",
+			Message: "cannot combine '-' stdin input with other positional arguments",
+			Hint:    "pass either skill names or a single '-' alone",
 		}
 	}
 

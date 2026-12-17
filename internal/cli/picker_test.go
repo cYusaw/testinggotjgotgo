@@ -121,6 +121,30 @@ func TestRunPicker_PaginationAndFilter(t *testing.T) {
 		}
 	})
 
+	t.Run("negative PageSize falls back to default", func(t *testing.T) {
+		t.Parallel()
+
+		var stderr bytes.Buffer
+
+		got, err := cli.RunPicker(
+			strings.NewReader("1\n"),
+			&stderr,
+			makePickerItems(3),
+			cli.PickerOptions{PageSize: -5},
+		)
+		if err != nil {
+			t.Fatalf("RunPicker error: %v", err)
+		}
+
+		if len(got) != 1 || got[0].Item.Name != "skill-01" {
+			t.Fatalf("got %+v, want skill-01", got)
+		}
+
+		if !strings.Contains(stderr.String(), "skill-01") {
+			t.Errorf("expected rendered rows on stderr, got %q", stderr.String())
+		}
+	})
+
 	t.Run("filter term and clear filter", func(t *testing.T) {
 		t.Parallel()
 
@@ -214,6 +238,34 @@ func TestRunPicker_AbortAndConflictRename(t *testing.T) {
 
 		if len(got) != 1 || got[0].ChosenName != "review-alt" {
 			t.Fatalf("got %+v, want ChosenName=review-alt", got)
+		}
+	})
+
+	t.Run("conflict rename abort prints Aborted", func(t *testing.T) {
+		t.Parallel()
+
+		items := []cli.PickerItem{
+			{Name: "review", Badge: "[conflict: different source]", Conflict: true},
+		}
+
+		var stderr bytes.Buffer
+
+		_, err := cli.RunPicker(
+			strings.NewReader("1\n"),
+			&stderr,
+			items,
+			cli.PickerOptions{
+				OnConflictRename: func(_ cli.PickerItem, _ *bufio.Scanner, _ io.Writer) (string, error) {
+					return "", &cli.AbortError{}
+				},
+			},
+		)
+		if _, ok := errors.AsType[*cli.AbortError](err); !ok {
+			t.Fatalf("err = %v, want *AbortError", err)
+		}
+
+		if !strings.Contains(stderr.String(), "Aborted.") {
+			t.Errorf("stderr = %q, want Aborted.", stderr.String())
 		}
 	})
 }

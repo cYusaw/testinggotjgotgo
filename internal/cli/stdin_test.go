@@ -54,6 +54,15 @@ func TestReadSkillNamesFromStdin(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects duplicate dash", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := cli.ReadSkillNamesFromStdin(strings.NewReader("alpha\n"), false, []string{"-", "-"})
+		if _, ok := errors.AsType[*cli.UsageError](err); !ok {
+			t.Fatalf("err = %v, want *UsageError", err)
+		}
+	})
+
 	t.Run("passthrough without dash", func(t *testing.T) {
 		t.Parallel()
 

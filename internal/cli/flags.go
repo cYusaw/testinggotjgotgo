@@ -56,6 +56,14 @@ type GlobalOptions struct {
 	Version bool
 }
 
+type flagParser struct {
+	args     []string
+	byLong   map[string]FlagDef
+	byShort  map[string]FlagDef
+	allNames []string
+	res      *ParsedFlags
+}
+
 // GlobalFlagDefs returns the shared global flag definitions accepted before or
 // after any subcommand.
 func GlobalFlagDefs() []FlagDef {
@@ -123,29 +131,35 @@ func (g GlobalOptions) ColorEnabled(stdoutIsTTY bool) bool {
 // be passed individually (bundled short flags like "-ny" are rejected).
 func ParseFlags(args []string, defs []FlagDef) (*ParsedFlags, error) {
 	byLong, byShort, allNames := indexFlagDefs(defs)
-	res := &ParsedFlags{
-		Bools:        make(map[string]bool),
-		Strings:      make(map[string]string),
-		StringSlices: make(map[string][]string),
-		Ints:         make(map[string]int),
+	p := &flagParser{
+		args:     args,
+		byLong:   byLong,
+		byShort:  byShort,
+		allNames: allNames,
+		res: &ParsedFlags{
+			Bools:        make(map[string]bool),
+			Strings:      make(map[string]string),
+			StringSlices: make(map[string][]string),
+			Ints:         make(map[string]int),
+		},
 	}
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 
 		if tok == "--" {
-			res.Positionals = append(res.Positionals, args[i+1:]...)
+			p.res.Positionals = append(p.res.Positionals, args[i+1:]...)
 
 			break
 		}
 
 		if tok == "-" || !strings.HasPrefix(tok, "-") {
-			res.Positionals = append(res.Positionals, tok)
+			p.res.Positionals = append(p.res.Positionals, tok)
 
 			continue
 		}
 
-		consumed, err := parseFlagToken(args, i, byLong, byShort, allNames, res)
+		consumed, err := p.parseToken(i)
 		if err != nil {
 			return nil, err
 		}
@@ -153,7 +167,7 @@ func ParseFlags(args []string, defs []FlagDef) (*ParsedFlags, error) {
 		i += consumed
 	}
 
-	return res, nil
+	return p.res, nil
 }
 
 func indexFlagDefs(defs []FlagDef) (map[string]FlagDef, map[string]FlagDef, []string) {
@@ -173,51 +187,31 @@ func indexFlagDefs(defs []FlagDef) (map[string]FlagDef, map[string]FlagDef, []st
 	return byLong, byShort, names
 }
 
-func parseFlagToken(
-	args []string,
-	idx int,
-	byLong, byShort map[string]FlagDef,
-	allNames []string,
-	res *ParsedFlags,
-) (int, error) {
-	tok := args[idx]
-
-	if strings.HasPrefix(tok, "--") {
-		return parseLongFlag(args, idx, byLong, allNames, res)
+func (p *flagParser) parseToken(idx int) (int, error) {
+	if strings.HasPrefix(p.args[idx], "--") {
+		return p.parseLong(idx)
 	}
 
-	return parseShortFlag(args, idx, byShort, allNames, res)
+	return p.parseShort(idx)
 }
 
-func parseLongFlag(
-	args []string,
-	idx int,
-	byLong map[string]FlagDef,
-	allNames []string,
-	res *ParsedFlags,
-) (int, error) {
-	raw := strings.TrimPrefix(args[idx], "--")
+func (p *flagParser) parseLong(idx int) (int, error) {
+	raw := strings.TrimPrefix(p.args[idx], "--")
 	name, eqVal, hasEq := strings.Cut(raw, "=")
 
-	def, ok := byLong[name]
+	def, ok := p.byLong[name]
 	if !ok {
 		return 0, &UsageError{
 			Message:     fmt.Sprintf("unknown flag %q", "--"+name),
-			Suggestions: naming.Suggest("--"+name, allNames, 3),
+			Suggestions: naming.Suggest("--"+name, p.allNames, 3),
 		}
 	}
 
-	return applyFlagValue(def, "--"+name, args, idx, eqVal, hasEq, res)
+	return p.applyValue(def, "--"+name, idx, eqVal, hasEq)
 }
 
-func parseShortFlag(
-	args []string,
-	idx int,
-	byShort map[string]FlagDef,
-	allNames []string,
-	res *ParsedFlags,
-) (int, error) {
-	raw := strings.TrimPrefix(args[idx], "-")
+func (p *flagParser) parseShort(idx int) (int, error) {
+	raw := strings.TrimPrefix(p.args[idx], "-")
 	name, eqVal, hasEq := strings.Cut(raw, "=")
 
 	if len(name) != 1 {
@@ -227,41 +221,39 @@ func parseShortFlag(
 		}
 	}
 
-	def, ok := byShort[name]
+	def, ok := p.byShort[name]
 	if !ok {
 		return 0, &UsageError{
 			Message:     fmt.Sprintf("unknown flag %q", "-"+name),
-			Suggestions: naming.Suggest("--"+name, allNames, 3),
+			Suggestions: naming.Suggest("--"+name, p.allNames, 3),
 		}
 	}
 
-	return applyFlagValue(def, "-"+name, args, idx, eqVal, hasEq, res)
+	return p.applyValue(def, "-"+name, idx, eqVal, hasEq)
 }
 
-func applyFlagValue(
+func (p *flagParser) applyValue(
 	def FlagDef,
 	display string,
-	args []string,
 	idx int,
 	eqVal string,
 	hasEq bool,
-	res *ParsedFlags,
 ) (int, error) {
 	if def.Kind == FlagBool {
-		return applyBoolFlag(def.Long, display, eqVal, hasEq, res)
+		return p.applyBool(def.Long, display, eqVal, hasEq)
 	}
 
 	val := eqVal
 	consumed := 0
 
 	if !hasEq {
-		if idx+1 >= len(args) {
+		if idx+1 >= len(p.args) {
 			return 0, &UsageError{
 				Message: fmt.Sprintf("flag %s requires a value", display),
 			}
 		}
 
-		val = args[idx+1]
+		val = p.args[idx+1]
 		consumed = 1
 	}
 
@@ -269,9 +261,9 @@ func applyFlagValue(
 	case FlagBool:
 		return 0, nil
 	case FlagString:
-		res.Strings[def.Long] = val
+		p.res.Strings[def.Long] = val
 	case FlagStringSlice:
-		res.StringSlices[def.Long] = append(res.StringSlices[def.Long], val)
+		p.res.StringSlices[def.Long] = append(p.res.StringSlices[def.Long], val)
 	case FlagInt:
 		n, err := strconv.Atoi(val)
 		if err != nil {
@@ -280,15 +272,20 @@ func applyFlagValue(
 			}
 		}
 
-		res.Ints[def.Long] = n
+		p.res.Ints[def.Long] = n
 	}
 
 	return consumed, nil
 }
 
-func applyBoolFlag(longName, display, eqVal string, hasEq bool, res *ParsedFlags) (int, error) {
+func (p *flagParser) applyBool(
+	longName string,
+	display string,
+	eqVal string,
+	hasEq bool,
+) (int, error) {
 	if !hasEq {
-		res.Bools[longName] = true
+		p.res.Bools[longName] = true
 
 		return 0, nil
 	}
@@ -300,7 +297,7 @@ func applyBoolFlag(longName, display, eqVal string, hasEq bool, res *ParsedFlags
 		}
 	}
 
-	res.Bools[longName] = parsed
+	p.res.Bools[longName] = parsed
 
 	return 0, nil
 }

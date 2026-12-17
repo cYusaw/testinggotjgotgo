@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
+	"strconv"
+	"strings"
 )
 
 // Version is overridden at build time via ldflags.
@@ -107,46 +110,55 @@ func defaultRegistry() map[string]commandSpec {
 }
 
 func dispatch(ctx context.Context, env *runEnv, args []string) int {
-	cmdName, rest := extractCommandName(args, env.registry)
+	cmdName, leadingFlags, rest := extractCommandName(args)
 	if cmdName == "" {
 		return dispatchNoCommand(ctx, env, args)
 	}
 
 	spec, ok := env.registry[cmdName]
 	if !ok {
-		return dispatchUnknownCommand(env, cmdName, args)
+		if len(leadingFlags) > 0 {
+			if _, err := ParseFlags(leadingFlags, GlobalFlagDefs()); err != nil {
+				return handleCommandError(ctx, env, err, hasJSONFlag(args))
+			}
+		}
+
+		return dispatchUnknownCommand(ctx, env, cmdName, args)
 	}
 
 	defs := append(GlobalFlagDefs(), spec.flags...)
 
 	parsed, err := ParseFlags(rest, defs)
 	if err != nil {
-		return handleCommandError(env, err, hasJSONFlag(args))
+		return handleCommandError(ctx, env, err, hasJSONFlag(args))
 	}
 
 	global, err := ResolveGlobalOptions(parsed)
 	if err != nil {
-		return handleCommandError(env, err, parsed.Bools["json"])
+		return handleCommandError(ctx, env, err, parsed.Bools["json"])
 	}
 
 	env.global = global
 
 	if global.Help && spec.name != cmdHelpName {
 		if global.JSON {
-			return handleCommandError(env, &UsageError{
-				Message: "command \"help\" does not support --json",
-			}, true)
+			return handleCommandError(
+				ctx,
+				env,
+				&UsageError{Message: "command \"help\" does not support --json"},
+				true,
+			)
 		}
 
 		if err := printCommandHelp(env.stdout, spec); err != nil {
-			return handleCommandError(env, err, false)
+			return handleCommandError(ctx, env, err, false)
 		}
 
 		return ExitOK
 	}
 
 	if err := spec.run(ctx, env, parsed); err != nil {
-		return handleCommandError(env, err, global.JSON)
+		return handleCommandError(ctx, env, err, global.JSON)
 	}
 
 	return ExitOK
@@ -155,54 +167,61 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 func dispatchNoCommand(ctx context.Context, env *runEnv, args []string) int {
 	parsed, err := ParseFlags(args, GlobalFlagDefs())
 	if err != nil {
-		return handleCommandError(env, err, hasJSONFlag(args))
+		return handleCommandError(ctx, env, err, hasJSONFlag(args))
 	}
 
 	global, err := ResolveGlobalOptions(parsed)
 	if err != nil {
-		return handleCommandError(env, err, parsed.Bools["json"])
+		return handleCommandError(ctx, env, err, parsed.Bools["json"])
 	}
 
 	env.global = global
 
 	if global.Version {
 		if err := runVersion(ctx, env, parsed); err != nil {
-			return handleCommandError(env, err, global.JSON)
+			return handleCommandError(ctx, env, err, global.JSON)
 		}
 
 		return ExitOK
 	}
 
+	if len(parsed.Positionals) > 0 {
+		return dispatchUnknownCommand(ctx, env, parsed.Positionals[0], args)
+	}
+
 	if global.JSON {
-		return handleCommandError(env, &UsageError{
-			Message: "command \"help\" does not support --json",
-		}, true)
+		return handleCommandError(
+			ctx,
+			env,
+			&UsageError{Message: "command \"help\" does not support --json"},
+			true,
+		)
 	}
 
 	if err := printRootUsage(env.stdout, env.registry); err != nil {
-		return handleCommandError(env, err, false)
+		return handleCommandError(ctx, env, err, false)
 	}
 
 	return ExitOK
 }
 
-func dispatchUnknownCommand(env *runEnv, cmdName string, args []string) int {
+func dispatchUnknownCommand(ctx context.Context, env *runEnv, cmdName string, args []string) int {
 	candidates := registeredCommandNames(env.registry)
 	err := &UsageError{
 		Message:     fmt.Sprintf("unknown command %q", cmdName),
 		Suggestions: naming.Suggest(cmdName, candidates, 3),
 	}
 
-	return handleCommandError(env, err, hasJSONFlag(args))
+	return handleCommandError(ctx, env, err, hasJSONFlag(args))
 }
 
-func extractCommandName(args []string, _ map[string]commandSpec) (string, []string) {
+func extractCommandName(args []string) (string, []string, []string) {
 	globalByLong, globalByShort, _ := indexFlagDefs(GlobalFlagDefs())
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
-			return "", args
+			return "", args[:i], args
 		}
 
 		if tok == "-" || !hasFlagPrefix(tok) {
@@ -210,7 +229,7 @@ func extractCommandName(args []string, _ map[string]commandSpec) (string, []stri
 			rest = append(rest, args[:i]...)
 			rest = append(rest, args[i+1:]...)
 
-			return tok, rest
+			return tok, args[:i], rest
 		}
 
 		if flagTakesSeparateValue(tok, globalByLong, globalByShort) {
@@ -218,7 +237,7 @@ func extractCommandName(args []string, _ map[string]commandSpec) (string, []stri
 		}
 	}
 
-	return "", args
+	return "", args, args
 }
 
 func hasFlagPrefix(tok string) bool {
@@ -226,43 +245,62 @@ func hasFlagPrefix(tok string) bool {
 }
 
 func flagTakesSeparateValue(tok string, byLong, byShort map[string]FlagDef) bool {
-	if len(tok) > 2 && tok[:2] == "--" {
-		name := tok[2:]
-		for j := range len(name) {
-			if name[j] == '=' {
-				return false
-			}
+	if name, ok := strings.CutPrefix(tok, "--"); ok && name != "" {
+		if strings.Contains(name, "=") {
+			return false
 		}
 
-		def, ok := byLong[name]
+		def, exists := byLong[name]
 
-		return ok && def.Kind != FlagBool
+		return exists && def.Kind != FlagBool
 	}
 
 	if len(tok) == 2 && tok[0] == '-' {
-		def, ok := byShort[tok[1:]]
+		def, exists := byShort[tok[1:]]
 
-		return ok && def.Kind != FlagBool
+		return exists && def.Kind != FlagBool
 	}
 
 	return false
 }
 
 func hasJSONFlag(args []string) bool {
-	for _, tok := range args {
+	globalByLong, globalByShort, _ := indexFlagDefs(GlobalFlagDefs())
+	jsonMode := false
+
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
 		if tok == "--" {
-			return false
+			break
 		}
 
-		if tok == "--json" || tok == "--json=true" {
-			return true
+		if tok == "--json" {
+			jsonMode = true
+
+			continue
+		}
+
+		if val, ok := strings.CutPrefix(tok, "--json="); ok {
+			if parsed, err := strconv.ParseBool(val); err == nil {
+				jsonMode = parsed
+			}
+
+			continue
+		}
+
+		if flagTakesSeparateValue(tok, globalByLong, globalByShort) {
+			i++
 		}
 	}
 
-	return false
+	return jsonMode
 }
 
-func handleCommandError(env *runEnv, err error, jsonMode bool) int {
+func handleCommandError(ctx context.Context, env *runEnv, err error, jsonMode bool) int {
+	if sigCode, ok := signalExitCode(ctx); ok {
+		return sigCode
+	}
+
 	if errors.Is(err, ErrEmptyStdinSelection) {
 		return ExitOK
 	}
@@ -272,9 +310,7 @@ func handleCommandError(env *runEnv, err error, jsonMode bool) int {
 	}
 
 	if usageErr, ok := errors.AsType[*UsageError](err); ok {
-		return writeErrorOutput(
-			env.stdout,
-			env.stderr,
+		return env.writeErrorOutput(
 			ExitUsage,
 			ErrorBody{
 				Message:     usageErr.Message,
@@ -282,31 +318,24 @@ func handleCommandError(env *runEnv, err error, jsonMode bool) int {
 				Suggestions: usageErr.Suggestions,
 			},
 			jsonMode,
-			env.stdoutIsTTY,
 		)
 	}
 
 	if rtErr, ok := errors.AsType[*RuntimeError](err); ok {
-		return writeErrorOutput(
-			env.stdout,
-			env.stderr,
+		return env.writeErrorOutput(
 			ExitRuntime,
 			ErrorBody{
 				Message: rtErr.Message,
 				Hint:    rtErr.Hint,
 			},
 			jsonMode,
-			env.stdoutIsTTY,
 		)
 	}
 
-	return writeErrorOutput(
-		env.stdout,
-		env.stderr,
+	return env.writeErrorOutput(
 		ExitRuntime,
 		ErrorBody{Message: err.Error()},
 		jsonMode,
-		env.stdoutIsTTY,
 	)
 }
 
@@ -358,14 +387,7 @@ func runVersion(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 }
 
 func registeredCommandNames(registry map[string]commandSpec) []string {
-	names := make([]string, 0, len(registry))
-	for name := range registry {
-		names = append(names, name)
-	}
-
-	slices.Sort(names)
-
-	return names
+	return slices.Sorted(maps.Keys(registry))
 }
 
 func printRootUsage(w io.Writer, registry map[string]commandSpec) error {

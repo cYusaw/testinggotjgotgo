@@ -4,27 +4,80 @@ import (
 	"bytes"
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
 
 const (
-	testCmdVersion = "version"
-	testFlagJSON   = "--json"
+	testCmdVersion    = "version"
+	testFlagJSON      = "--json"
+	testBadCmd        = "versin"
+	testUnknownBadCmd = `unknown command "versin"`
 )
 
-func TestRun(t *testing.T) {
+type cliTestCase struct {
+	name           string
+	args           []string
+	wantCode       int
+	wantStdout     string
+	wantNoStdout   bool
+	wantStderr     string
+	wantNoFullHelp bool
+}
+
+func runCLITestCases(t *testing.T, tests []cliTestCase) {
+	t.Helper()
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout, stderr bytes.Buffer
+
+			got := Run(
+				t.Context(),
+				tc.args,
+				strings.NewReader(""),
+				&stdout,
+				&stderr,
+			)
+			if got != tc.wantCode {
+				t.Fatalf(
+					"Run(%v) = %d, want %d (stdout=%q stderr=%q)",
+					tc.args,
+					got,
+					tc.wantCode,
+					stdout.String(),
+					stderr.String(),
+				)
+			}
+
+			if tc.wantNoStdout && stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+
+			if tc.wantStdout != "" && !strings.Contains(stdout.String(), tc.wantStdout) {
+				t.Errorf("stdout = %q, want substring %q", stdout.String(), tc.wantStdout)
+			}
+
+			if tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Errorf("stderr = %q, want substring %q", stderr.String(), tc.wantStderr)
+			}
+
+			if tc.wantNoFullHelp && strings.Contains(stderr.String(), "Usage: ars <command>") {
+				t.Errorf("stderr unexpectedly dumped full usage: %q", stderr.String())
+			}
+		})
+	}
+}
+
+func TestRun_HelpAndVersion(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name           string
-		args           []string
-		wantCode       int
-		wantStdout     string
-		wantStderr     string
-		wantNoFullHelp bool
-	}{
+	runCLITestCases(t, []cliTestCase{
 		{
 			name:       "no args prints usage",
 			args:       nil,
@@ -42,13 +95,6 @@ func TestRun(t *testing.T) {
 			args:       []string{cmdHelpName, testCmdVersion},
 			wantCode:   ExitOK,
 			wantStdout: "Usage: ars version [--json]",
-		},
-		{
-			name:           "help unknown command suggests match",
-			args:           []string{cmdHelpName, "versin"},
-			wantCode:       ExitUsage,
-			wantStderr:     "Did you mean: version?",
-			wantNoFullHelp: true,
 		},
 		{
 			name:       "help with json fails with json error envelope",
@@ -88,6 +134,20 @@ func TestRun(t *testing.T) {
 			wantCode:   ExitOK,
 			wantStdout: `{"version":"` + Version + `"}`,
 		},
+	})
+}
+
+func TestRun_ErrorsAndFlagEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	runCLITestCases(t, []cliTestCase{
+		{
+			name:           "help unknown command suggests match",
+			args:           []string{cmdHelpName, testBadCmd},
+			wantCode:       ExitUsage,
+			wantStderr:     "Did you mean: version?",
+			wantNoFullHelp: true,
+		},
 		{
 			name:       "quiet and verbose conflict returns usage error",
 			args:       []string{testCmdVersion, "-q", "-v"},
@@ -96,51 +156,58 @@ func TestRun(t *testing.T) {
 		},
 		{
 			name:           "unknown command suggests fuzzy match without dumping help",
-			args:           []string{"versin"},
+			args:           []string{testBadCmd},
 			wantCode:       ExitUsage,
 			wantStderr:     "Did you mean: version?",
 			wantNoFullHelp: true,
 		},
 		{
 			name:       "unknown command with json emits error envelope",
-			args:       []string{"versin", testFlagJSON},
+			args:       []string{testBadCmd, testFlagJSON},
 			wantCode:   ExitUsage,
 			wantStdout: `"suggestions":["version"]`,
-			wantStderr: `unknown command "versin"`,
+			wantStderr: testUnknownBadCmd,
 		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			var stdout, stderr bytes.Buffer
-
-			got := Run(t.Context(), tc.args, strings.NewReader(""), &stdout, &stderr)
-			if got != tc.wantCode {
-				t.Fatalf("Run(%v) = %d, want %d (stdout=%q stderr=%q)", tc.args, got, tc.wantCode, stdout.String(), stderr.String())
-			}
-
-			if tc.wantStdout != "" && !strings.Contains(stdout.String(), tc.wantStdout) {
-				t.Errorf("stdout = %q, want substring %q", stdout.String(), tc.wantStdout)
-			}
-
-			if tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) {
-				t.Errorf("stderr = %q, want substring %q", stderr.String(), tc.wantStderr)
-			}
-
-			if tc.wantNoFullHelp && strings.Contains(stderr.String(), "Usage: ars <command>") {
-				t.Errorf("stderr unexpectedly dumped full usage: %q", stderr.String())
-			}
-		})
-	}
+		{
+			name:         "double dash followed by unknown arg fails with usage error",
+			args:         []string{"--", "unknown"},
+			wantCode:     ExitUsage,
+			wantNoStdout: true,
+			wantStderr:   `unknown command "unknown"`,
+		},
+		{
+			name:         "unknown flag before positional reports unknown flag",
+			args:         []string{"--unknown-flag", "someval"},
+			wantCode:     ExitUsage,
+			wantNoStdout: true,
+			wantStderr:   `unknown flag "--unknown-flag"`,
+		},
+		{
+			name:         "json=false disables json error envelope",
+			args:         []string{testFlagJSON, "--json=false", testBadCmd},
+			wantCode:     ExitUsage,
+			wantNoStdout: true,
+			wantStderr:   testUnknownBadCmd,
+		},
+		{
+			name:       "json=1 enables json error envelope",
+			args:       []string{"--json=1", testBadCmd},
+			wantCode:   ExitUsage,
+			wantStdout: `"code":2`,
+			wantStderr: testUnknownBadCmd,
+		},
+		{
+			name:         "home flag value --json does not trigger json mode",
+			args:         []string{"--home", testFlagJSON, testBadCmd},
+			wantCode:     ExitUsage,
+			wantNoStdout: true,
+			wantStderr:   testUnknownBadCmd,
+		},
+	})
 }
 
 func TestJSONFormattingTTYVsNonTTY(t *testing.T) {
 	t.Parallel()
-
-	isTTY := true
-	notTTY := false
 
 	var ttyOut, ttyErr bytes.Buffer
 
@@ -148,7 +215,7 @@ func TestJSONFormattingTTYVsNonTTY(t *testing.T) {
 		stdin:       strings.NewReader(""),
 		stdout:      &ttyOut,
 		stderr:      &ttyErr,
-		stdoutIsTTY: &isTTY,
+		stdoutIsTTY: new(true),
 	})
 	if code != ExitOK {
 		t.Fatalf("TTY version --json exited %d", code)
@@ -164,7 +231,7 @@ func TestJSONFormattingTTYVsNonTTY(t *testing.T) {
 		stdin:       strings.NewReader(""),
 		stdout:      &pipeOut,
 		stderr:      &pipeErr,
-		stdoutIsTTY: &notTTY,
+		stdoutIsTTY: new(false),
 	})
 	if code != ExitOK {
 		t.Fatalf("non-TTY version --json exited %d", code)
@@ -172,6 +239,71 @@ func TestJSONFormattingTTYVsNonTTY(t *testing.T) {
 
 	if strings.Contains(pipeOut.String(), "\n  ") {
 		t.Errorf("expected compact JSON on non-TTY stdout, got %q", pipeOut.String())
+	}
+}
+
+func TestHandleCommandError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		err        error
+		jsonMode   bool
+		wantCode   int
+		wantStdout string
+		wantStderr string
+	}{
+		{
+			name:       "RuntimeError with json emits exit 1 envelope",
+			err:        &RuntimeError{Message: "disk full", Hint: "free space"},
+			jsonMode:   true,
+			wantCode:   ExitRuntime,
+			wantStdout: `"code":1`,
+			wantStderr: "disk full",
+		},
+		{
+			name:       "generic error with json emits exit 1 envelope",
+			err:        errors.New("unexpected failure"),
+			jsonMode:   true,
+			wantCode:   ExitRuntime,
+			wantStdout: `"code":1`,
+			wantStderr: "unexpected failure",
+		},
+		{
+			name:     "ErrEmptyStdinSelection returns ExitOK silently",
+			err:      ErrEmptyStdinSelection,
+			jsonMode: true,
+			wantCode: ExitOK,
+		},
+		{
+			name:     "AbortError returns ExitFindings silently",
+			err:      &AbortError{},
+			jsonMode: false,
+			wantCode: ExitFindings,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout, stderr bytes.Buffer
+
+			env := &runEnv{stdout: &stdout, stderr: &stderr}
+
+			got := handleCommandError(t.Context(), env, tc.err, tc.jsonMode)
+			if got != tc.wantCode {
+				t.Fatalf("handleCommandError = %d, want %d", got, tc.wantCode)
+			}
+
+			if tc.wantStdout != "" && !strings.Contains(stdout.String(), tc.wantStdout) {
+				t.Errorf("stdout = %q, want substring %q", stdout.String(), tc.wantStdout)
+			}
+
+			if tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Errorf("stderr = %q, want substring %q", stderr.String(), tc.wantStderr)
+			}
+		})
 	}
 }
 
@@ -227,10 +359,44 @@ func TestSignalExitCodes(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			got := Run(ctx, []string{testCmdVersion}, strings.NewReader(""), &stdout, &stderr)
+			got := Run(
+				ctx,
+				[]string{testCmdVersion},
+				strings.NewReader(""),
+				&stdout,
+				&stderr,
+			)
 			if got != tc.wantCode {
 				t.Errorf("Run with canceled signal context = %d, want %d", got, tc.wantCode)
 			}
+
+			env := &runEnv{stdout: &stdout, stderr: &stderr}
+			if errCode := handleCommandError(ctx, env, context.Canceled, true); errCode != tc.wantCode {
+				t.Errorf("handleCommandError with signal cause = %d, want %d", errCode, tc.wantCode)
+			}
+
+			if stdout.Len() != 0 || stderr.Len() != 0 {
+				t.Errorf("expected no error output on signal abort, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+			}
 		})
+	}
+}
+
+func TestWithSignalContextConcurrentCancel(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := WithSignalContext(t.Context())
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			cancel()
+		})
+	}
+
+	wg.Wait()
+
+	if ctx.Err() == nil {
+		t.Error("expected context to be canceled after cancel()")
 	}
 }

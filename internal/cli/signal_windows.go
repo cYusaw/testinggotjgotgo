@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync"
 )
 
 type signalCancelError struct {
@@ -26,28 +27,20 @@ func WithSignalContext(parent context.Context) (context.Context, context.CancelF
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt)
 
-	done := make(chan struct{})
-
 	go func() {
+		defer signal.Stop(ch)
+
 		select {
 		case sig := <-ch:
 			cancel(&signalCancelError{sig: sig, code: ExitSIGINT})
-		case <-done:
 		case <-ctx.Done():
 		}
 	}()
 
-	stop := func() {
+	stop := sync.OnceFunc(func() {
 		signal.Stop(ch)
-
-		select {
-		case <-done:
-		default:
-			close(done)
-		}
-
 		cancel(nil)
-	}
+	})
 
 	return ctx, stop
 }

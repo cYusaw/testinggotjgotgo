@@ -120,3 +120,83 @@ func TestWriteFileAtomicErrorsAndCleanup(t *testing.T) {
 		t.Fatal("expected error for empty path, got nil")
 	}
 }
+
+func TestWriteFileAtomicTrailingSeparator(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "sub")
+	mustMkdirAll(t, dir)
+
+	if err := fsx.WriteFileAtomic(dir+string(filepath.Separator), []byte("x"), 0o600, false); err == nil {
+		t.Fatal("expected error for trailing separator target")
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+
+	if len(entries) != 0 {
+		t.Fatalf("temp file leaked inside target directory: %v", entries)
+	}
+}
+
+func TestWriteFileAtomicPermZeroDefaults(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	priv := filepath.Join(dir, "priv.json")
+
+	if err := fsx.WriteFileAtomic(priv, []byte("a"), 0, false); err != nil {
+		t.Fatalf("WriteFileAtomic(0, false) error = %v", err)
+	}
+
+	info, err := os.Stat(priv)
+	if err != nil {
+		t.Fatalf("Stat() error = %v", err)
+	}
+
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("priv mode = %04o, want 0600", info.Mode().Perm())
+	}
+
+	shared := filepath.Join(dir, "shared.json")
+	if err := fsx.WriteFileAtomic(shared, []byte("b"), 0, true); err != nil {
+		t.Fatalf("WriteFileAtomic(0, true) error = %v", err)
+	}
+
+	sharedInfo, err := os.Stat(shared)
+	if err != nil {
+		t.Fatalf("Stat(shared) error = %v", err)
+	}
+
+	if sharedInfo.Mode().Perm()&0o044 == 0 && info.Mode().Perm() == 0o600 {
+		// Umask could theoretically mask group/other, so just verify file is owner rw.
+		if sharedInfo.Mode().Perm()&0o600 != 0o600 {
+			t.Fatalf("shared mode = %04o, expected owner rw", sharedInfo.Mode().Perm())
+		}
+	}
+}
+
+func TestWriteFileAtomicSymlinkTarget(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ext := filepath.Join(dir, "external.txt")
+	link := filepath.Join(dir, "target.txt")
+
+	mustWriteFile(t, ext, "original", 0o644)
+	mustSymlink(t, ext, link)
+
+	if err := fsx.WriteFileAtomic(link, []byte("replaced"), 0o600, true); err != nil {
+		t.Fatalf("WriteFileAtomic(symlink) error = %v", err)
+	}
+
+	if got := string(mustReadFile(t, ext)); got != "original" {
+		t.Fatalf("external file was mutated: got %q", got)
+	}
+
+	if got := string(mustReadFile(t, link)); got != "replaced" {
+		t.Fatalf("link path content = %q, want %q", got, "replaced")
+	}
+}

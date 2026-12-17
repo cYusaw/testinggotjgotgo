@@ -295,3 +295,65 @@ func TestContainedRejectsTrailingParentAndRootedSymlink(t *testing.T) {
 		t.Fatalf("ValidateSkillTree(backslash-rooted symlink) = %v, want ErrPathEscape", err)
 	}
 }
+
+func TestCopyDirContainedRejectsEscapeAndSkipsGitFile(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects escaping symlink without creating dst", func(t *testing.T) {
+		t.Parallel()
+
+		src := t.TempDir()
+		dst := filepath.Join(t.TempDir(), "should-not-exist")
+		mustSymlink(t, "../../etc/passwd", filepath.Join(src, "bad"))
+
+		if err := fsx.CopyDirContained(src, dst); !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("CopyDirContained() = %v, want ErrPathEscape", err)
+		}
+
+		if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dst should not be created on validation failure, stat err = %v", err)
+		}
+	})
+
+	t.Run("skips regular .git worktree pointer file", func(t *testing.T) {
+		t.Parallel()
+
+		src := t.TempDir()
+		dst := filepath.Join(t.TempDir(), "out")
+		mustWriteFile(t, filepath.Join(src, skillMarkdownName), "# Worktree\n", 0o644)
+		mustWriteFile(t, filepath.Join(src, ".git"), "gitdir: /host/path/.git/worktrees/x\n", 0o644)
+
+		if err := fsx.CopyDirContained(src, dst); err != nil {
+			t.Fatalf("CopyDirContained() error = %v", err)
+		}
+
+		if _, err := os.Stat(filepath.Join(dst, ".git")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected regular .git file skipped, stat err = %v", err)
+		}
+	})
+}
+
+func TestHashSkillDirSkipsRegularGitFile(t *testing.T) {
+	t.Parallel()
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	mustWriteFile(t, filepath.Join(dirA, skillMarkdownName), "# Same\n", 0o644)
+	mustWriteFile(t, filepath.Join(dirB, skillMarkdownName), "# Same\n", 0o644)
+	mustWriteFile(t, filepath.Join(dirB, ".git"), "gitdir: /host/path/.git/worktrees/y\n", 0o644)
+
+	hashA, err := fsx.HashSkillDir(dirA)
+	if err != nil {
+		t.Fatalf("HashSkillDir(dirA) error = %v", err)
+	}
+
+	hashB, err := fsx.HashSkillDir(dirB)
+	if err != nil {
+		t.Fatalf("HashSkillDir(dirB) error = %v", err)
+	}
+
+	if hashA != hashB {
+		t.Fatalf("regular .git file affected hash: %s != %s", hashA, hashB)
+	}
+}

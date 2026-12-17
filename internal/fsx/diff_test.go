@@ -142,3 +142,53 @@ func TestDiffDirsEdgeCases(t *testing.T) {
 		t.Fatal("raw NUL byte leaked into unified diff output")
 	}
 }
+
+func TestDiffDirsModeOnlyBinaryAndMultiHunk(t *testing.T) {
+	t.Parallel()
+
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+
+	// Mode-only 0644 -> 0755 change with identical bytes.
+	mustWriteFile(t, filepath.Join(oldDir, "script.sh"), "#!/bin/sh\n", 0o644)
+	mustWriteFile(t, filepath.Join(newDir, "script.sh"), "#!/bin/sh\n", 0o755)
+
+	// Binary-to-binary change.
+	mustWriteFile(t, filepath.Join(oldDir, "blob.bin"), "\x00\x01\x02", 0o644)
+	mustWriteFile(t, filepath.Join(newDir, "blob.bin"), "\x00\x03\x04", 0o644)
+
+	// Symlink-to-symlink change.
+	mustSymlink(t, "a.txt", filepath.Join(oldDir, "link"))
+	mustSymlink(t, "b.txt", filepath.Join(newDir, "link"))
+
+	// Multi-hunk text diff separated by > 6 unchanged lines.
+	oldMulti := "line1\n2\n3\n4\n5\n6\n7\n8\n9\nline10\n"
+	newMulti := "LINE1\n2\n3\n4\n5\n6\n7\n8\n9\nLINE10\n"
+
+	mustWriteFile(t, filepath.Join(oldDir, "multi.txt"), oldMulti, 0o644)
+	mustWriteFile(t, filepath.Join(newDir, "multi.txt"), newMulti, 0o644)
+
+	summary, diffText, err := fsx.DiffDirs(oldDir, newDir)
+	if err != nil {
+		t.Fatalf("DiffDirs() error = %v", err)
+	}
+
+	if !slices.Equal(summary.ExecModified, []string{"script.sh"}) {
+		t.Fatalf("ExecModified = %v, want [script.sh]", summary.ExecModified)
+	}
+
+	if strings.Count(diffText, "@@ -") < 3 {
+		t.Fatalf("expected multi-hunk + symlink hunks in diff:\n%s", diffText)
+	}
+
+	for _, want := range []string{
+		"old mode 100644\nnew mode 100755",
+		"Binary files a/blob.bin and b/blob.bin differ",
+		"-a.txt",
+		"+b.txt",
+	} {
+		if !strings.Contains(diffText, want) {
+			t.Fatalf("diff missing %q:\n%s", want, diffText)
+		}
+	}
+}

@@ -233,3 +233,139 @@ func TestLockMetaUnicodeWhitespaceRoundTrip(t *testing.T) {
 		t.Fatalf("parsed = %+v, want sanitized host_one/sync_all", parsed)
 	}
 }
+
+func TestTryLockExistingDoesNotCreate(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	missingLock := filepath.Join(dir, "staging", "orphan.lock")
+
+	lock, acquired, err := fsx.TryLockExisting(missingLock)
+	if err != nil || acquired || lock != nil {
+		t.Fatalf("TryLockExisting(missing) = (%v, %v, %v), want (nil, false, nil)", lock, acquired, err)
+	}
+
+	if _, statErr := os.Stat(filepath.Dir(missingLock)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("TryLockExisting created missing directory: stat err = %v", statErr)
+	}
+
+	holder, ok, err := fsx.TryLock(missingLock)
+	if err != nil || !ok || holder == nil {
+		t.Fatalf("TryLock() = (%v, %v, %v), want acquired", holder, ok, err)
+	}
+
+	defer func() {
+		_ = holder.Unlock()
+	}()
+
+	busy, ok2, err := fsx.TryLockExisting(missingLock)
+	if err != nil || ok2 || busy != nil {
+		t.Fatalf("TryLockExisting(held) = (%v, %v, %v), want busy", busy, ok2, err)
+	}
+}
+
+func TestLockNilReceiverAndPath(t *testing.T) {
+	t.Parallel()
+
+	var nilLock *fsx.Lock
+	if got := nilLock.Path(); got != "" {
+		t.Fatalf("nil Lock.Path() = %q, want empty", got)
+	}
+
+	if err := nilLock.Unlock(); err != nil {
+		t.Fatalf("nil Lock.Unlock() error = %v", err)
+	}
+
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, ".lock")
+
+	lock, err := fsx.AcquireLock(t.Context(), lockPath, "cmd", time.Second)
+	if err != nil {
+		t.Fatalf("AcquireLock() error = %v", err)
+	}
+
+	defer func() {
+		_ = lock.Unlock()
+	}()
+
+	if lock.Path() != lockPath {
+		t.Fatalf("Lock.Path() = %q, want %q", lock.Path(), lockPath)
+	}
+}
+
+func TestLockTimeoutDiagnosticsVariants(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unparseable raw metadata", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, ".lock")
+
+		holder, ok, err := fsx.TryLock(lockPath)
+		if err != nil || !ok {
+			t.Fatalf("TryLock() = (%v, %v, %v)", holder, ok, err)
+		}
+
+		defer func() {
+			_ = holder.Unlock()
+		}()
+
+		mustWriteFile(t, lockPath+".meta", "corrupt-line\n", 0o600)
+
+		_, err = fsx.AcquireLock(t.Context(), lockPath, "update", 50*time.Millisecond)
+
+		timeoutErr, isTimeout := errors.AsType[*fsx.LockTimeoutError](err)
+		if !isTimeout {
+			t.Fatalf("expected *LockTimeoutError, got %T (%v)", err, err)
+		}
+
+		if timeoutErr.Meta != nil || timeoutErr.RawMeta != "corrupt-line" {
+			t.Fatalf("unexpected metadata: Meta=%+v RawMeta=%q", timeoutErr.Meta, timeoutErr.RawMeta)
+		}
+
+		if !strings.Contains(timeoutErr.Error(), "corrupt-line") {
+			t.Fatalf("error missing raw metadata: %q", timeoutErr.Error())
+		}
+	})
+
+	t.Run("mid-wait context timeout", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		lockPath := filepath.Join(dir, ".lock")
+
+		holder, ok, err := fsx.TryLock(lockPath)
+		if err != nil || !ok {
+			t.Fatalf("TryLock() = (%v, %v, %v)", holder, ok, err)
+		}
+
+		defer func() {
+			_ = holder.Unlock()
+		}()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+
+		_, err = fsx.AcquireLock(ctx, lockPath, "update", 5*time.Second)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("empty lock paths rejected", func(t *testing.T) {
+		t.Parallel()
+
+		if _, err := fsx.AcquireLock(t.Context(), "", "add", time.Second); err == nil {
+			t.Fatal("AcquireLock empty path succeeded")
+		}
+
+		if _, _, err := fsx.TryLock(""); err == nil {
+			t.Fatal("TryLock empty path succeeded")
+		}
+
+		if _, _, err := fsx.TryLockExisting(""); err == nil {
+			t.Fatal("TryLockExisting empty path succeeded")
+		}
+	})
+}

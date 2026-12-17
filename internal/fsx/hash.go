@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -51,7 +50,7 @@ func collectSkillEntries(dir string) ([]hashEntry, error) {
 		return nil, err
 	}
 
-	entries := []hashEntry{}
+	var entries []hashEntry
 
 	err = filepath.WalkDir(canonDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -62,7 +61,7 @@ func collectSkillEntries(dir string) ([]hashEntry, error) {
 			return nil
 		}
 
-		if isNoiseEntry(d.Name(), d.IsDir()) {
+		if isNoiseEntry(d.Name(), d.IsDir(), d.Type()&fs.ModeSymlink != 0) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -146,12 +145,16 @@ func hashSingleEntry(w io.Writer, entry hashEntry) error {
 		return fmt.Errorf("stat %s: %w", entry.relPath, err)
 	}
 
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s", ErrNotRegularFile, entry.relPath)
+	}
+
 	modeStr := "0644"
-	if entry.mode == skillExecPerm {
+	if normalizeExecMode(info.Mode()) == skillExecPerm {
 		modeStr = "0755"
 	}
 
-	if _, err := fmt.Fprintf(w, "F\x00%s\x00%s\x00%s\x00", entry.relPath, modeStr, strconv.FormatInt(info.Size(), 10)); err != nil {
+	if _, err := fmt.Fprintf(w, "F\x00%s\x00%s\x00%d\x00", entry.relPath, modeStr, info.Size()); err != nil {
 		return err
 	}
 
@@ -164,9 +167,15 @@ func hashSingleEntry(w io.Writer, entry hashEntry) error {
 	return err
 }
 
-func isNoiseEntry(name string, isDir bool) bool {
+func isNoiseEntry(name string, isDir, isSymlink bool) bool {
+	if name == ".git" {
+		// Skip .git directories and regular worktree pointer files, but never
+		// skip a .git symlink so tree validation and hashing stay honest.
+		return !isSymlink
+	}
+
 	if isDir {
-		return name == ".git" || name == "__pycache__"
+		return name == "__pycache__"
 	}
 
 	if name == ".DS_Store" || name == "Thumbs.db" {

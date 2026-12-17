@@ -48,7 +48,8 @@ func ValidateSkillTree(dir string) error {
 	}
 
 	dirGraph := map[string][]string{}
-	symlinkEdges := []dirSymlinkEdge{}
+
+	var symlinkEdges []dirSymlinkEdge
 
 	err = filepath.WalkDir(canonRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -140,7 +141,8 @@ func detectDirGraphCycle(dirGraph map[string][]string, symlinkEdges []dirSymlink
 
 // CopyDirContained copies regular files (normalizing permissions to 0755 or
 // 0644) and valid internal symbolic links from src to dst using os.Root
-// containment. It validates src first and skips .git directories.
+// containment. It validates src first and skips .git directories and regular
+// .git worktree pointer files.
 func CopyDirContained(src, dst string) error {
 	canonSrc, err := resolveCanonicalDir(src)
 	if err != nil {
@@ -178,8 +180,14 @@ func CopyDirContained(src, dst string) error {
 			return walkErr
 		}
 
-		if d.IsDir() && d.Name() == ".git" {
-			return fs.SkipDir
+		if d.Name() == ".git" {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+
+			if d.Type().IsRegular() {
+				return nil
+			}
 		}
 
 		rel, err := filepath.Rel(canonSrc, path)
@@ -448,7 +456,7 @@ func validateContainedSymlink(canonRoot, linkPath string) (string, bool, error) 
 
 	base := canonRoot
 	remaining := splitPathParts(relFromRoot)
-	visited := map[string]struct{}{}
+	hops := 0
 
 	for len(remaining) > 0 {
 		part := remaining[0]
@@ -470,7 +478,7 @@ func validateContainedSymlink(canonRoot, linkPath string) (string, bool, error) 
 
 		next := filepath.Join(base, part)
 
-		done, nextBase, nextRem, stepErr := stepSymlinkPath(canonRoot, linkPath, next, remaining, relFromRoot, visited)
+		done, nextBase, nextRem, stepErr := stepSymlinkPath(canonRoot, linkPath, next, remaining, relFromRoot, &hops)
 		if stepErr != nil {
 			return "", false, stepErr
 		}
@@ -505,7 +513,7 @@ func stepSymlinkPath(
 	next string,
 	remaining []string,
 	origRel string,
-	visited map[string]struct{},
+	hops *int,
 ) (bool, string, []string, error) {
 	info, err := os.Lstat(next)
 	if err != nil {
@@ -520,11 +528,11 @@ func stepSymlinkPath(
 		return false, next, remaining, nil
 	}
 
-	if _, seen := visited[next]; seen || len(visited) >= maxSymlinkHops {
+	if *hops >= maxSymlinkHops {
 		return false, "", nil, fmt.Errorf("%w: %s", ErrSymlinkCycle, origRel)
 	}
 
-	visited[next] = struct{}{}
+	*hops++
 
 	target, err := os.Readlink(next)
 	if err != nil {
@@ -609,10 +617,7 @@ func normalizeContainedRelPath(relPath string) (string, error) {
 }
 
 func classifyRootError(relPath string, err error) error {
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-		return fmt.Errorf("open %s: %w", relPath, err)
-	}
-
+	// Stdlib os.Root returns an unexported error string for symlink escapes.
 	if strings.Contains(err.Error(), "path escapes from parent") {
 		return fmt.Errorf("%w: %s: %w", ErrPathEscape, relPath, err)
 	}

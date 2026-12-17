@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 const probeRandomBytes = 8
@@ -109,6 +110,14 @@ func CheckSymlinkCapability(dir string) error {
 // in storeDir remain classified as managed. It returns the EntryKind, the
 // resolved target path (when entryPath is a symlink), and any unexpected I/O error.
 func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) {
+	if entryPath == "" {
+		return EntryMissing, "", errors.New("classify target entry: entry path must not be empty")
+	}
+
+	if storeDir == "" {
+		return EntryMissing, "", errors.New("classify target entry: store dir must not be empty")
+	}
+
 	cleanEntry := filepath.Clean(entryPath)
 
 	info, err := os.Lstat(cleanEntry)
@@ -147,7 +156,7 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 		// Canonicalize the symlink's parent directory before joining a relative
 		// target so ancestor symlinks (e.g. /var -> /private/var) match OS
 		// resolution rather than lexical .. collapsing.
-		entryParent := canonicalizeExistingDir(filepath.Dir(absEntry))
+		entryParent := canonicalizeDirWithAncestors(filepath.Dir(absEntry))
 		resolved = filepath.Join(entryParent, resolved)
 	}
 
@@ -155,9 +164,9 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 	targetParent := filepath.Dir(resolved)
 	targetName := filepath.Base(resolved)
 
-	canonParent := canonicalizeExistingDir(targetParent)
+	canonParent := canonicalizeDirWithAncestors(targetParent)
 	cleanStore := absClean(storeDir)
-	canonStore := canonicalizeExistingDir(cleanStore)
+	canonStore := canonicalizeDirWithAncestors(cleanStore)
 
 	pointsToStore := canonParent == canonStore || filepath.Clean(targetParent) == cleanStore
 	if !pointsToStore {
@@ -183,6 +192,10 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 // UnlinkOnly removes the symbolic link at path without traversing into or
 // modifying its target. It returns ErrNotSymlink if path is not a symlink.
 func UnlinkOnly(path string) error {
+	if path == "" {
+		return errors.New("unlink only: path must not be empty")
+	}
+
 	cleanPath := filepath.Clean(path)
 
 	info, err := os.Lstat(cleanPath)
@@ -210,13 +223,32 @@ func absClean(path string) string {
 	return filepath.Clean(abs)
 }
 
-func canonicalizeExistingDir(dir string) string {
-	cleaned := absClean(dir)
+// canonicalizeDirWithAncestors resolves the longest existing ancestor of dir
+// via filepath.EvalSymlinks and re-appends any missing trailing segments so
+// dangling store symlinks under symlinked ancestors (such as /var -> /private/var)
+// compare identically.
+func canonicalizeDirWithAncestors(dir string) string {
+	cur := absClean(dir)
 
-	resolved, err := filepath.EvalSymlinks(cleaned)
-	if err != nil {
-		return cleaned
+	var tail []string
+
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			out := absClean(resolved)
+			for _, part := range slices.Backward(tail) {
+				out = filepath.Join(out, part)
+			}
+
+			return filepath.Clean(out)
+		}
+
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absClean(dir)
+		}
+
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
 	}
-
-	return absClean(resolved)
 }

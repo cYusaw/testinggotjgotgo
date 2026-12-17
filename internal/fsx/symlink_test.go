@@ -184,3 +184,59 @@ func TestClassifyTargetEntryTrailingSlashAndSymlinkedParent(t *testing.T) {
 		t.Fatalf("UnlinkOnly(trailing slash) error = %v", err)
 	}
 }
+
+func TestSymlinkEmptyPathsAndEntryKindString(t *testing.T) {
+	t.Parallel()
+
+	if err := fsx.CheckSymlinkCapability(""); err == nil {
+		t.Fatal("CheckSymlinkCapability empty dir succeeded")
+	}
+
+	if _, _, err := fsx.ClassifyTargetEntry("", t.TempDir()); err == nil {
+		t.Fatal("ClassifyTargetEntry empty entryPath succeeded")
+	}
+
+	if _, _, err := fsx.ClassifyTargetEntry(filepath.Join(t.TempDir(), "x"), ""); err == nil {
+		t.Fatal("ClassifyTargetEntry empty storeDir succeeded")
+	}
+
+	if err := fsx.UnlinkOnly(""); err == nil {
+		t.Fatal("UnlinkOnly empty path succeeded")
+	}
+
+	if got := fsx.EntryKind(99).String(); got != "unknown(99)" {
+		t.Fatalf("unknown EntryKind.String() = %q, want unknown(99)", got)
+	}
+
+	if got := fsx.EntryManaged.String(); got != "managed" {
+		t.Fatalf("EntryManaged.String() = %q, want managed", got)
+	}
+}
+
+func TestClassifyTargetEntryMissingStoreUnderSymlinkedAncestor(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	realHome := filepath.Join(root, "real-home")
+	aliasHome := filepath.Join(root, "alias-home")
+	targetDir := filepath.Join(root, "proj", ".claude", "skills")
+
+	mustMkdirAll(t, realHome)
+	mustMkdirAll(t, targetDir)
+	mustSymlink(t, realHome, aliasHome)
+
+	// Point target symlink to canonical store path that does not exist yet/anymore.
+	canonicalMissingStore := filepath.Join(realHome, "store")
+	entry := filepath.Join(targetDir, "alpha")
+	mustSymlink(t, filepath.Join(canonicalMissingStore, "alpha"), entry)
+
+	// Pass storeDir via the symlinked ancestor aliasHome/store.
+	kind, resolved, err := fsx.ClassifyTargetEntry(entry, filepath.Join(aliasHome, "store"))
+	if err != nil {
+		t.Fatalf("ClassifyTargetEntry() error = %v", err)
+	}
+
+	if kind != fsx.EntryManagedDangling {
+		t.Fatalf("kind = %s (resolved=%q), want EntryManagedDangling", kind, resolved)
+	}
+}

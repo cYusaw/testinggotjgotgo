@@ -160,15 +160,23 @@ type Lock struct {
 	released bool
 }
 
-// Path returns the filesystem path of the lock file.
+// Path returns the filesystem path of the lock file, or "" if l is nil.
 func (l *Lock) Path() string {
+	if l == nil {
+		return ""
+	}
+
 	return l.path
 }
 
 // Unlock releases the OS advisory lock, removes any associated metadata file
 // while still holding the lock, and closes the file descriptor. Unlock is safe
-// to call multiple times.
+// to call multiple times or on a nil receiver.
 func (l *Lock) Unlock() error {
+	if l == nil {
+		return nil
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -256,8 +264,9 @@ func AcquireLock(ctx context.Context, lockPath, cmd string, timeout time.Duratio
 	}, nil
 }
 
-// TryLock attempts a non-blocking exclusive OS advisory lock at lockPath. It
-// returns (lock, true, nil) when acquired, (nil, false, nil) when another holder
+// TryLock attempts a non-blocking exclusive OS advisory lock at lockPath,
+// creating parent directories and the lock file if absent. It returns
+// (lock, true, nil) when acquired, (nil, false, nil) when another holder
 // currently holds the lock, or an error on I/O failure.
 func TryLock(lockPath string) (*Lock, bool, error) {
 	if lockPath == "" {
@@ -274,8 +283,33 @@ func TryLock(lockPath string) (*Lock, bool, error) {
 		return nil, false, fmt.Errorf("open lock file %s: %w", lockPath, err)
 	}
 
-	err = tryLockFile(f)
+	return tryLockOpenFile(f, lockPath)
+}
+
+// TryLockExisting attempts a non-blocking exclusive OS advisory lock on an
+// already-existing lock file without creating directories or files. It returns
+// (nil, false, nil) when lockPath does not exist or is currently held by
+// another process. Use this for read-only and dry-run probes.
+func TryLockExisting(lockPath string) (*Lock, bool, error) {
+	if lockPath == "" {
+		return nil, false, errors.New("try lock existing: path must not be empty")
+	}
+
+	//nolint:gosec // lockPath is a controlled staging lock path.
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+
+		return nil, false, fmt.Errorf("open lock file %s: %w", lockPath, err)
+	}
+
+	return tryLockOpenFile(f, lockPath)
+}
+
+func tryLockOpenFile(f *os.File, lockPath string) (*Lock, bool, error) {
+	if err := tryLockFile(f); err != nil {
 		_ = f.Close()
 
 		if errors.Is(err, ErrLockBusy) {

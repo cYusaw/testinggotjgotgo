@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -31,6 +32,10 @@ func WriteFileAtomic(path string, data []byte, perm fs.FileMode, preserveMode bo
 		return errors.New("write atomic: path must not be empty")
 	}
 
+	if strings.HasSuffix(path, "/") || strings.HasSuffix(path, string(filepath.Separator)) {
+		return fmt.Errorf("write atomic: path %q refers to a directory", path)
+	}
+
 	existingPerm, hasExisting, err := existingFilePerm(path, preserveMode)
 	if err != nil {
 		return err
@@ -47,6 +52,8 @@ func WriteFileAtomic(path string, data []byte, perm fs.FileMode, preserveMode bo
 
 	defer func() {
 		if !committed {
+			// Ensure read-only temp files (e.g. 0400/0444) can be removed on Windows.
+			_ = os.Chmod(tmpPath, defaultPrivatePerm)
 			_ = os.Remove(tmpPath)
 		}
 	}()
@@ -100,10 +107,6 @@ func applyAtomicTempMode(f *os.File, path string, targetPerm, existingPerm fs.Fi
 }
 
 func existingFilePerm(path string, preserveMode bool) (fs.FileMode, bool, error) {
-	if !preserveMode {
-		return 0, false, nil
-	}
-
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -113,7 +116,11 @@ func existingFilePerm(path string, preserveMode bool) (fs.FileMode, bool, error)
 		return 0, false, fmt.Errorf("lstat %s: %w", path, err)
 	}
 
-	if info.Mode()&os.ModeSymlink != 0 {
+	if info.IsDir() {
+		return 0, false, fmt.Errorf("write atomic: target %q is a directory", path)
+	}
+
+	if !preserveMode || info.Mode()&os.ModeSymlink != 0 {
 		return 0, false, nil
 	}
 

@@ -1,3 +1,6 @@
+// Unit tests for identifier validation, normalization, target path safety,
+// backup timestamp sorting, canonical ID registries, and fuzzy suggestions.
+
 package naming_test
 
 import (

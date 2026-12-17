@@ -1,3 +1,6 @@
+// Fuzzy string matching for "Did you mean?" suggestions on unknown commands,
+// flags, configuration keys, and lint rule identifiers.
+
 package naming
 
 import (
@@ -6,20 +9,27 @@ import (
 	"strings"
 )
 
+// scoredCandidate pairs an original candidate string with its edit distance
+// from the query input.
 type scoredCandidate struct {
 	value    string
 	distance int
 }
 
 // Suggest returns up to maxResults deterministic fuzzy matches for input from
-// candidates, ranked by case-insensitive Levenshtein distance and broken by
-// lexicographical order.
+// candidates, ranked by case-insensitive Levenshtein distance with ties broken
+// lexicographically. Empty and duplicate candidates are ignored, and matches
+// farther than max(2, runeLen(input)/2) edits are excluded. Returns nil when
+// input is empty, candidates is empty, maxResults <= 0, or nothing matches.
 func Suggest(input string, candidates []string, maxResults int) []string {
 	if input == "" || len(candidates) == 0 || maxResults <= 0 {
 		return nil
 	}
 
 	needle := strings.ToLower(input)
+
+	// Allow at least 2 edits so typos in short tokens (e.g. 3-letter commands)
+	// still produce suggestions, while scaling linearly for longer identifiers.
 	threshold := max(2, len([]rune(needle))/2)
 
 	seen := make(map[string]struct{}, len(candidates))
@@ -31,6 +41,8 @@ func Suggest(input string, candidates []string, maxResults int) []string {
 			continue
 		}
 
+		// Deduplicate on exact original candidate strings while scoring
+		// case-insensitively below.
 		if _, dup := seen[candidate]; dup {
 			continue
 		}
@@ -67,6 +79,9 @@ func Suggest(input string, candidates []string, maxResults int) []string {
 	return out
 }
 
+// levenshtein computes the Unicode rune-level Levenshtein edit distance between
+// a and b using a two-row rolling Wagner-Fischer dynamic program (O(len(b))
+// space). Operating on runes avoids splitting multibyte UTF-8 characters.
 func levenshtein(a, b string) int {
 	ar := []rune(a)
 	br := []rune(b)

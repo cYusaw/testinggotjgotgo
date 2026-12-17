@@ -543,8 +543,8 @@ func buildHunks(ops []diffLine, context int) []diffHunk {
 }
 
 // makeHunk constructs a diffHunk for ops[start:end] using unified-diff start
-// line conventions (decrementing start to 0 when count == 0 for pure inserts or
-// pure deletes).
+// line conventions (decrementing start by 1 when count == 0, yielding 0 for an
+// empty side).
 func makeHunk(ops []diffLine, oldPos, newPos []int, start, end int) diffHunk {
 	oldCount := 0
 	newCount := 0

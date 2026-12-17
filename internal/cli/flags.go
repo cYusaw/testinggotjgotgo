@@ -138,8 +138,9 @@ func (g GlobalOptions) ColorEnabled(stdoutIsTTY bool) bool {
 //
 // Scalar flags (FlagBool, FlagString, FlagInt) use last-wins semantics and
 // accept inline "=value" syntax (including "--flag=false" for booleans).
-// FlagStringSlice appends each occurrence in order. Unknown flags and invalid
-// values return *UsageError with up to three naming.Suggest matches.
+// FlagStringSlice appends each occurrence in order. Unknown flags return
+// *UsageError with up to three naming.Suggest matches; missing or invalid
+// values also return *UsageError.
 func ParseFlags(args []string, defs []FlagDef) (*ParsedFlags, error) {
 	byLong, byShort, allNames := indexFlagDefs(defs)
 	p := &flagParser{

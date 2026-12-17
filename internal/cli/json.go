@@ -97,9 +97,9 @@ func WriteJSON(w io.Writer, v any, pretty bool) error {
 }
 
 // writeErrorOutput emits an error to stdout as ErrorEnvelope when jsonMode is
-// enabled, always prints the human-readable message, suggestions, and hint to
-// stderr, and returns the exit code. If writing the JSON envelope fails, it
-// overrides the exit code with ExitRuntime.
+// enabled, prints the human-readable message, suggestions, and hint to stderr,
+// and returns code. If writing the JSON envelope fails, it logs the write error
+// to stderr and returns ExitRuntime immediately.
 func (e *runEnv) writeErrorOutput(code int, body ErrorBody, jsonMode bool) int {
 	body.Code = code
 

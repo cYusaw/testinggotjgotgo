@@ -296,7 +296,7 @@ func findMappingColon(s string) int {
 			continue
 		}
 
-		if ch == '"' || ch == '\'' {
+		if i == 0 && (ch == '"' || ch == '\'') {
 			quote = ch
 
 			continue
@@ -979,7 +979,7 @@ func extractNestedValue(trimmed string, lineNum int) (string, error) {
 	}
 
 	if wasSeq {
-		if rest == "" || strings.HasPrefix(rest, "#") {
+		if rest == "" || rest[0] == '#' || rest[0] == '{' || rest[0] == '[' {
 			return rest, nil
 		}
 

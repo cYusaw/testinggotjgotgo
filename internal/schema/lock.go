@@ -172,6 +172,12 @@ func SaveLockFile(path string, lf *LockFile) error {
 		return err
 	}
 
+	for name := range lf.Skills {
+		if err := naming.ValidateSkillName(name); err != nil {
+			return fmt.Errorf("save lock file %s: %w: invalid skill name %q: %w", path, ErrCorruptJSON, name, err)
+		}
+	}
+
 	skillsMap, err := encodeEntryMap(lf.Skills, "lock entry", encodeLockEntry)
 	if err != nil {
 		return err
@@ -236,6 +242,10 @@ func LoadBackupEntry(path string) (*BackupEntry, error) {
 func validateBackupEntry(path string, be *BackupEntry) error {
 	if be.Skill == "" {
 		return fmt.Errorf("%s: %w: missing required field \"skill\"", path, ErrCorruptJSON)
+	}
+
+	if err := naming.ValidateSkillName(be.Skill); err != nil {
+		return fmt.Errorf("%s: %w: invalid skill name %q: %w", path, ErrCorruptJSON, be.Skill, err)
 	}
 
 	if !IsValidBackupReason(be.Reason) {

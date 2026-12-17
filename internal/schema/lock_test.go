@@ -224,3 +224,26 @@ func TestLoadLockFileRejectsPathTraversalSkillKey(t *testing.T) {
 		t.Errorf("LoadLockFile(traversal key) = %v, want ErrCorruptJSON", err)
 	}
 }
+
+func TestSaveLockFileAndBackupEntryRejectInvalidSkillName(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	lf := NewLockFile()
+	lf.Skills["../../outside"] = LockEntry{Kind: KindAuthored}
+
+	if err := SaveLockFile(filepath.Join(dir, "lock.json"), lf); !errors.Is(err, ErrCorruptJSON) {
+		t.Errorf("SaveLockFile(traversal key) = %v, want ErrCorruptJSON", err)
+	}
+
+	backupPath := filepath.Join(dir, "lock-entry.json")
+	raw := `{"schemaVersion":1,"skill":"../../outside","reason":"remove","backedUpAt":"2026-04-12T00:00:00Z","entry":{"kind":"authored"}}`
+
+	if err := os.WriteFile(backupPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write lock-entry.json: %v", err)
+	}
+
+	if _, err := LoadBackupEntry(backupPath); !errors.Is(err, ErrCorruptJSON) {
+		t.Errorf("LoadBackupEntry(traversal skill) = %v, want ErrCorruptJSON", err)
+	}
+}

@@ -337,16 +337,12 @@ func checkScriptsExecutable(skillName, skillDir string, lockFile *schema.LockFil
 	}
 	defer func() { _ = root.Close() }()
 
-	info, err := root.Stat("scripts")
+	ok, err := hasContainedScriptsDir(root)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, nil
-		}
-
 		return nil, nil, fmt.Errorf("stat scripts in %s: %w", skillDir, err)
 	}
 
-	if !info.IsDir() {
+	if !ok {
 		return nil, nil, nil
 	}
 
@@ -626,4 +622,26 @@ func isSafeStoreEntryName(name string) bool {
 	}
 
 	return filepath.Base(name) == name
+}
+
+// hasContainedScriptsDir reports whether scripts/ exists inside root as a
+// contained directory, safely returning (false, nil) for missing, non-dir, or
+// dangling/escaping symlinks.
+func hasContainedScriptsDir(root *os.Root) (bool, error) {
+	linfo, err := root.Lstat("scripts")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		info, statErr := root.Stat("scripts")
+
+		return statErr == nil && info.IsDir(), nil
+	}
+
+	return linfo.IsDir(), nil
 }

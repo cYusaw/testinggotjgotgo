@@ -536,3 +536,35 @@ func TestLintRejectsPathTraversalSkillName(t *testing.T) {
 		t.Fatalf("Run(traversal) err = %v, want fsx.ErrPathEscape", err)
 	}
 }
+
+func TestLintSkipsEscapingTopLevelScriptsSymlink(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("script-not-executable is skipped on Windows")
+	}
+
+	homeDir, storeDir := setupTestHome(t)
+	skillDir := writeTestSkill(t, storeDir, "esc-scripts", skill.RenderScaffold("esc-scripts", "Escaping scripts test."))
+	outside := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(outside, "run.sh"), []byte("#!/usr/bin/env bash\necho hi\n"), 0o600); err != nil {
+		t.Fatalf("write outside script: %v", err)
+	}
+
+	if err := os.Symlink(outside, filepath.Join(skillDir, "scripts")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	res, err := Run(t.Context(), Options{
+		HomeDir: homeDir,
+		Skills:  []string{"esc-scripts"},
+	})
+	if err != nil {
+		t.Fatalf("Run() should skip escaping scripts symlink without error: err = %v", err)
+	}
+
+	if len(res.Findings) != 0 {
+		t.Errorf("expected 0 findings, got %+v", res.Findings)
+	}
+}

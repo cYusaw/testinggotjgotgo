@@ -180,3 +180,27 @@ func TestEstimateReferencesTokensSymlinks(t *testing.T) {
 		}
 	})
 }
+
+func TestEstimateReferencesTokensEscapingTopLevelSymlink(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	outside := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(outside, "secret.md"), []byte("12345678"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+
+	if err := os.Symlink(outside, filepath.Join(dir, "references")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	got, err := EstimateReferencesTokens(dir)
+	if err != nil {
+		t.Fatalf("EstimateReferencesTokens(escaping symlink) error = %v", err)
+	}
+
+	if got != 0 {
+		t.Errorf("got %d, want 0", got)
+	}
+}

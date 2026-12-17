@@ -51,16 +51,12 @@ func EstimateReferencesTokens(skillDir string) (int, error) {
 	}
 	defer func() { _ = root.Close() }()
 
-	info, err := root.Stat("references")
+	ok, err := hasContainedDir(root, "references")
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
-		}
-
 		return 0, fmt.Errorf("stat references in %s: %w", skillDir, err)
 	}
 
-	if !info.IsDir() {
+	if !ok {
 		return 0, nil
 	}
 
@@ -126,4 +122,26 @@ func regularFileSize(root *os.Root, path string, isSymlink bool) (int64, error) 
 	}
 
 	return info.Size(), nil
+}
+
+// hasContainedDir reports whether name exists inside root as a directory
+// (or a contained symlink to a directory), safely returning (false, nil) when
+// absent, non-directory, or a dangling/escaping symlink.
+func hasContainedDir(root *os.Root, name string) (bool, error) {
+	linfo, err := root.Lstat(name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		info, statErr := root.Stat(name)
+
+		return statErr == nil && info.IsDir(), nil
+	}
+
+	return linfo.IsDir(), nil
 }

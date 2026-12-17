@@ -487,3 +487,26 @@ func TestParseSkillMDQuotedSequenceScalarsWithColons(t *testing.T) {
 		t.Error("expected error for unterminated quoted sequence item")
 	}
 }
+
+func TestParseSkillMDUnquotedKeyApostropheAndFlowMapSequence(t *testing.T) {
+	t.Parallel()
+
+	input := "---\n" +
+		"name: " + testSkillName + "\n" +
+		"description: Valid description.\n" +
+		"author's-note: hello\n" +
+		"items:\n" +
+		"  - author's-note: |\n" +
+		"      plain text line\n" +
+		"  - {key: \"val\"}\n" +
+		"---\nBody\n"
+
+	got, err := ParseSkillMD([]byte(input))
+	if err != nil {
+		t.Fatalf("ParseSkillMD() error = %v", err)
+	}
+
+	if got.Name != testSkillName || got.Description != "Valid description." {
+		t.Errorf("got (%q, %q)", got.Name, got.Description)
+	}
+}

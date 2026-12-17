@@ -460,3 +460,48 @@ func TestLintUntrackedScriptHint(t *testing.T) {
 		t.Fatalf("untracked skill hint should not recommend ars lint --fix, got %+v", res.Findings)
 	}
 }
+
+func TestLintRunNonRegularAndEscapingSkillMD(t *testing.T) {
+	t.Parallel()
+
+	homeDir, storeDir := setupTestHome(t)
+	// Skill A has SKILL.md as a directory; Skill B is valid.
+	if err := os.MkdirAll(filepath.Join(storeDir, "dir-skill", "SKILL.md"), 0o750); err != nil {
+		t.Fatalf("mkdir SKILL.md dir: %v", err)
+	}
+
+	writeTestSkill(t, storeDir, "good-skill", skill.RenderScaffold("good-skill", "Valid skill description."))
+
+	// Skill C has an escaping symlink SKILL.md.
+	outsideFile := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outsideFile, []byte("---\nname: sym-skill\ndescription: outside\n---\n"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+
+	symDir := filepath.Join(storeDir, "sym-skill")
+	if err := os.MkdirAll(symDir, 0o750); err != nil {
+		t.Fatalf("mkdir sym-skill: %v", err)
+	}
+
+	if err := os.Symlink(outsideFile, filepath.Join(symDir, "SKILL.md")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	res, err := Run(t.Context(), Options{
+		HomeDir: homeDir,
+		Skills:  []string{"dir-skill", "good-skill", "sym-skill"},
+	})
+	if err != nil {
+		t.Fatalf("Run() should emit findings rather than aborting: err = %v", err)
+	}
+
+	if res.ErrorCount != 2 || len(res.Findings) != 2 {
+		t.Fatalf("expected 2 missing-skill-md errors, got %+v", res)
+	}
+
+	for _, f := range res.Findings {
+		if f.Rule != RuleMissingSkillMD || f.Severity != SeverityError {
+			t.Errorf("unexpected finding: %+v", f)
+		}
+	}
+}

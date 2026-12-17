@@ -138,11 +138,12 @@ func missingFromStoreOutcome(in skillLintInput) skillLintOutcome {
 }
 
 // readSkillMD reads SKILL.md inside skillDir using root containment. Returns
-// (nil, false, nil) when SKILL.md does not exist.
+// (nil, false, nil) when SKILL.md is absent, not a regular file, or escapes the
+// skill directory via symlink.
 func readSkillMD(skillDir string) ([]byte, bool, error) {
 	data, err := fsx.ReadFileContained(skillDir, skillMDFile)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, fsx.ErrNotRegularFile) || errors.Is(err, fsx.ErrPathEscape) {
 			return nil, false, nil
 		}
 

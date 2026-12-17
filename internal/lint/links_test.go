@@ -75,3 +75,39 @@ func TestCheckBrokenLinks(t *testing.T) {
 		t.Errorf("finding[1] = %+v, want broken-link at line 7", findings[1])
 	}
 }
+
+func TestCheckBrokenLinksPercentAndBackslashEscapes(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "references"), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "references", "my guide.md"), []byte("# Space\n"), 0o600); err != nil {
+		t.Fatalf("write my guide.md: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "references", "foo(1).md"), []byte("# Parens\n"), 0o600); err != nil {
+		t.Fatalf("write foo(1).md: %v", err)
+	}
+
+	body := []byte(
+		"Encoded: [space](references/my%20guide.md)\n" +
+			"Escaped: [parens](references/foo\\(1\\).md)\n" +
+			"Encoded escape: [bad](%2e%2e%2foutside.md)\n",
+	)
+
+	findings, err := checkBrokenLinks("demo", dir, body, 5)
+	if err != nil {
+		t.Fatalf("checkBrokenLinks() error = %v", err)
+	}
+
+	if len(findings) != 1 {
+		t.Fatalf("got %d findings (%+v), want 1 (only encoded escape)", len(findings), findings)
+	}
+
+	if findings[0].Line != 7 || findings[0].Rule != RuleBrokenLink {
+		t.Errorf("finding[0] = %+v, want broken-link at line 7", findings[0])
+	}
+}

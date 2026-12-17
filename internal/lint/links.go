@@ -7,6 +7,7 @@ package lint
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -46,19 +47,12 @@ func checkBrokenLinks(skillName, skillDir string, body []byte, bodyStartLine int
 }
 
 // verifySkillLink checks whether a single extracted link target stays within
-// root and points to an existing entry.
+// root and points to an existing entry, falling back to URL percent-decoding
+// when an encoded relative path does not match a literal filename.
 func verifySkillLink(skillName string, root *os.Root, link markdownLink) (Finding, bool) {
 	cleanTarget := strings.ReplaceAll(link.target, "\\", "/")
 	if path.IsAbs(cleanTarget) || hasParentEscape(cleanTarget) {
-		return Finding{
-			Skill:    skillName,
-			Rule:     RuleBrokenLink,
-			Severity: SeverityError,
-			File:     skillMDFile,
-			Line:     link.line,
-			Message:  fmt.Sprintf("link target %q escapes the skill directory", link.target),
-			Hint:     "Point relative links to files inside the skill directory.",
-		}, true
+		return escapedLinkFinding(skillName, link), true
 	}
 
 	rel := path.Clean(cleanTarget)
@@ -69,6 +63,12 @@ func verifySkillLink(skillName string, root *os.Root, link markdownLink) (Findin
 	_, err := root.Stat(rel)
 	if err == nil {
 		return Finding{}, false
+	}
+
+	if errors.Is(err, os.ErrNotExist) && strings.ContainsRune(cleanTarget, '%') {
+		if finding, resolved := verifyPercentDecodedLink(skillName, root, link, cleanTarget); resolved {
+			return finding, finding.Rule != ""
+		}
 	}
 
 	if errors.Is(err, os.ErrNotExist) {
@@ -100,6 +100,46 @@ func hasParentEscape(p string) bool {
 	cleaned := path.Clean(p)
 
 	return cleaned == ".." || strings.HasPrefix(cleaned, "../")
+}
+
+// escapedLinkFinding constructs a broken-link finding for escaping link targets.
+func escapedLinkFinding(skillName string, link markdownLink) Finding {
+	return Finding{
+		Skill:    skillName,
+		Rule:     RuleBrokenLink,
+		Severity: SeverityError,
+		File:     skillMDFile,
+		Line:     link.line,
+		Message:  fmt.Sprintf("link target %q escapes the skill directory", link.target),
+		Hint:     "Point relative links to files inside the skill directory.",
+	}
+}
+
+// verifyPercentDecodedLink retries link verification after URL percent-decoding
+// (for example, "references/my%20guide.md"). Returns (Finding{}, true) when the
+// decoded target exists, (escapeFinding, true) when decoding reveals a path
+// escape, or (Finding{}, false) to fall through to the missing-target finding.
+func verifyPercentDecodedLink(skillName string, root *os.Root, link markdownLink, cleanTarget string) (Finding, bool) {
+	unescaped, err := url.PathUnescape(cleanTarget)
+	if err != nil || unescaped == cleanTarget {
+		return Finding{}, false
+	}
+
+	unescaped = strings.ReplaceAll(unescaped, "\\", "/")
+	if path.IsAbs(unescaped) || hasParentEscape(unescaped) {
+		return escapedLinkFinding(skillName, link), true
+	}
+
+	rel := path.Clean(unescaped)
+	if rel == "." || rel == "" {
+		return Finding{}, true
+	}
+
+	if _, statErr := root.Stat(rel); statErr == nil {
+		return Finding{}, true
+	}
+
+	return Finding{}, false
 }
 
 // extractRelativeLinks scans Markdown body text line by line, skipping fenced
@@ -363,7 +403,7 @@ func parseParenDestination(s string, start int) (string, int, bool) {
 	dest, _, _ := strings.Cut(raw, " ")
 	dest, _, _ = strings.Cut(dest, "\t")
 
-	return dest, end, true
+	return unescapeCommonMarkDest(dest), end, true
 }
 
 // parseAngleDestination parses a "<destination>" inside "(...)".
@@ -380,7 +420,7 @@ func parseAngleDestination(s string, angleStart int) (string, int, bool) {
 		return "", 0, false
 	}
 
-	return strings.TrimSpace(dest), angleStart + 2 + closeAngle + closeParen, true
+	return unescapeCommonMarkDest(strings.TrimSpace(dest)), angleStart + 2 + closeAngle + closeParen, true
 }
 
 // scanBalancedParenEnd scans from start until the matching ')' at paren depth 0.
@@ -431,4 +471,37 @@ func normalizeRelativeTarget(dest string) (string, bool) {
 	}
 
 	return target, true
+}
+
+// unescapeCommonMarkDest removes CommonMark backslash escapes before ASCII
+// punctuation characters (such as \(, \), and \ ) in link destinations.
+func unescapeCommonMarkDest(dest string) string {
+	if !strings.ContainsRune(dest, '\\') {
+		return dest
+	}
+
+	var b strings.Builder
+
+	b.Grow(len(dest))
+
+	for i := 0; i < len(dest); i++ {
+		if dest[i] == '\\' && i+1 < len(dest) && isASCIIPunct(dest[i+1]) {
+			i++
+			b.WriteByte(dest[i])
+
+			continue
+		}
+
+		b.WriteByte(dest[i])
+	}
+
+	return b.String()
+}
+
+// isASCIIPunct reports whether c is an ASCII punctuation character per CommonMark.
+func isASCIIPunct(c byte) bool {
+	return (c >= '!' && c <= '/') ||
+		(c >= ':' && c <= '@') ||
+		(c >= '[' && c <= '`') ||
+		(c >= '{' && c <= '~')
 }

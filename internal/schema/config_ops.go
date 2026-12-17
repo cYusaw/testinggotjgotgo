@@ -1,3 +1,7 @@
+// Configuration key registry, effective-value resolution (with environment
+// variable precedence), CLI array parsing, validation, and sparse mutation
+// helpers (set, add, remove, unset) for ~/.ars/config.json.
+
 package schema
 
 import (
@@ -85,6 +89,9 @@ type ResolvedConfigValue struct {
 	Source ConfigValueSource
 }
 
+// allConfigKeys lists all 8 supported global config keys in lexicographical
+// order of their JSON key strings (not Go constant names) so
+// ResolveAllConfigValues produces deterministic output.
 var allConfigKeys = []string{
 	KeyDefaultTargets,
 	KeyEditor,
@@ -96,6 +103,8 @@ var allConfigKeys = []string{
 	KeyMaxMetadataTokens,
 }
 
+// trackedEnvVars lists the environment variables reported as active overrides
+// by EnvOverrides and `ars config list`.
 var trackedEnvVars = []string{
 	"ARS_HOME",
 	"ARS_GIT_TIMEOUT",
@@ -177,6 +186,8 @@ func ResolveAllConfigValues(cfg *Config, getenv func(string) string) []ResolvedC
 	return res
 }
 
+// resolveKnownConfigValue resolves a pre-validated config key against env,
+// cfg, and built-in defaults.
 func resolveKnownConfigValue(cfg *Config, key string, getenv func(string) string) ResolvedConfigValue {
 	switch key {
 	case KeyDefaultTargets:
@@ -230,6 +241,10 @@ func resolveIgnoreMode(cfg *Config) ResolvedConfigValue {
 	}
 }
 
+// resolveEditor applies the 5-tier editor precedence chain:
+// ARS_EDITOR > non-empty cfg.Editor > VISUAL > EDITOR > DefaultEditor ("").
+// An explicit empty cfg.Editor falls through to VISUAL/EDITOR so clearing the
+// override restores standard shell editor detection.
 func resolveEditor(cfg *Config, getenv func(string) string) ResolvedConfigValue {
 	if getenv != nil {
 		if v := getenv("ARS_EDITOR"); v != "" {
@@ -335,7 +350,8 @@ func resolveIgnoreRules(cfg *Config) ResolvedConfigValue {
 }
 
 // ParseArrayInput parses a CLI array value encoded either as a JSON string
-// array (starting with '[') or as a comma-separated string.
+// array (starting with '[') or as a comma-separated string. Empty or
+// whitespace-only input returns an empty slice.
 func ParseArrayInput(raw string) ([]string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -368,6 +384,8 @@ func ParseArrayInput(raw string) ([]string, error) {
 // ValidateConfigValue checks whether rawValue is syntactically and semantically
 // valid for key without mutating any Config.
 func ValidateConfigValue(key, rawValue string) error {
+	// Delegate to SetConfigKey on a throwaway Config so validation and mutation
+	// rules share a single source of truth and can never drift.
 	_, err := SetConfigKey(NewConfig(), key, rawValue)
 
 	return err
@@ -470,6 +488,8 @@ func setIgnoreMode(cfg *Config, rawValue string) (bool, error) {
 	return changed, nil
 }
 
+// setEditor updates cfg.Editor. Passing "" unsets the pointer rather than
+// persisting an empty string so config.json stays sparse.
 func setEditor(cfg *Config, rawValue string) bool {
 	if rawValue == "" {
 		changed := cfg.Editor != nil
@@ -547,6 +567,8 @@ func setOverlapThreshold(cfg *Config, rawValue string) (bool, error) {
 	return changed, nil
 }
 
+// setIgnoreRules updates cfg.Lint.IgnoreRules. Clearing the list (via "" or
+// "[]") unsets the field and prunes cfg.Lint when no other keys remain.
 func setIgnoreRules(cfg *Config, rawValue string) (bool, error) {
 	items, err := ParseArrayInput(rawValue)
 	if err != nil {
@@ -604,6 +626,8 @@ func AddConfigKey(cfg *Config, key string, values []string) ([]string, error) {
 			return nil, err
 		}
 
+		// Seed from effectiveDefaultTargets so adding a target when unset
+		// preserves the built-in DefaultTarget instead of silently dropping it.
 		current := effectiveDefaultTargets(cfg)
 		merged, added := mergeArrayItems(current, normalized)
 
@@ -792,6 +816,8 @@ func unsetLintKey(cfg *Config, key string) bool {
 	return changed
 }
 
+// checkConfigKey validates key, returning ErrProfilesConfigKey for profiles.*
+// keys so callers can direct users to profile subcommands.
 func checkConfigKey(key string) error {
 	if IsProfilesKey(key) {
 		return fmt.Errorf("%w: %q", ErrProfilesConfigKey, key)
@@ -804,6 +830,7 @@ func checkConfigKey(key string) error {
 	return nil
 }
 
+// checkArrayConfigKey validates that key is a known array-typed config key.
 func checkArrayConfigKey(key string) error {
 	if err := checkConfigKey(key); err != nil {
 		return err
@@ -816,6 +843,8 @@ func checkArrayConfigKey(key string) error {
 	return nil
 }
 
+// validateTargetPaths normalizes, sorts, and deduplicates a slice of target
+// directory paths, wrapping invalid entries in ErrInvalidConfigVal.
 func validateTargetPaths(raw []string) ([]string, error) {
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
@@ -830,6 +859,8 @@ func validateTargetPaths(raw []string) ([]string, error) {
 	return normalizeSortedUnique(out), nil
 }
 
+// validateLintRuleIDs checks every ID against naming.IsValidLintRuleID,
+// returning *UnknownLintRuleError with up to 3 fuzzy suggestions on mismatch.
 func validateLintRuleIDs(raw []string) ([]string, error) {
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
@@ -862,6 +893,8 @@ func effectiveIgnoreRules(cfg *Config) []string {
 	return []string{}
 }
 
+// mergeArrayItems unions toAdd into current and returns both the sorted merged
+// slice and the sorted subset of items that were newly added.
 func mergeArrayItems(current, toAdd []string) ([]string, []string) {
 	merged := slices.Clone(current)
 	added := []string{}
@@ -876,6 +909,8 @@ func mergeArrayItems(current, toAdd []string) ([]string, []string) {
 	return normalizeSortedUnique(merged), normalizeSortedUnique(added)
 }
 
+// subtractArrayItems removes toRemove from current and returns both the sorted
+// remaining slice and the sorted subset of items that were actually removed.
 func subtractArrayItems(current, toRemove []string) ([]string, []string) {
 	remaining := []string{}
 	removed := []string{}

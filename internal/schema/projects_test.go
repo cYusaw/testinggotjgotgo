@@ -1,3 +1,6 @@
+// Tests for projects.json persistence, unknown-key preservation, and
+// schemaVersion migration backups.
+
 package schema
 
 import (

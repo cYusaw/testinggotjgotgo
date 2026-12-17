@@ -1,3 +1,6 @@
+// Tests for ars.json manifest persistence, dual-format source parsing,
+// URL/SCP/ref security hardening, and project-prefixed migration backups.
+
 package schema
 
 import (

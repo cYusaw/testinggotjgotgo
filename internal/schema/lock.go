@@ -1,3 +1,10 @@
+// Schema types and atomic JSON persistence for ~/.ars/lock.json and skill
+// backup metadata files (backups/skills/<skill>-<ts>/lock-entry.json).
+//
+// Both LockFile and BackupEntry preserve unknown top-level and per-entry keys,
+// validate SkillKind and BackupReason enums on load and save, and enforce
+// fail-closed schemaVersion checks with automatic pre-migration backups.
+
 package schema
 
 import (
@@ -183,7 +190,8 @@ func SaveLockFile(path string, lf *LockFile) error {
 	)
 }
 
-// LoadBackupEntry reads a backup lock-entry.json file.
+// LoadBackupEntry reads and validates a backup lock-entry.json file. Unlike
+// LoadLockFile, a missing file returns an error wrapping os.ErrNotExist.
 func LoadBackupEntry(path string) (*BackupEntry, error) {
 	data, err := os.ReadFile(path) //nolint:gosec // path is a resolved lock-entry.json path
 	if err != nil {
@@ -223,6 +231,7 @@ func LoadBackupEntry(path string) (*BackupEntry, error) {
 	return be, nil
 }
 
+// validateBackupEntry verifies all required BackupEntry fields and enum values.
 func validateBackupEntry(path string, be *BackupEntry) error {
 	if be.Skill == "" {
 		return fmt.Errorf("%s: %w: missing required field \"skill\"", path, ErrCorruptJSON)
@@ -243,6 +252,8 @@ func validateBackupEntry(path string, be *BackupEntry) error {
 	return nil
 }
 
+// decodeBackupEntryField decodes a single top-level key of lock-entry.json or
+// stores unrecognized keys in be.extra.
 func decodeBackupEntryField(path, key string, raw jsontext.Value, be *BackupEntry) error {
 	switch key {
 	case schemaVersionKey:
@@ -267,7 +278,8 @@ func decodeBackupEntryField(path, key string, raw jsontext.Value, be *BackupEntr
 	return nil
 }
 
-// SaveBackupEntry writes be atomically to path with mode 0600.
+// SaveBackupEntry validates and writes be atomically to path with mode 0600,
+// creating a pre-migration backup when upgrading an older schemaVersion.
 func SaveBackupEntry(path string, be *BackupEntry) error {
 	if be == nil {
 		return errors.New("backup entry is nil")
@@ -313,6 +325,8 @@ func SaveBackupEntry(path string, be *BackupEntry) error {
 	return nil
 }
 
+// encodeBackupEntryBytes encodes be into deterministic JSON bytes while
+// preserving unknown top-level and nested LockEntry keys.
 func encodeBackupEntryBytes(be *BackupEntry) ([]byte, error) {
 	obj := cloneExtraMap(be.extra)
 	if err := setRawField(obj, schemaVersionKey, CurrentSchemaVersion); err != nil {
@@ -343,6 +357,9 @@ func encodeBackupEntryBytes(be *BackupEntry) ([]byte, error) {
 	return encodeJSONObject(obj)
 }
 
+// backupEntryHomeDir derives the ars home directory from a lock-entry.json
+// path so migration backups land in <homeDir>/backups/migrations/. Falls back
+// to filepath.Dir(path) for standalone or test paths outside the standard tree.
 func backupEntryHomeDir(path string) string {
 	// Standard layout: <homeDir>/backups/skills/<skill>-<ts>/lock-entry.json.
 	backupsDir := filepath.Dir(filepath.Dir(filepath.Dir(path)))
@@ -353,6 +370,7 @@ func backupEntryHomeDir(path string) string {
 	return filepath.Dir(path)
 }
 
+// decodeLockSkills decodes the top-level "skills" map in lock.json.
 func decodeLockSkills(path string, raw jsontext.Value) (map[string]LockEntry, error) {
 	obj, err := decodeJSONObject(path+" (skills)", raw)
 	if err != nil {
@@ -372,6 +390,7 @@ func decodeLockSkills(path string, raw jsontext.Value) (map[string]LockEntry, er
 	return skills, nil
 }
 
+// decodeLockEntry decodes a single skill entry object and validates its Kind.
 func decodeLockEntry(path string, raw jsontext.Value) (LockEntry, error) {
 	obj, err := decodeJSONObject(path, raw)
 	if err != nil {
@@ -393,6 +412,7 @@ func decodeLockEntry(path string, raw jsontext.Value) (LockEntry, error) {
 	return entry, nil
 }
 
+// decodeLockEntryField decodes one key of a LockEntry or preserves it in extra.
 func decodeLockEntryField(path, key string, val jsontext.Value, entry *LockEntry) error {
 	switch key {
 	case "kind":
@@ -426,6 +446,8 @@ func decodeLockEntryField(path, key string, val jsontext.Value, entry *LockEntry
 	}
 }
 
+// encodeLockEntry validates entry.Kind and serializes non-empty fields alongside
+// preserved unknown keys.
 func encodeLockEntry(entry LockEntry) (map[string]jsontext.Value, error) {
 	if !IsValidSkillKind(entry.Kind) {
 		return nil, fmt.Errorf("%w: invalid skill kind %q", ErrCorruptJSON, entry.Kind)
@@ -459,6 +481,7 @@ func encodeLockEntry(entry LockEntry) (map[string]jsontext.Value, error) {
 		}
 	}
 
+	// Omit pinned when false so non-git and unpinned entries stay minimal.
 	if entry.Pinned {
 		if err := setRawField(obj, "pinned", true); err != nil {
 			return nil, err

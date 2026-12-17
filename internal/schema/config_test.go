@@ -1,3 +1,6 @@
+// Tests for sparse config.json persistence, unknown-key preservation, parent
+// object retention, validation, and schemaVersion migration backups.
+
 package schema
 
 import (

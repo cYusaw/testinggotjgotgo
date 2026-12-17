@@ -1,3 +1,7 @@
+// Schema types and atomic JSON persistence for ~/.ars/projects.json, which
+// tracks registered project roots and their last-synced timestamps while
+// preserving unknown top-level and per-project keys.
+
 package schema
 
 import (
@@ -102,6 +106,8 @@ func SaveProjectsFile(path string, pf *ProjectsFile) error {
 	)
 }
 
+// decodeProjectsMap decodes the top-level "projects" object keyed by project
+// root path, preserving unknown keys inside each entry.
 func decodeProjectsMap(path string, raw jsontext.Value) (map[string]ProjectEntry, error) {
 	obj, err := decodeJSONObject(path+" (projects)", raw)
 	if err != nil {
@@ -135,6 +141,8 @@ func decodeProjectsMap(path string, raw jsontext.Value) (map[string]ProjectEntry
 	return projects, nil
 }
 
+// encodeProjectEntry serializes a ProjectEntry, omitting an empty lastSynced
+// field while retaining any preserved unknown keys.
 func encodeProjectEntry(entry ProjectEntry) (map[string]jsontext.Value, error) {
 	obj := cloneExtraMap(entry.extra)
 

@@ -1,3 +1,6 @@
+// Tests for raw-map JSON encoding/decoding, schemaVersion guards, and
+// atomic non-colliding migration backups.
+
 package schema
 
 import (

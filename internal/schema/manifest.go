@@ -1,3 +1,14 @@
+// Schema types, source-URL hardening, and atomic JSON persistence for project
+// manifests (<repo>/ars.json).
+//
+// On load, sources accept either GitHub shorthand strings
+// ("owner/repo[/subpath][@ref]") or split objects ({ source, subpath?, ref? });
+// on save, sources are always written as normalized split objects while
+// preserving unknown top-level and per-source keys. Transport validation
+// enforces an explicit allowlist (https://, ssh://, git@host:path, or GitHub
+// shorthand) and rejects option injection, credentials, traversal, and git
+// rev-spec metacharacters.
+
 package schema
 
 import (
@@ -97,6 +108,8 @@ func LoadManifest(path string) (*Manifest, error) {
 	return m, nil
 }
 
+// decodeManifestField dispatches one top-level ars.json key to its validator
+// and decoder, storing unrecognized keys in m.extra.
 func decodeManifestField(path, key string, raw jsontext.Value, m *Manifest) error {
 	switch key {
 	case schemaVersionKey:
@@ -132,6 +145,7 @@ func decodeManifestField(path, key string, raw jsontext.Value, m *Manifest) erro
 	return nil
 }
 
+// decodeManifestIgnoreMode decodes and validates the optional ignoreMode field.
 func decodeManifestIgnoreMode(path string, raw jsontext.Value, dst **string) error {
 	var mode string
 	if err := unmarshalRawValue(path, KeyIgnoreMode, raw, &mode); err != nil {
@@ -153,6 +167,7 @@ func decodeManifestIgnoreMode(path string, raw jsontext.Value, dst **string) err
 	return nil
 }
 
+// decodeManifestTargets decodes and normalizes the targets string array.
 func decodeManifestTargets(path string, raw jsontext.Value, dst *[]string) error {
 	items, err := unmarshalStringSlice(path, "targets", raw)
 	if err != nil {
@@ -169,6 +184,8 @@ func decodeManifestTargets(path string, raw jsontext.Value, dst *[]string) error
 	return nil
 }
 
+// decodeValidatedIdentifierSlice decodes a JSON string array, validates every
+// element with validate, and stores a sorted, deduplicated slice in dst.
 func decodeValidatedIdentifierSlice(
 	path string,
 	key string,
@@ -192,6 +209,8 @@ func decodeValidatedIdentifierSlice(
 	return nil
 }
 
+// decodeManifestSources decodes the "sources" object, validating each skill
+// key and accepting both shorthand strings and split source objects.
 func decodeManifestSources(path string, raw jsontext.Value) (map[string]SourceEntry, error) {
 	obj, err := decodeJSONObject(path+" (sources)", raw)
 	if err != nil {
@@ -215,6 +234,8 @@ func decodeManifestSources(path string, raw jsontext.Value) (map[string]SourceEn
 	return sources, nil
 }
 
+// decodeSourceEntry parses a single sources.<skill> value as either a GitHub
+// shorthand string or a split source object.
 func decodeSourceEntry(path, skill string, raw jsontext.Value) (SourceEntry, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -247,6 +268,8 @@ func decodeSourceEntry(path, skill string, raw jsontext.Value) (SourceEntry, err
 	)
 }
 
+// decodeSourceObject decodes a split source object, preserves unknown sibling
+// keys, and normalizes/validates the resulting SourceEntry.
 func decodeSourceObject(path, skill string, raw jsontext.Value) (SourceEntry, error) {
 	obj, err := decodeJSONObject(path+" (sources."+skill+")", raw)
 	if err != nil {
@@ -282,6 +305,8 @@ func decodeSourceObject(path, skill string, raw jsontext.Value) (SourceEntry, er
 	return normalized, nil
 }
 
+// splitShorthandRef separates an optional "@ref" suffix from a GitHub
+// shorthand string, validating the ref and rejecting explicit URL schemes.
 func splitShorthandRef(raw string) (string, string, error) {
 	if raw == "" || strings.HasPrefix(raw, "-") {
 		return "", "", fmt.Errorf("%w: invalid source %q", ErrInvalidSource, raw)
@@ -308,7 +333,8 @@ func splitShorthandRef(raw string) (string, string, error) {
 }
 
 // ParseSourceShorthand parses a GitHub shorthand string of the form
-// "owner/repo[/subpath][@ref]" into a normalized SourceEntry.
+// "owner/repo[/subpath][@ref]" into a normalized SourceEntry pointing at
+// https://github.com/<owner>/<repo>.git.
 func ParseSourceShorthand(raw string) (SourceEntry, error) {
 	body, ref, err := splitShorthandRef(raw)
 	if err != nil {
@@ -320,6 +346,8 @@ func ParseSourceShorthand(raw string) (SourceEntry, error) {
 		return SourceEntry{}, fmt.Errorf("%w: expected owner/repo[/subpath][@ref], got %q", ErrInvalidSource, raw)
 	}
 
+	// Reject dots in owner so scheme-less hostnames (e.g. gitlab.com/org/repo)
+	// are not silently rewritten to github.com.
 	if strings.Contains(owner, ".") {
 		return SourceEntry{}, fmt.Errorf("%w: scheme-less host %q requires explicit https:// or ssh:// scheme", ErrInvalidSource, owner)
 	}
@@ -330,6 +358,8 @@ func ParseSourceShorthand(raw string) (SourceEntry, error) {
 		return SourceEntry{}, err
 	}
 
+	// Trim a single trailing ".git" before checking for ".git" so inputs like
+	// "acme/.git.git" cannot sneak past the repository name check.
 	repo = strings.TrimSuffix(repo, ".git")
 	if strings.EqualFold(repo, ".git") {
 		return SourceEntry{}, fmt.Errorf("%w: invalid repo %q", ErrInvalidSource, repo)
@@ -358,6 +388,8 @@ func ParseSourceShorthand(raw string) (SourceEntry, error) {
 
 // NormalizeSourceEntry validates and normalizes a SourceEntry, accepting
 // https://, ssh://, git@host:path, or GitHub owner/repo shorthand in Source.
+// Returns ErrInvalidSource if explicit Subpath or Ref conflicts with values
+// parsed from an inline shorthand Source.
 func NormalizeSourceEntry(entry SourceEntry) (SourceEntry, error) {
 	if entry.Source == "" || strings.HasPrefix(entry.Source, "-") {
 		return SourceEntry{}, fmt.Errorf("%w: invalid source %q", ErrInvalidSource, entry.Source)
@@ -409,6 +441,9 @@ func NormalizeSourceEntry(entry SourceEntry) (SourceEntry, error) {
 	}, nil
 }
 
+// normalizeSourceURL enforces the remote transport allowlist (https://, ssh://,
+// git@host:path, or GitHub shorthand) and rejects insecure, local, or git ext::
+// transports.
 func normalizeSourceURL(raw string) (string, string, string, error) {
 	lower := strings.ToLower(raw)
 
@@ -448,10 +483,15 @@ func normalizeSourceURL(raw string) (string, string, string, error) {
 	}
 }
 
+// hasExplicitScheme reports whether raw contains a URL scheme separator ("://")
+// or git remote-helper separator ("::").
 func hasExplicitScheme(raw string) bool {
 	return strings.Contains(raw, "://") || strings.Contains(raw, "::")
 }
 
+// validateParsedURL validates an https:// or ssh:// repository URL against
+// whitespace/control chars, embedded credentials, invalid host/port, query or
+// fragment components, and path traversal.
 func validateParsedURL(raw string) error {
 	if containsControlOrSpace(raw) {
 		return fmt.Errorf("%w: URL contains whitespace or control characters: %q", ErrInvalidSource, raw)
@@ -481,6 +521,9 @@ func validateParsedURL(raw string) error {
 	return nil
 }
 
+// validateURLUser enforces credential rules: https:// forbids any userinfo,
+// while ssh:// allows a safe username (e.g. ssh://git@host/...) without a
+// password.
 func validateURLUser(raw string, u *url.URL) error {
 	if u.User == nil {
 		return nil
@@ -502,12 +545,16 @@ func validateURLUser(raw string, u *url.URL) error {
 	return nil
 }
 
+// validateURLHostAndPort rejects empty or flag-like hostnames, dangling port
+// colons, and ports outside [1, 65535].
 func validateURLHostAndPort(raw string, u *url.URL) error {
 	host := u.Hostname()
 	if host == "" || strings.HasPrefix(host, "-") || containsControlOrSpace(host) {
 		return fmt.Errorf("%w: invalid hostname in %q", ErrInvalidSource, raw)
 	}
 
+	// Check trailing ':' explicitly because url.URL.Port() returns "" for
+	// "host:/path", which would otherwise hide an empty port specification.
 	if strings.HasSuffix(u.Host, ":") {
 		return fmt.Errorf("%w: empty port in %q", ErrInvalidSource, raw)
 	}
@@ -522,6 +569,8 @@ func validateURLHostAndPort(raw string, u *url.URL) error {
 	return nil
 }
 
+// validateURLPath checks the decoded URL path for percent-decoded control
+// characters, ".." traversal segments, or an empty repository path.
 func validateURLPath(raw, urlPath string) error {
 	if containsControlOrSpace(urlPath) {
 		return fmt.Errorf("%w: URL path contains control characters in %q", ErrInvalidSource, raw)
@@ -538,6 +587,9 @@ func validateURLPath(raw, urlPath string) error {
 	return nil
 }
 
+// validateSCPURL validates git@host:path SCP-style SSH remotes, rejecting
+// bracketed IPv6 hosts (which require ssh://), flag-like hostnames, and unsafe
+// repository paths.
 func validateSCPURL(raw string) error {
 	if containsControlOrSpace(raw) {
 		return fmt.Errorf("%w: SCP URL contains whitespace or control characters: %q", ErrInvalidSource, raw)
@@ -560,6 +612,8 @@ func validateSCPURL(raw string) error {
 	return nil
 }
 
+// isInvalidSCPRepoPath rejects empty, option-like, nested-scheme, ext::, or
+// traversing repository paths in SCP-style remotes.
 func isInvalidSCPRepoPath(repoPath string) bool {
 	if repoPath == "" || strings.HasPrefix(repoPath, "-") {
 		return true
@@ -573,6 +627,8 @@ func isInvalidSCPRepoPath(repoPath string) bool {
 	return hasParentTraversal(repoPath) || strings.Trim(repoPath, "/.") == ""
 }
 
+// hasParentTraversal reports whether p contains any ".." path segment after
+// normalizing backslashes to forward slashes.
 func hasParentTraversal(p string) bool {
 	cleaned := strings.ReplaceAll(p, `\`, "/")
 	for seg := range strings.SplitSeq(cleaned, "/") {
@@ -584,6 +640,7 @@ func hasParentTraversal(p string) bool {
 	return false
 }
 
+// validateGitHubSegment validates a GitHub owner or repo name segment.
 func validateGitHubSegment(label, seg string) error {
 	if err := naming.ValidateSkillsShSegment(seg); err != nil {
 		return fmt.Errorf("%w: invalid %s %q: %w", ErrInvalidSource, label, seg, err)
@@ -592,6 +649,8 @@ func validateGitHubSegment(label, seg string) error {
 	return nil
 }
 
+// validateSourceSubpath normalizes and validates a repository subpath using
+// target path safety rules.
 func validateSourceSubpath(subpath string) (string, error) {
 	norm, err := naming.NormalizeTargetPath(subpath)
 	if err != nil {
@@ -601,6 +660,8 @@ func validateSourceSubpath(subpath string) (string, error) {
 	return norm, nil
 }
 
+// validateSourceRef rejects git flag injection (leading "-"), whitespace or
+// control characters, and git rev-spec metacharacters ("..", "@{", ~^:\?*[]).
 func validateSourceRef(ref string) error {
 	if ref == "" {
 		return nil
@@ -617,6 +678,8 @@ func validateSourceRef(ref string) error {
 	return nil
 }
 
+// containsControlOrSpace reports whether s contains any Unicode whitespace or
+// control rune.
 func containsControlOrSpace(s string) bool {
 	for _, r := range s {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
@@ -659,6 +722,8 @@ func SaveManifest(path, homeDir string, m *Manifest) error {
 		}
 	}
 
+	// Unlike private library files (0600), ars.json is committed in project
+	// repositories, so preserve existing permissions or create with 0644/umask.
 	if err := fsx.WriteFileAtomic(path, data, manifestFileMode, true); err != nil {
 		return fmt.Errorf("write manifest %s: %w", path, err)
 	}
@@ -669,6 +734,8 @@ func SaveManifest(path, homeDir string, m *Manifest) error {
 	return nil
 }
 
+// encodeManifestMap builds the raw JSON map for m, validating ignoreMode,
+// targets, and sources while preserving unknown top-level and per-source keys.
 func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 	obj := cloneExtraMap(m.extra)
 
@@ -728,6 +795,8 @@ func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 	return obj, nil
 }
 
+// encodeManifestSources normalizes and encodes every entry in sources in sorted
+// skill-name order.
 func encodeManifestSources(sources map[string]SourceEntry) (map[string]map[string]jsontext.Value, error) {
 	sourcesMap := make(map[string]map[string]jsontext.Value, len(sources))
 	for _, skill := range sortedMapKeys(sources) {
@@ -747,6 +816,8 @@ func encodeManifestSources(sources map[string]SourceEntry) (map[string]map[strin
 	return sourcesMap, nil
 }
 
+// encodeSourceEntry serializes a normalized SourceEntry as a split object,
+// omitting empty subpath/ref fields while retaining preserved unknown keys.
 func encodeSourceEntry(entry SourceEntry) (map[string]jsontext.Value, error) {
 	obj := cloneExtraMap(entry.extra)
 

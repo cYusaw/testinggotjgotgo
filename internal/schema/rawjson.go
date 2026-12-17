@@ -1,5 +1,13 @@
 // Package schema implements raw-map JSON persistence, typed overlays,
-// schemaVersion guards, migration backups, and configuration operations.
+// schemaVersion guards, migration backups, and configuration operations for
+// ars library files (~/.ars/config.json, lock.json, projects.json, backup
+// lock-entry.json) and project manifests (<repo>/ars.json).
+//
+// Every document type preserves unknown top-level and nested JSON keys on
+// round-trip, serializes deterministically with 2-space indentation and sorted
+// keys, refuses to read or overwrite documents with a newer schemaVersion, and
+// atomically creates non-colliding migration backups before upgrading an older
+// schemaVersion on disk.
 package schema
 
 import (
@@ -24,11 +32,27 @@ import (
 const CurrentSchemaVersion = 1
 
 const (
-	schemaVersionKey   = "schemaVersion"
-	profilesFieldKey   = "profiles"
-	libraryDirMode     = 0o700
-	libraryFileMode    = 0o600
-	manifestFileMode   = 0o644
+	// schemaVersionKey is the required top-level integer version field in every
+	// persisted ars JSON document.
+	schemaVersionKey = "schemaVersion"
+
+	// profilesFieldKey is the JSON key shared by config.json and ars.json for
+	// profile definitions/references.
+	profilesFieldKey = "profiles"
+
+	// libraryDirMode restricts private library directories (~/.ars and its
+	// subdirectories) to the owning user.
+	libraryDirMode = 0o700
+
+	// libraryFileMode restricts private library JSON files (config.json,
+	// lock.json, projects.json, and migration backups) to owner read/write.
+	libraryFileMode = 0o600
+
+	// manifestFileMode is the default creation mode (subject to umask) for
+	// committed project manifests (<repo>/ars.json).
+	manifestFileMode = 0o644
+
+	// migrationTimestamp formats UTC timestamps in migration backup filenames.
 	migrationTimestamp = "20060102T150405Z"
 )
 
@@ -125,6 +149,8 @@ func writeExclusiveBackup(backupDir, base string, raw []byte) (string, error) {
 		return "", fmt.Errorf("write temp migration backup %s: %w", tmpPath, err)
 	}
 
+	// Publish with os.Link rather than os.Rename because Link fails atomically
+	// with os.ErrExist if another process already claimed the candidate name.
 	for suffix := 1; suffix < 10000; suffix++ {
 		name := base + ".json"
 		if suffix > 1 {
@@ -145,6 +171,8 @@ func writeExclusiveBackup(backupDir, base string, raw []byte) (string, error) {
 	return "", fmt.Errorf("exhausted migration backup suffixes for %s", base)
 }
 
+// writeAndSyncTemp enforces owner-only permissions, writes data, fsyncs, and
+// closes f so the file is durable before being linked into place.
 func writeAndSyncTemp(f *os.File, data []byte) error {
 	if err := f.Chmod(libraryFileMode); err != nil {
 		_ = f.Close()
@@ -171,6 +199,9 @@ func writeAndSyncTemp(f *os.File, data []byte) error {
 	return nil
 }
 
+// loadOptionalJSONDocument reads a library JSON file that may not exist yet.
+// When the file is absent, it returns (nil, CurrentSchemaVersion, false, nil)
+// without creating any directories or files.
 func loadOptionalJSONDocument(path, label string) (map[string]jsontext.Value, int, bool, error) {
 	data, err := os.ReadFile(path) //nolint:gosec // path is a resolved library JSON path
 	if err != nil {
@@ -194,6 +225,9 @@ func loadOptionalJSONDocument(path, label string) (map[string]jsontext.Value, in
 	return obj, version, true, nil
 }
 
+// saveLibraryJSONDocument validates version guards, encodes obj canonically,
+// creates a migration backup when upgrading an older schemaVersion, atomically
+// writes path with mode 0600, and clears the in-memory migration flags.
 func saveLibraryJSONDocument(
 	path string,
 	label string,
@@ -232,6 +266,8 @@ func saveLibraryJSONDocument(
 	return nil
 }
 
+// canonicalizePath resolves p to a clean absolute symlink-free path when
+// possible, falling back to filepath.Clean if p does not exist on disk.
 func canonicalizePath(p string) string {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -246,6 +282,8 @@ func canonicalizePath(p string) string {
 	return filepath.Clean(resolved)
 }
 
+// decodeJSONObject parses data as a non-empty top-level JSON object and clones
+// each raw field value so retained unknown keys do not pin the full file buffer.
 func decodeJSONObject(path string, data []byte) (map[string]jsontext.Value, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
@@ -265,6 +303,8 @@ func decodeJSONObject(path string, data []byte) (map[string]jsontext.Value, erro
 		return nil, fmt.Errorf("%s: %w: expected top-level JSON object", path, ErrCorruptJSON)
 	}
 
+	// Clone each slice so retained unknown jsontext.Value entries do not alias
+	// or retain the entire raw file byte slice.
 	out := make(map[string]jsontext.Value, len(raw))
 	for k, v := range raw {
 		out[k] = bytes.Clone(v)
@@ -273,7 +313,11 @@ func decodeJSONObject(path string, data []byte) (map[string]jsontext.Value, erro
 	return out, nil
 }
 
+// encodeJSONObject recursively canonicalizes nested unknown JSON values and
+// marshals obj deterministically with 2-space indentation and a trailing newline.
 func encodeJSONObject(obj map[string]jsontext.Value) ([]byte, error) {
+	// json.Deterministic(true) sorts map keys at the top level, but does not
+	// re-sort keys inside opaque jsontext.Value blobs, so normalize recursively.
 	canonical := make(map[string]jsontext.Value, len(obj))
 	for k, v := range obj {
 		norm, err := canonicalizeRawValue(v)
@@ -294,6 +338,8 @@ func encodeJSONObject(obj map[string]jsontext.Value) ([]byte, error) {
 	return data, nil
 }
 
+// canonicalizeRawValue recursively sorts object keys inside raw JSON values
+// (objects and arrays) while cloning primitive values unchanged.
 func canonicalizeRawValue(raw jsontext.Value) (jsontext.Value, error) {
 	kind := raw.Kind()
 	if kind == '{' {
@@ -307,6 +353,8 @@ func canonicalizeRawValue(raw jsontext.Value) (jsontext.Value, error) {
 	return bytes.Clone(raw), nil
 }
 
+// canonicalizeRawObject decodes a raw JSON object, canonicalizes its nested
+// values, and re-encodes it with deterministic key ordering.
 func canonicalizeRawObject(raw jsontext.Value) (jsontext.Value, error) {
 	var m map[string]jsontext.Value
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -330,6 +378,8 @@ func canonicalizeRawObject(raw jsontext.Value) (jsontext.Value, error) {
 	return jsontext.Value(data), nil
 }
 
+// canonicalizeRawArray decodes a raw JSON array, canonicalizes any nested
+// objects or arrays inside it, and re-encodes it deterministically.
 func canonicalizeRawArray(raw jsontext.Value) (jsontext.Value, error) {
 	var arr []jsontext.Value
 	if err := json.Unmarshal(raw, &arr); err != nil {
@@ -353,6 +403,7 @@ func canonicalizeRawArray(raw jsontext.Value) (jsontext.Value, error) {
 	return jsontext.Value(data), nil
 }
 
+// marshalRawValue marshals v into a deterministic jsontext.Value.
 func marshalRawValue(v any) (jsontext.Value, error) {
 	data, err := json.Marshal(v, json.Deterministic(true))
 	if err != nil {
@@ -362,10 +413,13 @@ func marshalRawValue(v any) (jsontext.Value, error) {
 	return jsontext.Value(data), nil
 }
 
+// isJSONNull reports whether raw holds the JSON literal null.
 func isJSONNull(raw jsontext.Value) bool {
 	return raw.Kind() == 'n'
 }
 
+// unmarshalRawValue decodes raw into dst, rejecting explicit JSON null values
+// as ErrCorruptJSON so null cannot silently reset typed fields.
 func unmarshalRawValue(path, field string, raw jsontext.Value, dst any) error {
 	if isJSONNull(raw) {
 		return fmt.Errorf("%s: %w: field %q must not be null", path, ErrCorruptJSON, field)
@@ -378,6 +432,8 @@ func unmarshalRawValue(path, field string, raw jsontext.Value, dst any) error {
 	return nil
 }
 
+// unmarshalStringSlice strictly decodes raw as a JSON array of non-null
+// strings, rejecting null arrays, non-arrays, and null or non-string elements.
 func unmarshalStringSlice(path, field string, raw jsontext.Value) ([]string, error) {
 	if isJSONNull(raw) {
 		return nil, fmt.Errorf("%s: %w: field %q must not be null", path, ErrCorruptJSON, field)
@@ -409,6 +465,9 @@ func unmarshalStringSlice(path, field string, raw jsontext.Value) ([]string, err
 	return out, nil
 }
 
+// checkSchemaVersion extracts and validates the required integer schemaVersion
+// field. Missing, null, non-integer, or negative values return ErrCorruptJSON;
+// versions greater than CurrentSchemaVersion return *UnsupportedVersionError.
 func checkSchemaVersion(path string, obj map[string]jsontext.Value) (int, error) {
 	raw, ok := obj[schemaVersionKey]
 	if !ok {
@@ -439,6 +498,10 @@ func checkSchemaVersion(path string, obj map[string]jsontext.Value) (int, error)
 	return version, nil
 }
 
+// guardWriteVersion enforces fail-closed schema checks before any write. It
+// validates both the in-memory version and any existing file on disk (refusing
+// to overwrite symlinks, non-regular files, corrupt JSON, or newer schema
+// versions), returning the on-disk version and whether the file existed.
 func guardWriteVersion(path string, version int) (int, bool, error) {
 	if version < 0 {
 		return 0, false, fmt.Errorf("%s: %w: negative %q %d", path, ErrCorruptJSON, schemaVersionKey, version)
@@ -452,6 +515,8 @@ func guardWriteVersion(path string, version int) (int, bool, error) {
 		}
 	}
 
+	// Use Lstat rather than Stat so a symlink at the target path is rejected
+	// instead of silently followed or overwritten.
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -483,6 +548,9 @@ func guardWriteVersion(path string, version int) (int, bool, error) {
 	return onDiskVersion, true, nil
 }
 
+// migrationSourceVersion determines whether a pre-migration backup is required
+// before writing, checking both the on-disk version (covering direct overwrites
+// without a prior Load) and the in-memory migration flag recorded during Load.
 func migrationSourceVersion(hasMigration bool, migratedFrom, onDiskVersion int, exists bool) (int, bool) {
 	if exists && onDiskVersion < CurrentSchemaVersion {
 		return onDiskVersion, true
@@ -495,6 +563,8 @@ func migrationSourceVersion(hasMigration bool, migratedFrom, onDiskVersion int, 
 	return 0, false
 }
 
+// cloneExtraMap returns a deep copy of src's raw JSON field map (always
+// non-nil) so encoding never mutates the caller's preserved unknown fields.
 func cloneExtraMap(src map[string]jsontext.Value) map[string]jsontext.Value {
 	if len(src) == 0 {
 		return map[string]jsontext.Value{}
@@ -508,6 +578,7 @@ func cloneExtraMap(src map[string]jsontext.Value) map[string]jsontext.Value {
 	return out
 }
 
+// setRawField marshals v deterministically and stores it under key in obj.
 func setRawField(obj map[string]jsontext.Value, key string, v any) error {
 	raw, err := marshalRawValue(v)
 	if err != nil {
@@ -519,6 +590,8 @@ func setRawField(obj map[string]jsontext.Value, key string, v any) error {
 	return nil
 }
 
+// normalizeSortedUnique returns a sorted, deduplicated copy of items. Empty
+// inputs return a non-nil empty slice so JSON marshaling emits [] instead of null.
 func normalizeSortedUnique(items []string) []string {
 	if len(items) == 0 {
 		return []string{}
@@ -530,10 +603,13 @@ func normalizeSortedUnique(items []string) []string {
 	return slices.Compact(cp)
 }
 
+// sortedMapKeys returns the keys of m in lexicographical order.
 func sortedMapKeys[V any](m map[string]V) []string {
 	return slices.Sorted(maps.Keys(m))
 }
 
+// encodeEntryMap encodes a string-keyed map of entries in sorted key order,
+// returning a non-nil map so empty collections serialize as {}.
 func encodeEntryMap[V any](
 	entries map[string]V,
 	label string,
@@ -552,6 +628,9 @@ func encodeEntryMap[V any](
 	return out, nil
 }
 
+// decodeProfileSkillMap decodes a map of profile names to skill name slices
+// (used for config.json profiles and ars.json profileSnapshots), validating
+// every profile and skill identifier and sorting/deduplicating each skill list.
 func decodeProfileSkillMap(path, field string, raw jsontext.Value) (map[string][]string, error) {
 	obj, err := decodeJSONObject(path+" ("+field+")", raw)
 	if err != nil {

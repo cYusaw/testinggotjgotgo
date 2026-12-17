@@ -1,3 +1,9 @@
+// Typed overlay and sparse JSON persistence for ~/.ars/config.json.
+//
+// Pointer fields distinguish unset values (which inherit built-in defaults and
+// are omitted on save) from explicit user overrides. Unknown keys are retained
+// at top level and within nested tokenBudget/lint objects across round-trips.
+
 package schema
 
 import (
@@ -10,10 +16,13 @@ import (
 type TokenBudgetConfig struct {
 	MaxMetadataTokens *int
 
+	// extra preserves unknown keys inside the tokenBudget object across saves.
 	extra map[string]jsontext.Value
 }
 
-// IsEmpty reports whether no known or unknown fields are set.
+// IsEmpty reports whether no known or unknown fields are set. Returning false
+// when extra is non-empty prevents SaveConfig from pruning a parent object
+// that still holds forward-compatible keys.
 func (t *TokenBudgetConfig) IsEmpty() bool {
 	if t == nil {
 		return true
@@ -29,10 +38,13 @@ type LintConfig struct {
 	OverlapThreshold    *float64
 	IgnoreRules         *[]string
 
+	// extra preserves unknown keys inside the lint object across saves.
 	extra map[string]jsontext.Value
 }
 
-// IsEmpty reports whether no known or unknown fields are set.
+// IsEmpty reports whether no known or unknown fields are set. Returning false
+// when extra is non-empty prevents SaveConfig from pruning a parent object
+// that still holds forward-compatible keys.
 func (l *LintConfig) IsEmpty() bool {
 	if l == nil {
 		return true
@@ -46,7 +58,8 @@ func (l *LintConfig) IsEmpty() bool {
 }
 
 // Config represents ~/.ars/config.json with sparse overrides and unknown-key
-// preservation.
+// preservation. Nil pointer fields denote unset overrides that inherit built-in
+// defaults and are omitted when saving.
 type Config struct {
 	SchemaVersion  int
 	DefaultTargets *[]string
@@ -56,6 +69,9 @@ type Config struct {
 	Lint           *LintConfig
 	Profiles       map[string][]string
 
+	// extra preserves unknown top-level keys; hasMigration/migratedFrom record
+	// a load-time schemaVersion < CurrentSchemaVersion so SaveConfig backs up
+	// the pre-migration file before rewriting.
 	extra        map[string]jsontext.Value
 	hasMigration bool
 	migratedFrom int
@@ -94,6 +110,7 @@ func LoadConfig(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// decodeConfigFields overlays all top-level JSON fields from obj onto cfg.
 func decodeConfigFields(path string, obj map[string]jsontext.Value, cfg *Config) error {
 	for key, raw := range obj {
 		if err := decodeConfigField(path, key, raw, cfg); err != nil {
@@ -104,6 +121,8 @@ func decodeConfigFields(path string, obj map[string]jsontext.Value, cfg *Config)
 	return nil
 }
 
+// decodeConfigField routes a single top-level config.json key to its typed
+// decoder or stores it in cfg.extra if unrecognized.
 func decodeConfigField(path, key string, raw jsontext.Value, cfg *Config) error {
 	switch key {
 	case schemaVersionKey:
@@ -138,6 +157,8 @@ func decodeConfigField(path, key string, raw jsontext.Value, cfg *Config) error 
 	return nil
 }
 
+// decodeConfigScalarField validates and decodes top-level scalar and array
+// configuration fields (defaultTargets, ignoreMode, editor).
 func decodeConfigScalarField(path, key string, raw jsontext.Value, cfg *Config) error {
 	switch key {
 	case KeyDefaultTargets:
@@ -185,6 +206,8 @@ func decodeConfigScalarField(path, key string, raw jsontext.Value, cfg *Config) 
 	return nil
 }
 
+// decodeTokenBudgetConfig decodes the nested tokenBudget object while
+// preserving unknown sibling keys.
 func decodeTokenBudgetConfig(path string, raw jsontext.Value) (*TokenBudgetConfig, error) {
 	obj, err := decodeJSONObject(path+" (tokenBudget)", raw)
 	if err != nil {
@@ -211,6 +234,8 @@ func decodeTokenBudgetConfig(path string, raw jsontext.Value) (*TokenBudgetConfi
 	return tb, nil
 }
 
+// decodeLintConfig decodes the nested lint object while preserving unknown
+// sibling keys.
 func decodeLintConfig(path string, raw jsontext.Value) (*LintConfig, error) {
 	obj, err := decodeJSONObject(path+" (lint)", raw)
 	if err != nil {
@@ -228,6 +253,7 @@ func decodeLintConfig(path string, raw jsontext.Value) (*LintConfig, error) {
 	return lc, nil
 }
 
+// decodeLintField decodes and validates a single field inside the lint object.
 func decodeLintField(path, key string, val jsontext.Value, lc *LintConfig) error {
 	switch key {
 	case "maxDescriptionChars":
@@ -270,6 +296,7 @@ func decodeLintField(path, key string, val jsontext.Value, lc *LintConfig) error
 	return nil
 }
 
+// decodePositiveIntField unmarshals val as a strictly positive (> 0) integer.
 func decodePositiveIntField(path, key string, val jsontext.Value) (int, error) {
 	var n int
 	if err := unmarshalRawValue(path, key, val, &n); err != nil {
@@ -283,6 +310,7 @@ func decodePositiveIntField(path, key string, val jsontext.Value) (int, error) {
 	return n, nil
 }
 
+// decodeOverlapThresholdField unmarshals val as a finite float in (0, 1].
 func decodeOverlapThresholdField(path string, val jsontext.Value) (float64, error) {
 	var f float64
 	if err := unmarshalRawValue(path, KeyOverlapThreshold, val, &f); err != nil {
@@ -318,6 +346,8 @@ func SaveConfig(path string, cfg *Config) error {
 	)
 }
 
+// encodeConfigMap builds the raw JSON map for cfg, starting from preserved
+// unknown keys and overlaying only explicitly configured fields.
 func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
 	obj := cloneExtraMap(cfg.extra)
 
@@ -329,6 +359,8 @@ func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
 		return nil, err
 	}
 
+	// Gate on !IsEmpty() rather than != nil so empty parent objects are pruned
+	// while objects that still hold preserved unknown keys are retained.
 	if !cfg.TokenBudget.IsEmpty() {
 		tbObj, err := encodeTokenBudgetMap(cfg.TokenBudget)
 		if err != nil {
@@ -365,6 +397,7 @@ func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
 	return obj, nil
 }
 
+// encodeConfigScalars encodes non-nil top-level scalar/array overrides into obj.
 func encodeConfigScalars(obj map[string]jsontext.Value, cfg *Config) error {
 	if cfg.DefaultTargets != nil {
 		if err := setRawField(obj, KeyDefaultTargets, normalizeSortedUnique(*cfg.DefaultTargets)); err != nil {
@@ -387,6 +420,7 @@ func encodeConfigScalars(obj map[string]jsontext.Value, cfg *Config) error {
 	return nil
 }
 
+// encodeTokenBudgetMap serializes tb while preserving its unknown sibling keys.
 func encodeTokenBudgetMap(tb *TokenBudgetConfig) (map[string]jsontext.Value, error) {
 	obj := cloneExtraMap(tb.extra)
 
@@ -399,6 +433,8 @@ func encodeTokenBudgetMap(tb *TokenBudgetConfig) (map[string]jsontext.Value, err
 	return obj, nil
 }
 
+// encodeLintMap serializes lc while preserving its unknown sibling keys and
+// sorting/deduplicating ignoreRules.
 func encodeLintMap(lc *LintConfig) (map[string]jsontext.Value, error) {
 	obj := cloneExtraMap(lc.extra)
 

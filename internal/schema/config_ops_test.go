@@ -1,3 +1,6 @@
+// Tests for config key resolution, environment variable precedence, array
+// input parsing, validation, and set/add/remove/unset operations.
+
 package schema
 
 import (

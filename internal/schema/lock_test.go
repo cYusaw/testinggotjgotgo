@@ -1,3 +1,6 @@
+// Tests for lock.json and backup lock-entry.json persistence, enum
+// validation, unknown-key preservation, and migration backups.
+
 package schema
 
 import (

@@ -94,6 +94,7 @@ func resolveTTY(stream any, override *bool) bool {
 
 func defaultRegistry() map[string]commandSpec {
 	return map[string]commandSpec{
+		"config": configCommandSpec(),
 		cmdHelpName: {
 			name:    cmdHelpName,
 			summary: "Show help for ars or a specific command",

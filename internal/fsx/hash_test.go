@@ -1,3 +1,6 @@
+// Tests for deterministic SHA-256 skill directory hashing, noise filtering,
+// executable-bit sensitivity, and symlinked-root canonicalization.
+
 package fsx_test
 
 import (

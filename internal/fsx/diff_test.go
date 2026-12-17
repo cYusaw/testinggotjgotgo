@@ -1,3 +1,6 @@
+// Tests for DiffDirs summary classification, executable tracking, mode-only
+// changes, binary safety, symlink transitions, and multi-hunk unified diffs.
+
 package fsx_test
 
 import (

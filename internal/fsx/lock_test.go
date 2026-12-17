@@ -1,3 +1,6 @@
+// Tests for advisory lock acquisition, contention timeouts, holder metadata
+// parsing, context cancellation, non-blocking probes, and idempotent Unlock.
+
 package fsx_test
 
 import (

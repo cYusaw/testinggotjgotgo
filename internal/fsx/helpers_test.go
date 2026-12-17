@@ -1,3 +1,5 @@
+// Shared filesystem fixture helpers for internal/fsx tests.
+
 package fsx_test
 
 import (

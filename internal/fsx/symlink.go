@@ -1,3 +1,7 @@
+// Native symlink capability probing, managed vs. unmanaged target entry
+// classification, safe symlink-only unlinking, and ancestor-aware path
+// canonicalization.
+
 package fsx
 
 import (
@@ -11,6 +15,7 @@ import (
 	"slices"
 )
 
+// probeRandomBytes is the entropy length (16 hex chars) for symlink probe names.
 const probeRandomBytes = 8
 
 var (
@@ -65,9 +70,9 @@ func (k EntryKind) String() string {
 }
 
 // CheckSymlinkCapability probes native os.Symlink creation in dir and always
-// removes the probe symlink before returning. On failure it wraps
-// ErrSymlinkUnsupported with an actionable hint for Windows Developer Mode or
-// symlink privileges.
+// removes the probe symlink before returning. On failure (including when dir
+// does not exist), it wraps ErrSymlinkUnsupported with an actionable hint for
+// Windows Developer Mode or symlink privileges.
 func CheckSymlinkCapability(dir string) error {
 	if dir == "" {
 		return errors.New("check symlink capability: dir must not be empty")
@@ -98,6 +103,8 @@ func CheckSymlinkCapability(dir string) error {
 		return fmt.Errorf("verify symlink probe in %s: %w", dir, err)
 	}
 
+	// Verify ModeSymlink via Lstat to catch filesystems or compatibility layers
+	// that silently emulate os.Symlink by copying.
 	if info.Mode()&os.ModeSymlink == 0 {
 		return fmt.Errorf("%w in %s: probe entry is not a symbolic link", ErrSymlinkUnsupported, dir)
 	}
@@ -108,7 +115,9 @@ func CheckSymlinkCapability(dir string) error {
 // ClassifyTargetEntry inspects entryPath via os.Lstat and a single-hop
 // os.Readlink without dereferencing the final skill segment, so linked skills
 // in storeDir remain classified as managed. It returns the EntryKind, the
-// resolved target path (when entryPath is a symlink), and any unexpected I/O error.
+// canonical store target path for EntryManaged* kinds (or the raw Readlink
+// target for EntryUnmanagedSymlink, and "" for non-symlinks), and any
+// unexpected I/O error.
 func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) {
 	if entryPath == "" {
 		return EntryMissing, "", errors.New("classify target entry: entry path must not be empty")
@@ -118,6 +127,8 @@ func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) 
 		return EntryMissing, "", errors.New("classify target entry: store dir must not be empty")
 	}
 
+	// Clean before Lstat so a trailing "/" does not cause POSIX lstat to
+	// dereference the symlink instead of inspecting the link itself.
 	cleanEntry := filepath.Clean(entryPath)
 
 	info, err := os.Lstat(cleanEntry)
@@ -140,6 +151,9 @@ func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) 
 	return classifySymlinkTarget(cleanEntry, storeDir)
 }
 
+// classifySymlinkTarget resolves a single symlink hop against storeDir without
+// dereferencing the final skill segment, distinguishing managed, wrong-dest,
+// dangling, and unmanaged symlinks.
 func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, error) {
 	rawTarget, err := os.Readlink(cleanEntry)
 	if err != nil {
@@ -168,6 +182,8 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 	cleanStore := absClean(storeDir)
 	canonStore := canonicalizeDirWithAncestors(cleanStore)
 
+	// Compare only the parent directory against storeDir (never EvalSymlinks on
+	// targetName) so linked skills inside storeDir remain classified as managed.
 	pointsToStore := canonParent == canonStore || filepath.Clean(targetParent) == cleanStore
 	if !pointsToStore {
 		return EntryUnmanagedSymlink, rawTarget, nil
@@ -178,6 +194,8 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 		return EntryManagedWrongDest, resolvedCanon, nil
 	}
 
+	// Use Stat (not Lstat) so both a missing store entry and a linked skill
+	// whose external target was deleted are reported as EntryManagedDangling.
 	if _, err := os.Stat(resolvedCanon); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return EntryManagedDangling, resolvedCanon, nil
@@ -196,6 +214,7 @@ func UnlinkOnly(path string) error {
 		return errors.New("unlink only: path must not be empty")
 	}
 
+	// Clean before Lstat so a trailing separator cannot dereference the link.
 	cleanPath := filepath.Clean(path)
 
 	info, err := os.Lstat(cleanPath)
@@ -214,6 +233,7 @@ func UnlinkOnly(path string) error {
 	return nil
 }
 
+// absClean returns a best-effort absolute, lexically cleaned path.
 func absClean(path string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {

@@ -1,3 +1,9 @@
+// Cross-platform exclusive OS advisory file locks with context-aware polling,
+// atomic holder metadata (.lock.meta), and timeout diagnostics.
+//
+// Platform-specific lock primitives (flock on Unix, LockFileEx on Windows) and
+// local PID liveness probes live in lock_unix.go and lock_windows.go.
+
 package fsx
 
 import (
@@ -18,10 +24,17 @@ import (
 const DefaultLockTimeout = 5 * time.Second
 
 const (
-	lockPollInterval             = 25 * time.Millisecond
-	lockDirPerm      fs.FileMode = 0o750
-	lockFilePerm     fs.FileMode = 0o600
-	lockMetaFieldAll uint8       = 0b1111
+	// lockPollInterval is the sleep interval between non-blocking lock attempts.
+	lockPollInterval = 25 * time.Millisecond
+
+	// lockDirPerm is the permission mode for newly created lock parent directories.
+	lockDirPerm fs.FileMode = 0o750
+
+	// lockFilePerm restricts lock and .lock.meta files to the owning user.
+	lockFilePerm fs.FileMode = 0o600
+
+	// lockMetaFieldAll is the 4-bit mask requiring pid, host, cmd, and started.
+	lockMetaFieldAll uint8 = 0b1111
 )
 
 var (
@@ -34,9 +47,13 @@ var (
 
 // LockMeta records the current holder of an advisory library lock.
 type LockMeta struct {
-	PID     int
-	Host    string
-	Cmd     string
+	// PID is the OS process ID of the lock holder.
+	PID int
+	// Host is the sanitized hostname where the lock holder is running.
+	Host string
+	// Cmd is the sanitized command label that acquired the lock.
+	Cmd string
+	// Started is the UTC timestamp when the lock was acquired.
 	Started time.Time
 }
 
@@ -49,7 +66,9 @@ func (m LockMeta) Format() string {
 	return fmt.Sprintf("pid=%d host=%s cmd=%s started=%s", m.PID, host, cmd, started)
 }
 
-// ParseLockMeta parses a .lock.meta line into LockMeta.
+// ParseLockMeta parses a .lock.meta line into LockMeta. Unknown key=val pairs
+// are ignored; all four required fields (pid, host, cmd, started) must be
+// present and valid.
 func ParseLockMeta(raw string) (LockMeta, bool) {
 	var (
 		meta LockMeta
@@ -77,6 +96,8 @@ func ParseLockMeta(raw string) (LockMeta, bool) {
 	return meta, true
 }
 
+// applyLockMetaField parses a single key=val token from .lock.meta and returns
+// its field bitmask and validity.
 func applyLockMetaField(meta *LockMeta, key, val string) (uint8, bool) {
 	switch key {
 	case "pid":
@@ -110,12 +131,19 @@ func applyLockMetaField(meta *LockMeta, key, val string) (uint8, bool) {
 
 // LockTimeoutError reports lock contention details when AcquireLock times out.
 type LockTimeoutError struct {
-	Path     string
+	// Path is the contended lock file path.
+	Path string
+	// MetaPath is the companion .lock.meta path inspected for holder diagnostics.
 	MetaPath string
-	Meta     *LockMeta
-	RawMeta  string
+	// Meta holds parsed holder metadata when .lock.meta was readable and valid.
+	Meta *LockMeta
+	// RawMeta holds the trimmed raw contents of .lock.meta when readable.
+	RawMeta string
+	// PIDAlive indicates whether the holder PID is alive on the local host; nil
+	// when the holder is on a different host or PID liveness probing is unsupported.
 	PIDAlive *bool
-	Timeout  time.Duration
+	// Timeout is the configured wait duration that elapsed.
+	Timeout time.Duration
 }
 
 // Error returns a diagnostic message naming the lock path, holder metadata, and
@@ -188,6 +216,8 @@ func (l *Lock) Unlock() error {
 
 	var errs []error
 
+	// Remove .lock.meta before releasing the OS lock so another acquirer cannot
+	// take the lock and write its own metadata only to have us delete it.
 	if l.hasMeta && l.metaPath != "" {
 		if err := os.Remove(l.metaPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("remove lock metadata %s: %w", l.metaPath, err))
@@ -249,6 +279,8 @@ func AcquireLock(ctx context.Context, lockPath, cmd string, timeout time.Duratio
 		Started: time.Now().UTC(),
 	}
 
+	// Release the OS lock and close f if writing holder metadata fails so we
+	// never leak a held lock without returning a *Lock handle.
 	if err := WriteFileAtomic(metaPath, []byte(meta.Format()+"\n"), lockFilePerm, false); err != nil {
 		unlockErr := unlockFile(f)
 		closeErr := f.Close()
@@ -308,6 +340,8 @@ func TryLockExisting(lockPath string) (*Lock, bool, error) {
 	return tryLockOpenFile(f, lockPath)
 }
 
+// tryLockOpenFile attempts a single non-blocking lock on an opened file,
+// closing f on contention or error.
 func tryLockOpenFile(f *os.File, lockPath string) (*Lock, bool, error) {
 	if err := tryLockFile(f); err != nil {
 		_ = f.Close()
@@ -325,6 +359,10 @@ func tryLockOpenFile(f *os.File, lockPath string) (*Lock, bool, error) {
 	}, true, nil
 }
 
+// waitForLock polls tryLockFile at lockPollInterval until the lock is acquired,
+// ctx is canceled, or deadline expires. Polling with non-blocking OS locks
+// avoids blocking a goroutine indefinitely in a syscall that ignores context
+// cancellation.
 func waitForLock(ctx context.Context, f *os.File, lockPath string, deadline time.Time, timeout time.Duration) error {
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -357,6 +395,9 @@ func waitForLock(ctx context.Context, f *os.File, lockPath string, deadline time
 	}
 }
 
+// buildLockTimeoutError reads any companion .lock.meta file and populates
+// holder diagnostics, probing PID liveness only when the holder is on the
+// same host.
 func buildLockTimeoutError(lockPath string, timeout time.Duration) *LockTimeoutError {
 	metaPath := lockPath + ".meta"
 	timeoutErr := &LockTimeoutError{
@@ -381,6 +422,7 @@ func buildLockTimeoutError(lockPath string, timeout time.Duration) *LockTimeoutE
 
 	timeoutErr.Meta = &meta
 
+	// PIDs are only meaningful on the local host (e.g. not across NFS/SMB).
 	if meta.Host == localHostname() {
 		if alive, known := processAlive(meta.PID); known {
 			timeoutErr.PIDAlive = new(alive)
@@ -390,6 +432,7 @@ func buildLockTimeoutError(lockPath string, timeout time.Duration) *LockTimeoutE
 	return timeoutErr
 }
 
+// localHostname returns the sanitized local hostname, or "unknown" on error.
 func localHostname() string {
 	host, err := os.Hostname()
 	if err != nil || strings.TrimSpace(host) == "" {
@@ -399,6 +442,9 @@ func localHostname() string {
 	return sanitizeMetaField(host)
 }
 
+// sanitizeMetaField replaces ASCII control characters, Unicode whitespace, and
+// '=' with '_' so formatted .lock.meta fields round-trip safely through
+// strings.FieldsSeq and strings.Cut(field, "=").
 func sanitizeMetaField(s string) string {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {

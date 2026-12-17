@@ -1,3 +1,6 @@
+// Tests for symlink capability probing, managed/unmanaged target entry
+// classification, ancestor-symlink canonicalization, and UnlinkOnly.
+
 package fsx_test
 
 import (

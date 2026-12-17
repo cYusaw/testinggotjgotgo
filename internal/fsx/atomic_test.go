@@ -1,3 +1,6 @@
+// Tests for WriteFileAtomic permission handling, umask preservation,
+// symlink replacement, directory rejection, and temp-file cleanup.
+
 package fsx_test
 
 import (

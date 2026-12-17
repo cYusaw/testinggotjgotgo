@@ -1,3 +1,10 @@
+// Read-only skill directory comparison and git-style unified diff generation.
+//
+// DiffDirs reuses the same noise filtering, symlinked-root canonicalization,
+// and 0644/0755 mode normalization as HashSkillDir. Line diffs use Myers O(ND)
+// edit-script computation with a bounded edit-distance fallback so very large
+// changes stay fast and bounded in memory.
+
 package fsx
 
 import (
@@ -13,17 +20,28 @@ import (
 )
 
 const (
+	// diffContextLines is the number of unchanged context lines emitted around
+	// each unified diff hunk.
 	diffContextLines = 3
+
+	// maxMyersEditDist caps the Myers DP search depth to bound O(D^2) trace
+	// memory; files exceeding this edit distance fall back to a full replace.
 	maxMyersEditDist = 4096
 )
 
 // DiffSummary summarizes file and executable changes between two skill
-// directories.
+// directories. All path slices contain sorted POSIX-normalized relative paths.
 type DiffSummary struct {
-	Added        []string
-	Removed      []string
-	Modified     []string
-	ExecAdded    []string
+	// Added lists paths present only in the new directory.
+	Added []string
+	// Removed lists paths present only in the old directory.
+	Removed []string
+	// Modified lists paths whose type, normalized mode, symlink target, or bytes changed.
+	Modified []string
+	// ExecAdded lists added regular files whose normalized mode is 0755.
+	ExecAdded []string
+	// ExecModified lists modified regular files whose new normalized mode is 0755
+	// (demotions from 0755 to 0644 appear only in Modified).
 	ExecModified []string
 }
 
@@ -53,6 +71,8 @@ func (s DiffSummary) ExecChanged() []string {
 	return out
 }
 
+// dirSnapshotEntry holds the normalized metadata and payload of one walked
+// skill file or symlink for in-memory diffing.
 type dirSnapshotEntry struct {
 	relPath   string
 	isSymlink bool
@@ -61,8 +81,11 @@ type dirSnapshotEntry struct {
 	target    string
 }
 
-// DiffDirs compares oldDir and newDir read-only (ignoring noise entries) and
-// returns a structured DiffSummary along with a unified diff string.
+// DiffDirs compares oldDir and newDir read-only using the same noise filtering,
+// symlinked-root canonicalization, and 0644/0755 mode normalization as
+// HashSkillDir. Symlinks are compared by normalized target path without
+// dereferencing, binary or non-UTF-8 files emit git-style binary notices, and
+// text changes produce 3-line-context unified diffs.
 func DiffDirs(oldDir, newDir string) (DiffSummary, string, error) {
 	oldSnap, err := snapshotDir(oldDir)
 	if err != nil {
@@ -92,6 +115,7 @@ func DiffDirs(oldDir, newDir string) (DiffSummary, string, error) {
 		switch {
 		case !inOld && inNew:
 			summary.Added = append(summary.Added, rel)
+			// Flag newly added executable scripts for security review.
 			if !newEntry.isSymlink && newEntry.mode == skillExecPerm {
 				summary.ExecAdded = append(summary.ExecAdded, rel)
 			}
@@ -102,6 +126,8 @@ func DiffDirs(oldDir, newDir string) (DiffSummary, string, error) {
 			writeRemovedDiff(&out, rel, oldEntry)
 		case entriesDiffer(oldEntry, newEntry):
 			summary.Modified = append(summary.Modified, rel)
+			// Only track entries whose new state is executable; demotions to
+			// 0644 do not introduce new executable risk.
 			if !newEntry.isSymlink && newEntry.mode == skillExecPerm {
 				summary.ExecModified = append(summary.ExecModified, rel)
 			}
@@ -113,6 +139,8 @@ func DiffDirs(oldDir, newDir string) (DiffSummary, string, error) {
 	return summary, out.String(), nil
 }
 
+// snapshotDir reads all non-noise entries of dir into an in-memory map keyed by
+// POSIX relative path.
 func snapshotDir(dir string) (map[string]dirSnapshotEntry, error) {
 	entries, err := collectSkillEntries(dir)
 	if err != nil {
@@ -152,6 +180,7 @@ func snapshotDir(dir string) (map[string]dirSnapshotEntry, error) {
 	return snap, nil
 }
 
+// mergeSortedKeys returns the sorted union of keys from a and b.
 func mergeSortedKeys(a, b map[string]dirSnapshotEntry) []string {
 	merged := make(map[string]struct{}, len(a)+len(b))
 	for k := range maps.Keys(a) {
@@ -165,6 +194,8 @@ func mergeSortedKeys(a, b map[string]dirSnapshotEntry) []string {
 	return slices.Sorted(maps.Keys(merged))
 }
 
+// entriesDiffer reports whether two snapshots of the same path differ in entry
+// type, symlink target, normalized mode, or file bytes.
 func entriesDiffer(a, b dirSnapshotEntry) bool {
 	if a.isSymlink != b.isSymlink {
 		return true
@@ -177,6 +208,8 @@ func entriesDiffer(a, b dirSnapshotEntry) bool {
 	return a.mode != b.mode || !bytes.Equal(a.data, b.data)
 }
 
+// writeAddedDiff emits a git-style unified diff block for a newly added entry,
+// using git tree modes (120000 for symlinks, 100644/100755 for regular files).
 func writeAddedDiff(b *strings.Builder, rel string, entry dirSnapshotEntry) {
 	fmt.Fprintf(b, "diff --git a/%s b/%s\n", rel, rel)
 
@@ -197,6 +230,7 @@ func writeAddedDiff(b *strings.Builder, rel string, entry dirSnapshotEntry) {
 	writeUnifiedLines(b, "/dev/null", "b/"+rel, []string{}, splitDiffLines(entry.data))
 }
 
+// writeRemovedDiff emits a git-style unified diff block for a deleted entry.
 func writeRemovedDiff(b *strings.Builder, rel string, entry dirSnapshotEntry) {
 	fmt.Fprintf(b, "diff --git a/%s b/%s\n", rel, rel)
 
@@ -217,6 +251,8 @@ func writeRemovedDiff(b *strings.Builder, rel string, entry dirSnapshotEntry) {
 	writeUnifiedLines(b, "a/"+rel, "/dev/null", splitDiffLines(entry.data), []string{})
 }
 
+// writeModifiedDiff emits a git-style unified diff block for a changed entry,
+// handling type transitions, mode-only changes, binary payloads, and text diffs.
 func writeModifiedDiff(b *strings.Builder, rel string, oldEntry, newEntry dirSnapshotEntry) {
 	// Type transitions (symlink <-> regular file) emit separate deleted/new blocks
 	// with explicit mode headers and binary-safety checks.
@@ -250,6 +286,8 @@ func writeModifiedDiff(b *strings.Builder, rel string, oldEntry, newEntry dirSna
 	writeUnifiedLines(b, "a/"+rel, "b/"+rel, splitDiffLines(oldEntry.data), splitDiffLines(newEntry.data))
 }
 
+// isBinaryData treats payloads containing NUL bytes or invalid UTF-8 as binary
+// so terminal/JSON diff output is never corrupted by raw binary blobs.
 func isBinaryData(data []byte) bool {
 	if bytes.IndexByte(data, 0) >= 0 {
 		return true
@@ -275,6 +313,7 @@ func splitDiffLines(data []byte) []string {
 	return parts
 }
 
+// editOp is the unified-diff line prefix for an edit script operation.
 type editOp byte
 
 const (
@@ -283,11 +322,13 @@ const (
 	opInsert editOp = '+'
 )
 
+// diffLine pairs an edit operation with its raw line text.
 type diffLine struct {
 	op   editOp
 	text string
 }
 
+// diffHunk represents a contiguous unified diff hunk with 1-based line ranges.
 type diffHunk struct {
 	oldStart int
 	oldCount int
@@ -296,6 +337,8 @@ type diffHunk struct {
 	lines    []diffLine
 }
 
+// writeUnifiedLines computes an edit script between oldLines and newLines and
+// writes standard unified diff hunks to b.
 func writeUnifiedLines(b *strings.Builder, oldLabel, newLabel string, oldLines, newLines []string) {
 	ops := myersDiff(oldLines, newLines)
 	hunks := buildHunks(ops, diffContextLines)
@@ -323,11 +366,15 @@ func writeUnifiedLines(b *strings.Builder, oldLabel, newLabel string, oldLines, 
 	}
 }
 
+// myersDiff computes a shortest edit script between a and b using Myers' O(ND)
+// algorithm, falling back to fallbackFullReplace if the edit distance exceeds
+// maxMyersEditDist.
 func myersDiff(a, b []string) []diffLine {
 	if len(a) == 0 && len(b) == 0 {
 		return []diffLine{}
 	}
 
+	// Offset shifts diagonal index k in [-maxD, maxD] into slice index [0, 2*maxD].
 	maxD := min(len(a)+len(b), maxMyersEditDist)
 	offset := maxD
 	v := make([]int, 2*maxD+1)
@@ -343,6 +390,8 @@ func myersDiff(a, b []string) []diffLine {
 	return fallbackFullReplace(a, b)
 }
 
+// myersAdvanceDiagonal evaluates all k-diagonals at edit distance d and
+// reports whether the end of both sequences (len(a), len(b)) was reached.
 func myersAdvanceDiagonal(v []int, a, b []string, d, offset int) bool {
 	n := len(a)
 	m := len(b)
@@ -372,6 +421,8 @@ func myersAdvanceDiagonal(v []int, a, b []string, d, offset int) bool {
 	return false
 }
 
+// fallbackFullReplace produces a valid delete-all then insert-all edit script
+// when Myers' search exceeds maxMyersEditDist.
 func fallbackFullReplace(a, b []string) []diffLine {
 	ops := make([]diffLine, 0, len(a)+len(b))
 	for _, line := range a {
@@ -385,6 +436,8 @@ func fallbackFullReplace(a, b []string) []diffLine {
 	return ops
 }
 
+// backtrackMyers reconstructs the forward edit script from the Myers trace
+// snapshots recorded at each edit distance d.
 func backtrackMyers(trace [][]int, a, b []string, offset int) []diffLine {
 	x := len(a)
 	y := len(b)
@@ -430,6 +483,8 @@ func backtrackMyers(trace [][]int, a, b []string, offset int) []diffLine {
 	return rev
 }
 
+// buildHunks groups non-equal operations into merged unified diff hunks with
+// up to context unchanged lines on either side.
 func buildHunks(ops []diffLine, context int) []diffHunk {
 	changeIndices := []int{}
 
@@ -487,6 +542,9 @@ func buildHunks(ops []diffLine, context int) []diffHunk {
 	return hunks
 }
 
+// makeHunk constructs a diffHunk for ops[start:end] using unified-diff start
+// line conventions (decrementing start to 0 when count == 0 for pure inserts or
+// pure deletes).
 func makeHunk(ops []diffLine, oldPos, newPos []int, start, end int) diffHunk {
 	oldCount := 0
 	newCount := 0

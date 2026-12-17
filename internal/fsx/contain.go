@@ -1,3 +1,10 @@
+// Root-contained skill tree validation, copying, reading, and file creation.
+//
+// All operations enforce strict directory containment via os.Root and manual
+// hop-by-hop symlink traversal so malicious or misconfigured skill trees cannot
+// escape their root, follow absolute/volume-rooted links, form directory cycles,
+// or block on special files (FIFOs/devices) via TOCTOU races.
+
 package fsx
 
 import (
@@ -12,10 +19,17 @@ import (
 )
 
 const (
-	maxSymlinkHops             = 40
-	skillDirPerm   fs.FileMode = 0o750
-	skillFilePerm  fs.FileMode = 0o644
-	skillExecPerm  fs.FileMode = 0o755
+	// maxSymlinkHops matches POSIX SYMLOOP_MAX to bound symlink expansion.
+	maxSymlinkHops = 40
+
+	// skillDirPerm is the permission mode for created skill subdirectories.
+	skillDirPerm fs.FileMode = 0o750
+
+	// skillFilePerm is the normalized mode for non-executable skill files.
+	skillFilePerm fs.FileMode = 0o644
+
+	// skillExecPerm is the normalized mode for executable skill scripts.
+	skillExecPerm fs.FileMode = 0o755
 )
 
 var (
@@ -32,6 +46,8 @@ var (
 	ErrNotRegularFile = errors.New("entry is not a regular file")
 )
 
+// dirSymlinkEdge records a validated symlink that resolves to a directory
+// inside the skill root, used by detectDirGraphCycle to find mutual cycles.
 type dirSymlinkEdge struct {
 	fromDir string
 	toDir   string
@@ -40,7 +56,8 @@ type dirSymlinkEdge struct {
 
 // ValidateSkillTree walks dir and rejects any symbolic link that escapes dir,
 // uses an absolute target, or forms a cycle (including ancestor-directory loops
-// and mutual sibling-directory cycles). The .git directory is skipped.
+// and mutual sibling-directory cycles). The .git directory is skipped, whereas
+// a .git symlink is still validated.
 func ValidateSkillTree(dir string) error {
 	canonRoot, err := resolveCanonicalDir(dir)
 	if err != nil {
@@ -92,6 +109,9 @@ func ValidateSkillTree(dir string) error {
 	return detectDirGraphCycle(dirGraph, symlinkEdges)
 }
 
+// detectDirGraphCycle runs a 3-color DFS over real parent->child directory
+// edges combined with resolved directory-symlink edges to detect mutual
+// sibling-directory cycles (e.g. dirA/to-b -> ../dirB and dirB/to-a -> ../dirA).
 func detectDirGraphCycle(dirGraph map[string][]string, symlinkEdges []dirSymlinkEdge) error {
 	if len(symlinkEdges) == 0 {
 		return nil
@@ -141,8 +161,9 @@ func detectDirGraphCycle(dirGraph map[string][]string, symlinkEdges []dirSymlink
 
 // CopyDirContained copies regular files (normalizing permissions to 0755 or
 // 0644) and valid internal symbolic links from src to dst using os.Root
-// containment. It validates src first and skips .git directories and regular
-// .git worktree pointer files.
+// containment. It validates src before creating dst so failed validation never
+// leaves a partial destination directory, and skips .git directories and
+// regular .git worktree pointer files.
 func CopyDirContained(src, dst string) error {
 	canonSrc, err := resolveCanonicalDir(src)
 	if err != nil {
@@ -245,6 +266,8 @@ func ReadFileContained(rootDir, relPath string) ([]byte, error) {
 		_ = f.Close()
 	}()
 
+	// Re-stat the opened descriptor to close the TOCTOU window between
+	// root.Stat and root.Open.
 	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat %s: %w", relPath, err)
@@ -306,6 +329,8 @@ func OpenOrCreateContained(rootDir, relPath string) (string, error) {
 		return "", classifyRootError(relPath, err)
 	}
 
+	// Re-stat the opened descriptor to verify a regular file was opened and
+	// guard against a TOCTOU swap after ensureRegularOrAbsent.
 	info, statErr := f.Stat()
 	closeErr := f.Close()
 
@@ -324,6 +349,8 @@ func OpenOrCreateContained(rootDir, relPath string) (string, error) {
 	return canonicalContainedPath(canonRoot, cleanRel)
 }
 
+// ensureRegularOrAbsent verifies that cleanRel either does not exist yet or
+// refers to a regular file, rejecting directories and special files before open.
 func ensureRegularOrAbsent(root *os.Root, cleanRel, origRel string) error {
 	info, err := root.Stat(cleanRel)
 	if err != nil {
@@ -341,6 +368,8 @@ func ensureRegularOrAbsent(root *os.Root, cleanRel, origRel string) error {
 	return nil
 }
 
+// canonicalContainedPath resolves cleanRel under canonRoot and confirms the
+// final canonical path remains within canonRoot.
 func canonicalContainedPath(canonRoot, cleanRel string) (string, error) {
 	joined := filepath.Join(canonRoot, cleanRel)
 
@@ -357,6 +386,8 @@ func canonicalContainedPath(canonRoot, cleanRel string) (string, error) {
 	return absResolved, nil
 }
 
+// resolveCanonicalDir resolves dir to a clean, absolute, symlink-free
+// directory path and verifies that it exists and is a directory.
 func resolveCanonicalDir(dir string) (string, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
@@ -382,6 +413,8 @@ func resolveCanonicalDir(dir string) (string, error) {
 	return canonRoot, nil
 }
 
+// copyEntryContained copies one directory, symlink, or regular file entry from
+// srcRoot to dstRoot, rejecting special files with ErrNotRegularFile.
 func copyEntryContained(srcRoot, dstRoot *os.Root, rel string, d fs.DirEntry) error {
 	if d.IsDir() {
 		if err := dstRoot.Mkdir(rel, skillDirPerm); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -416,6 +449,8 @@ func copyEntryContained(srcRoot, dstRoot *os.Root, rel string, d fs.DirEntry) er
 	return copyRegularFileContained(srcRoot, dstRoot, rel, normalizeExecMode(info.Mode()))
 }
 
+// copyRegularFileContained copies a regular file's bytes from srcRoot to
+// dstRoot and enforces the exact normalized mode (0644 or 0755).
 func copyRegularFileContained(srcRoot, dstRoot *os.Root, rel string, mode fs.FileMode) error {
 	in, err := srcRoot.Open(rel)
 	if err != nil {
@@ -436,6 +471,8 @@ func copyRegularFileContained(srcRoot, dstRoot *os.Root, rel string, mode fs.Fil
 		return errors.Join(fmt.Errorf("copy %s: %w", rel, err), closeErr)
 	}
 
+	// Explicitly Chmod after OpenFile so the process umask cannot strip bits
+	// from normalized 0644/0755 skill permissions.
 	if err := out.Chmod(mode); err != nil {
 		closeErr := out.Close()
 		return errors.Join(fmt.Errorf("chmod %s: %w", rel, err), closeErr)
@@ -448,6 +485,11 @@ func copyRegularFileContained(srcRoot, dstRoot *os.Root, rel string, mode fs.Fil
 	return nil
 }
 
+// validateContainedSymlink walks linkPath manually component-by-component
+// instead of calling filepath.EvalSymlinks so intermediate escapes that
+// re-enter canonRoot (e.g. missing/../../root/file), absolute or volume-rooted
+// targets, excessive hops, and ancestor cycles are all caught even for dangling
+// symlinks. Returns (resolvedPath, isDir, err).
 func validateContainedSymlink(canonRoot, linkPath string) (string, bool, error) {
 	relFromRoot, err := filepath.Rel(canonRoot, linkPath)
 	if err != nil {
@@ -507,6 +549,9 @@ func validateContainedSymlink(canonRoot, linkPath string) (string, bool, error) 
 	return base, info.IsDir(), nil
 }
 
+// stepSymlinkPath advances one path component during symlink validation,
+// expanding relative symlinks (up to maxSymlinkHops) or validating any
+// dangling tail when a component does not exist on disk.
 func stepSymlinkPath(
 	canonRoot string,
 	linkPath string,
@@ -543,12 +588,17 @@ func stepSymlinkPath(
 		return false, "", nil, fmt.Errorf("%w: %s -> %s", ErrPathEscape, origRel, target)
 	}
 
+	// Clip targetParts before appending remaining so the splice never aliases
+	// or mutates a shared backing array across symlink hops.
 	targetParts := splitPathParts(target)
 	nextRem := append(slices.Clip(targetParts), remaining...)
 
 	return false, filepath.Dir(next), nextRem, nil
 }
 
+// validateUnresolvedTail lexically walks remaining path components after a
+// non-existent segment so dangling links still fail on root escapes or
+// ancestor-directory cycles.
 func validateUnresolvedTail(canonRoot, linkPath, current string, remaining []string, origRel string) error {
 	cur := filepath.Clean(current)
 	if !isWithinRoot(canonRoot, cur) {
@@ -580,6 +630,8 @@ func validateUnresolvedTail(canonRoot, linkPath, current string, remaining []str
 	return nil
 }
 
+// isNonRelativeSymlinkTarget reports whether target is absolute, volume-rooted,
+// or slash/backslash-rooted across Unix and Windows conventions.
 func isNonRelativeSymlinkTarget(target string) bool {
 	return filepath.IsAbs(target) ||
 		filepath.VolumeName(target) != "" ||
@@ -587,6 +639,8 @@ func isNonRelativeSymlinkTarget(target string) bool {
 		strings.HasPrefix(target, "\\")
 }
 
+// hasTrailingPathSeparator reports whether p ends with a directory indicator
+// ("/", "/.", or "/..") before filepath.Clean could silently strip it.
 func hasTrailingPathSeparator(p string) bool {
 	slash := filepath.ToSlash(p)
 
@@ -595,6 +649,8 @@ func hasTrailingPathSeparator(p string) bool {
 		strings.HasSuffix(slash, "/..")
 }
 
+// normalizeContainedRelPath validates that relPath is a non-empty, local,
+// relative path that does not refer to the root directory itself.
 func normalizeContainedRelPath(relPath string) (string, error) {
 	if relPath == "" {
 		return "", fmt.Errorf("%w: path must not be empty", ErrInvalidPath)
@@ -616,6 +672,7 @@ func normalizeContainedRelPath(relPath string) (string, error) {
 	return cleaned, nil
 }
 
+// classifyRootError translates os.Root escape errors into ErrPathEscape.
 func classifyRootError(relPath string, err error) error {
 	// Stdlib os.Root returns an unexported error string for symlink escapes.
 	if strings.Contains(err.Error(), "path escapes from parent") {
@@ -625,6 +682,7 @@ func classifyRootError(relPath string, err error) error {
 	return fmt.Errorf("open %s: %w", relPath, err)
 }
 
+// splitPathParts splits a slash-normalized path into individual segments.
 func splitPathParts(p string) []string {
 	slash := filepath.ToSlash(p)
 	if slash == "" {
@@ -634,6 +692,7 @@ func splitPathParts(p string) []string {
 	return strings.Split(slash, "/")
 }
 
+// isWithinRoot reports whether candidate is canonRoot or a descendant of it.
 func isWithinRoot(canonRoot, candidate string) bool {
 	rel, err := filepath.Rel(canonRoot, candidate)
 	if err != nil {
@@ -647,6 +706,7 @@ func isWithinRoot(canonRoot, candidate string) bool {
 	return true
 }
 
+// isStrictAncestor reports whether ancestor is a strict parent directory of path.
 func isStrictAncestor(ancestor, path string) bool {
 	rel, err := filepath.Rel(ancestor, path)
 	if err != nil {
@@ -660,6 +720,8 @@ func isStrictAncestor(ancestor, path string) bool {
 	return true
 }
 
+// normalizeExecMode collapses any executable permission bit (0111) to 0755 and
+// all other regular file modes to 0644.
 func normalizeExecMode(mode fs.FileMode) fs.FileMode {
 	if mode&0o111 != 0 {
 		return skillExecPerm

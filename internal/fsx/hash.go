@@ -1,3 +1,10 @@
+// Deterministic SHA-256 content hashing and shared noise-filtered skill entry
+// enumeration (reused by DiffDirs).
+//
+// Each entry is encoded with explicit type tags ("F" or "L"), NUL delimiters,
+// normalized permissions (0644/0755), and byte length so distinct directory
+// layouts cannot collide in the hash stream.
+
 package fsx
 
 import (
@@ -13,6 +20,8 @@ import (
 	"strings"
 )
 
+// hashEntry describes a single non-noise regular file or symlink discovered
+// while walking a skill directory.
 type hashEntry struct {
 	relPath   string
 	fullPath  string
@@ -22,9 +31,11 @@ type hashEntry struct {
 
 // HashSkillDir computes a deterministic sha256:<hex> content hash over all
 // non-noise regular files and internal symbolic links in dir, sorted
-// lexicographically by POSIX-normalized relative path. Regular files hash their
-// relative path, normalized mode (0755 or 0644), and bytes; symbolic links hash
-// their relative path and normalized target string without dereferencing.
+// lexicographically by POSIX-normalized relative path. The root dir is
+// canonicalized if symlinked, empty directories are ignored, and non-regular
+// files return ErrNotRegularFile. Regular files hash their relative path,
+// normalized mode (0755 or 0644), size, and bytes; symbolic links hash their
+// relative path and normalized target string without dereferencing.
 func HashSkillDir(dir string) (string, error) {
 	entries, err := collectSkillEntries(dir)
 	if err != nil {
@@ -42,6 +53,9 @@ func HashSkillDir(dir string) (string, error) {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// collectSkillEntries walks dir (shared by HashSkillDir and DiffDirs), skipping
+// OS/Python/Git noise entries and directories, rejecting non-regular files with
+// ErrNotRegularFile, and returning entries sorted by POSIX relative path.
 func collectSkillEntries(dir string) ([]hashEntry, error) {
 	// Resolve the root directory itself so callers passing a symlinked skill
 	// directory (such as a linked store entry) still walk its contents.
@@ -118,6 +132,12 @@ func collectSkillEntries(dir string) ([]hashEntry, error) {
 	return entries, nil
 }
 
+// hashSingleEntry writes one domain-separated record into w:
+//   - Symlink: "L\x00<posixRel>\x00<normTarget>\x00"
+//   - Regular file: "F\x00<posixRel>\x00<0644|0755>\x00<size>\x00<bytes>\x00"
+//
+// NUL delimiters, type tags, and explicit byte length prevent boundary
+// ambiguity between paths, modes, and file contents.
 func hashSingleEntry(w io.Writer, entry hashEntry) error {
 	if entry.isSymlink {
 		target, err := os.Readlink(entry.fullPath)
@@ -140,6 +160,8 @@ func hashSingleEntry(w io.Writer, entry hashEntry) error {
 		_ = f.Close()
 	}()
 
+	// Re-stat the opened FD to prevent TOCTOU swaps to non-regular files and
+	// ensure the framed size and mode match the opened file.
 	info, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", entry.relPath, err)
@@ -167,6 +189,9 @@ func hashSingleEntry(w io.Writer, entry hashEntry) error {
 	return err
 }
 
+// isNoiseEntry reports whether an entry is platform/build detritus (.git,
+// __pycache__, .DS_Store, Thumbs.db, macOS AppleDouble ._*, *.pyc) that should
+// not affect skill content hashes or diffs.
 func isNoiseEntry(name string, isDir, isSymlink bool) bool {
 	if name == ".git" {
 		// Skip .git directories and regular worktree pointer files, but never

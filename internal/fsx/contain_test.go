@@ -1,3 +1,6 @@
+// Tests for skill tree symlink validation, cycle detection, and os.Root
+// contained copying, reading, and file creation.
+
 package fsx_test
 
 import (

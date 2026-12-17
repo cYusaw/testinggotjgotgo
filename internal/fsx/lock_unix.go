@@ -1,5 +1,11 @@
 //go:build unix
 
+// Unix advisory file locking (flock) and local PID liveness probing.
+//
+// flock(2) is used rather than POSIX fcntl record locks because flock binds to
+// the open file description: separate os.OpenFile descriptors in the same
+// process contend properly, and the kernel releases locks automatically on exit.
+
 package fsx
 
 import (
@@ -10,6 +16,7 @@ import (
 	"syscall"
 )
 
+// fileFD converts f.Fd() to an int with an explicit overflow check for flock.
 func fileFD(f *os.File) (int, error) {
 	fd := f.Fd()
 	if fd > math.MaxInt {
@@ -19,6 +26,8 @@ func fileFD(f *os.File) (int, error) {
 	return int(fd), nil
 }
 
+// tryLockFile attempts a non-blocking exclusive flock(2) on f, retrying on
+// EINTR and mapping EWOULDBLOCK/EAGAIN to ErrLockBusy.
 func tryLockFile(f *os.File) error {
 	fd, err := fileFD(f)
 	if err != nil {
@@ -43,6 +52,7 @@ func tryLockFile(f *os.File) error {
 	}
 }
 
+// unlockFile releases the flock(2) lock on f, retrying on EINTR.
 func unlockFile(f *os.File) error {
 	fd, err := fileFD(f)
 	if err != nil {
@@ -63,11 +73,15 @@ func unlockFile(f *os.File) error {
 	}
 }
 
+// processAlive probes whether pid exists on the local Unix host using
+// kill(pid, 0) without delivering a signal. Returns (alive, known).
 func processAlive(pid int) (bool, bool) {
 	if pid <= 0 {
 		return false, true
 	}
 
+	// Signal 0 checks existence only; EPERM still means the PID exists under a
+	// different user account.
 	err := syscall.Kill(pid, 0)
 	if err == nil || errors.Is(err, syscall.EPERM) {
 		return true, true

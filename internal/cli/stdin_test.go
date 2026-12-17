@@ -1,3 +1,6 @@
+// File stdin_test.go tests newline-delimited skill name reading from piped
+// stdin, CRLF trimming, empty selections, and TTY/argument guards.
+
 package cli_test
 
 import (

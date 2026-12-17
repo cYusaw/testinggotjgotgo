@@ -1,3 +1,6 @@
+// File flags_test.go tests interspersed flag parsing, bundled short flag
+// rejection, global option resolution, and NO_COLOR/TERM color rules.
+
 package cli_test
 
 import (

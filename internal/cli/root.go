@@ -1,4 +1,12 @@
-// Package cli implements the ars command-line interface.
+// Package cli implements the ars command-line interface, including interspersed
+// flag parsing, command dispatch, JSON and human output formatting, interactive
+// selection prompts, stdin piping, and OS signal exit-code mapping.
+//
+// Exit codes follow fixed conventions across all commands: ExitOK (0),
+// ExitRuntime (1), ExitUsage (2), ExitFindings (3), ExitSIGINT (130), and
+// ExitSIGTERM (143). When --json is active, machine-readable payloads (including
+// structured error envelopes) are written to stdout while human diagnostics
+// remain on stderr.
 package cli
 
 import (
@@ -17,6 +25,7 @@ import (
 // Version is overridden at build time via ldflags.
 var Version = "0.1.0-dev"
 
+// commandSpec registers a top-level subcommand, its help metadata, and handler.
 type commandSpec struct {
 	name    string
 	summary string
@@ -25,6 +34,8 @@ type commandSpec struct {
 	run     func(ctx context.Context, env *runEnv, parsed *ParsedFlags) error
 }
 
+// runOptions configures streams and optional TTY overrides for runWithOptions.
+// Nil TTY pointers fall back to os.ModeCharDevice detection on the stream.
 type runOptions struct {
 	stdin       io.Reader
 	stdout      io.Writer
@@ -33,6 +44,8 @@ type runOptions struct {
 	stdoutIsTTY *bool
 }
 
+// runEnv carries resolved I/O streams, TTY state, global flags, and the command
+// registry for a single CLI invocation.
 type runEnv struct {
 	stdin       io.Reader
 	stdout      io.Writer
@@ -44,6 +57,12 @@ type runEnv struct {
 }
 
 // Run executes the ars CLI and returns a process exit code.
+//
+// args must exclude the program name (argv[0]). TTY status for stdin and stdout
+// is auto-detected via os.ModeCharDevice when the underlying stream is an
+// *os.File. If ctx is canceled by a signal captured via WithSignalContext
+// before or during dispatch, the corresponding signal exit code (ExitSIGINT or
+// ExitSIGTERM) takes precedence over the command's return code.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return runWithOptions(ctx, args, runOptions{
 		stdin:  stdin,
@@ -52,6 +71,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	})
 }
 
+// runWithOptions executes a CLI invocation with explicit stream and TTY
+// overrides, allowing tests to simulate interactive and non-interactive modes.
 func runWithOptions(ctx context.Context, args []string, opts runOptions) int {
 	if code, ok := signalExitCode(ctx); ok {
 		return code
@@ -74,6 +95,8 @@ func runWithOptions(ctx context.Context, args []string, opts runOptions) int {
 	return code
 }
 
+// resolveTTY returns *override when non-nil, otherwise reports whether stream
+// is an *os.File connected to a character device.
 func resolveTTY(stream any, override *bool) bool {
 	if override != nil {
 		return *override
@@ -92,6 +115,7 @@ func resolveTTY(stream any, override *bool) bool {
 	return (info.Mode() & os.ModeCharDevice) != 0
 }
 
+// defaultRegistry builds the built-in top-level command table.
 func defaultRegistry() map[string]commandSpec {
 	return map[string]commandSpec{
 		"config": configCommandSpec(),
@@ -110,6 +134,8 @@ func defaultRegistry() map[string]commandSpec {
 	}
 }
 
+// dispatch locates the target subcommand, parses combined global and command
+// flags, handles per-command --help short-circuiting, and runs the handler.
 func dispatch(ctx context.Context, env *runEnv, args []string) int {
 	cmdName, leadingFlags, rest := extractCommandName(args)
 	if cmdName == "" {
@@ -118,6 +144,9 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 
 	spec, ok := env.registry[cmdName]
 	if !ok {
+		// Validate leading flags before reporting an unknown command so
+		// "ars --bad foo" surfaces the invalid flag rather than treating "foo"
+		// as the primary error.
 		if len(leadingFlags) > 0 {
 			if _, err := ParseFlags(leadingFlags, GlobalFlagDefs()); err != nil {
 				return handleCommandError(ctx, env, err, hasJSONFlag(args))
@@ -141,6 +170,8 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 
 	env.global = global
 
+	// --help short-circuits before spec.run and still rejects --json for
+	// consistency with "ars help --json".
 	if global.Help && spec.name != cmdHelpName {
 		if global.JSON {
 			return handleCommandError(
@@ -165,6 +196,8 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 	return ExitOK
 }
 
+// dispatchNoCommand handles invocations without a subcommand before "--"
+// (such as "ars", "ars --help", "ars --version", or "ars -- unknown").
 func dispatchNoCommand(ctx context.Context, env *runEnv, args []string) int {
 	parsed, err := ParseFlags(args, GlobalFlagDefs())
 	if err != nil {
@@ -206,6 +239,8 @@ func dispatchNoCommand(ctx context.Context, env *runEnv, args []string) int {
 	return ExitOK
 }
 
+// dispatchUnknownCommand reports an unknown subcommand with up to three
+// spelling suggestions from the command registry.
 func dispatchUnknownCommand(ctx context.Context, env *runEnv, cmdName string, args []string) int {
 	candidates := registeredCommandNames(env.registry)
 	err := &UsageError{
@@ -216,11 +251,16 @@ func dispatchUnknownCommand(ctx context.Context, env *runEnv, cmdName string, ar
 	return handleCommandError(ctx, env, err, hasJSONFlag(args))
 }
 
+// extractCommandName scans args for the first non-flag token (the subcommand),
+// returning the command name, any flags preceding it, and the remaining args
+// with the command token removed.
 func extractCommandName(args []string) (string, []string, []string) {
 	globalByLong, globalByShort, _ := indexFlagDefs(GlobalFlagDefs())
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
+		// Stop at "--" and return an empty command so dispatchNoCommand parses
+		// leading flags and reports any post-"--" token as an unknown command.
 		if tok == "--" {
 			return "", args[:i], args
 		}
@@ -233,6 +273,8 @@ func extractCommandName(args []string) (string, []string, []string) {
 			return tok, args[:i], rest
 		}
 
+		// Skip the value token of value-taking global flags so invocations like
+		// "ars --home /path version" resolve "version" rather than "/path".
 		if flagTakesSeparateValue(tok, globalByLong, globalByShort) {
 			i++
 		}
@@ -241,10 +283,14 @@ func extractCommandName(args []string) (string, []string, []string) {
 	return "", args, args
 }
 
+// hasFlagPrefix reports whether tok begins with "-" and has at least one
+// following character (excluding the lone "-" stdin sentinel).
 func hasFlagPrefix(tok string) bool {
 	return len(tok) > 1 && tok[0] == '-'
 }
 
+// flagTakesSeparateValue reports whether tok is a known non-boolean flag in
+// byLong or byShort that consumes the next argument token as its value.
 func flagTakesSeparateValue(tok string, byLong, byShort map[string]FlagDef) bool {
 	if name, ok := strings.CutPrefix(tok, "--"); ok && name != "" {
 		if strings.Contains(name, "=") {
@@ -265,6 +311,10 @@ func flagTakesSeparateValue(tok string, byLong, byShort map[string]FlagDef) bool
 	return false
 }
 
+// hasJSONFlag performs a lightweight pre-parse scan of args to determine
+// whether --json is enabled when flag parsing or command lookup fails early.
+// It stops at "--", applies last-wins semantics for --json=<bool>, and skips
+// values belonging to global value-taking flags (for example "--home --json").
 func hasJSONFlag(args []string) bool {
 	globalByLong, globalByShort, _ := indexFlagDefs(GlobalFlagDefs())
 	jsonMode := false
@@ -297,6 +347,10 @@ func hasJSONFlag(args []string) bool {
 	return jsonMode
 }
 
+// handleCommandError maps a command error to its process exit code and emits
+// diagnostics. Signal cancellations, ErrEmptyStdinSelection, and *AbortError
+// intentionally emit no error envelope or additional stderr output (interactive
+// aborts already printed "Aborted.").
 func handleCommandError(ctx context.Context, env *runEnv, err error, jsonMode bool) int {
 	if sigCode, ok := signalExitCode(ctx); ok {
 		return sigCode
@@ -340,6 +394,7 @@ func handleCommandError(ctx context.Context, env *runEnv, err error, jsonMode bo
 	)
 }
 
+// runHelp prints root usage or detailed help for a single registered command.
 func runHelp(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 	if env.global.JSON {
 		return &UsageError{Message: "command \"help\" does not support --json"}
@@ -369,6 +424,7 @@ func runHelp(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 	return printCommandHelp(env.stdout, spec)
 }
 
+// runVersion writes the CLI version in human-readable or JSON format.
 func runVersion(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 	if len(parsed.Positionals) > 0 {
 		return &UsageError{
@@ -387,10 +443,12 @@ func runVersion(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 	return nil
 }
 
+// registeredCommandNames returns the sorted list of top-level command names.
 func registeredCommandNames(registry map[string]commandSpec) []string {
 	return slices.Sorted(maps.Keys(registry))
 }
 
+// printRootUsage writes the top-level usage banner and sorted command summary.
 func printRootUsage(w io.Writer, registry map[string]commandSpec) error {
 	if _, err := fmt.Fprint(
 		w,
@@ -415,6 +473,7 @@ func printRootUsage(w io.Writer, registry map[string]commandSpec) error {
 	return nil
 }
 
+// printCommandHelp writes the summary and usage line for a single subcommand.
 func printCommandHelp(w io.Writer, spec commandSpec) error {
 	if _, err := fmt.Fprintf(w, "%s — %s\n\nUsage: %s\n", spec.name, spec.summary, spec.usage); err != nil {
 		return fmt.Errorf("write command help: %w", err)

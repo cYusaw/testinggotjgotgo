@@ -1,4 +1,8 @@
 // Command ars is a local-first skill manager for AI coding agents.
+//
+// It installs signal handling on the root context, delegates argument parsing
+// and command execution to internal/cli, and exits with the returned status
+// code.
 package main
 
 import (
@@ -17,6 +21,7 @@ func main() {
 		os.Stderr,
 	)
 
+	// os.Exit skips deferred calls, so stop signal notification explicitly first.
 	cancel()
 	os.Exit(code)
 }

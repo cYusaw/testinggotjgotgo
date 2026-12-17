@@ -1,3 +1,6 @@
+// File errors.go defines the process exit-code constants and typed CLI error
+// values used to map command failures to exit codes and structured diagnostics.
+
 package cli
 
 import "errors"
@@ -21,7 +24,8 @@ const (
 // non-blank skill names, so the command should exit cleanly as a no-op.
 var ErrEmptyStdinSelection = errors.New("empty stdin selection")
 
-// UsageError represents an invalid CLI invocation or non-interactive refusal.
+// UsageError represents an invalid CLI invocation or non-interactive refusal,
+// mapped to ExitUsage with optional hint and spelling suggestions.
 type UsageError struct {
 	Message     string
 	Hint        string
@@ -51,6 +55,8 @@ func (e *RuntimeError) Unwrap() error {
 }
 
 // AbortError indicates the user aborted an interactive prompt or picker.
+// Command dispatch maps AbortError to ExitFindings without emitting an error
+// envelope or additional stderr output.
 type AbortError struct{}
 
 // Error implements the error interface.

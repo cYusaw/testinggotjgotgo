@@ -1,3 +1,6 @@
+// File cmd_config_test.go tests the "ars config" subcommands, locking, dry-run,
+// quiet/verbose flags, environment overrides, and JSON/human output.
+
 package cli
 
 import (

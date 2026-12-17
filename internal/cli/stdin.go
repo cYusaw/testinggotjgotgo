@@ -1,3 +1,6 @@
+// File stdin.go resolves piped newline-delimited skill names when commands
+// receive the "-" stdin sentinel.
+
 package cli
 
 import (
@@ -18,6 +21,8 @@ func ReadSkillNamesFromStdin(r io.Reader, stdinIsTTY bool, positional []string) 
 		return positional, nil
 	}
 
+	// Validate argument exclusivity before checking stdinIsTTY so combining "-"
+	// with other arguments reports the same usage error regardless of TTY state.
 	if len(positional) > 1 {
 		return nil, &UsageError{
 			Message: "cannot combine '-' stdin input with other positional arguments",
@@ -44,6 +49,8 @@ func ReadSkillNamesFromStdin(r io.Reader, stdinIsTTY bool, positional []string) 
 	return names, nil
 }
 
+// scanNonBlankLines reads newline-delimited lines from r using bufio.Scanner's
+// default 64 KiB token limit, stripping CRLF endings and skipping blank lines.
 func scanNonBlankLines(r io.Reader) ([]string, error) {
 	scanner := bufio.NewScanner(r)
 

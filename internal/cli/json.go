@@ -1,3 +1,6 @@
+// File json.go defines the shared JSON output envelopes and serialization
+// helpers used when commands run with --json.
+
 package cli
 
 import (
@@ -9,7 +12,8 @@ import (
 )
 
 // ErrorEnvelope is the JSON payload emitted to stdout when --json is enabled
-// and a command exits with ExitRuntime or ExitUsage.
+// and a command exits with ExitRuntime or ExitUsage. Human-readable diagnostics
+// are still written to stderr alongside the JSON envelope.
 type ErrorEnvelope struct {
 	Error ErrorBody `json:"error"`
 }
@@ -23,6 +27,7 @@ type ErrorBody struct {
 }
 
 // MutatingEnvelope is the shared JSON response structure for mutating commands.
+// Projects is omitted for single-project or global-only commands.
 type MutatingEnvelope struct {
 	Command  string          `json:"command"`
 	DryRun   bool            `json:"dryRun"`
@@ -91,6 +96,10 @@ func WriteJSON(w io.Writer, v any, pretty bool) error {
 	return nil
 }
 
+// writeErrorOutput emits an error to stdout as ErrorEnvelope when jsonMode is
+// enabled, always prints the human-readable message, suggestions, and hint to
+// stderr, and returns the exit code. If writing the JSON envelope fails, it
+// overrides the exit code with ExitRuntime.
 func (e *runEnv) writeErrorOutput(code int, body ErrorBody, jsonMode bool) int {
 	body.Code = code
 

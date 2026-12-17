@@ -1,3 +1,7 @@
+// File picker.go implements the zero-dependency line-oriented interactive TTY
+// picker with pagination, substring filtering, single/multi-select parsing, and
+// inline conflict rename prompts.
+
 package cli
 
 import (
@@ -22,6 +26,7 @@ type PickerItem struct {
 }
 
 // PickerSelection represents a chosen item and any inline conflict rename.
+// Index is the 0-based index into the original items slice passed to RunPicker.
 type PickerSelection struct {
 	Index      int
 	Item       PickerItem
@@ -29,7 +34,8 @@ type PickerSelection struct {
 }
 
 // ConflictRenameFunc prompts the user for an alternate store name when a
-// conflicting candidate is selected. Returning AbortError aborts the picker.
+// conflicting candidate is selected. It receives the picker's shared scanner so
+// buffered stdin lines are not lost. Returning AbortError aborts the picker.
 type ConflictRenameFunc func(item PickerItem, scanner *bufio.Scanner, stderr io.Writer) (string, error)
 
 // PickerOptions configures RunPicker.
@@ -40,11 +46,14 @@ type PickerOptions struct {
 	OnConflictRename ConflictRenameFunc
 }
 
+// indexedItem pairs a filtered PickerItem with its original 0-based index.
 type indexedItem struct {
 	origIdx int
 	item    PickerItem
 }
 
+// pickerState tracks the active filter, current page, and shared scanner for a
+// RunPicker session.
 type pickerState struct {
 	stderr   io.Writer
 	scanner  *bufio.Scanner
@@ -56,10 +65,15 @@ type pickerState struct {
 }
 
 // RunPicker presents a zero-dependency line-oriented numbered menu on stderr
-// and reads user commands from stdin. It supports 20-row pagination (n/p),
-// single-select or multi-select (e.g. "2", "1,3-5", "a"), case-insensitive
-// substring filtering ("/term", "/" to clear), clean abort ("q" or EOF ->
-// "Aborted." on stderr and AbortError), and optional conflict rename prompts.
+// and reads user commands from stdin. It supports pagination (n/p; defaulting
+// to 20 rows per page when opts.PageSize <= 0), single-select or multi-select
+// (e.g. "2", "1,3-5", "a"), case-insensitive substring filtering ("/term", "/"
+// to clear), clean abort ("q" or EOF -> "Aborted." on stderr and AbortError),
+// and optional conflict rename prompts using the same bufio.Scanner.
+//
+// Displayed item numbers are 1-based over the currently filtered list, while
+// each returned PickerSelection.Index is the 0-based index in items. An empty
+// items slice returns (nil, nil) without prompting.
 func RunPicker(
 	stdin io.Reader,
 	stderr io.Writer,
@@ -86,15 +100,18 @@ func RunPicker(
 	return state.loop()
 }
 
+// loop drives the interactive render, input, navigation, and selection cycle.
 func (s *pickerState) loop() ([]PickerSelection, error) {
 	for {
 		visible := filterPickerItems(s.items, s.filter)
 		totalPages := max(1, (len(visible)+s.pageSize-1)/s.pageSize)
+		// Clamp page in case a newly applied filter shrank the result set.
 		s.page = min(s.page, totalPages-1)
 
 		s.renderPage(visible, totalPages)
 
 		if !s.scanner.Scan() {
+			// Distinguish I/O read failures from clean EOF (which aborts).
 			if err := s.scanner.Err(); err != nil {
 				return nil, &RuntimeError{Message: fmt.Sprintf("read picker input: %v", err), Err: err}
 			}
@@ -102,6 +119,7 @@ func (s *pickerState) loop() ([]PickerSelection, error) {
 			return abortPicker(s.stderr)
 		}
 
+		// Strip trailing CR so CRLF terminal or piped input parses cleanly.
 		input := strings.TrimSpace(strings.TrimSuffix(s.scanner.Text(), "\r"))
 
 		handled, aborted := s.handleNav(input, totalPages)
@@ -124,6 +142,8 @@ func (s *pickerState) loop() ([]PickerSelection, error) {
 	}
 }
 
+// filterPickerItems returns the subset of items matching filter (case-
+// insensitive substring) while preserving each item's original 0-based index.
 func filterPickerItems(items []PickerItem, filter string) []indexedItem {
 	needle := strings.ToLower(filter)
 	out := make([]indexedItem, 0, len(items))
@@ -139,6 +159,8 @@ func filterPickerItems(items []PickerItem, filter string) []indexedItem {
 	return out
 }
 
+// pickerItemMatches reports whether any display field of item contains needle
+// (which must already be lowercased).
 func pickerItemMatches(item PickerItem, needle string) bool {
 	return strings.Contains(strings.ToLower(item.Name), needle) ||
 		strings.Contains(strings.ToLower(item.Description), needle) ||
@@ -146,6 +168,8 @@ func pickerItemMatches(item PickerItem, needle string) bool {
 		strings.Contains(strings.ToLower(item.Meta), needle)
 }
 
+// renderPage writes the current page of visible items and the command prompt
+// to stderr.
 func (s *pickerState) renderPage(visible []indexedItem, totalPages int) {
 	if s.opts.Title != "" {
 		_, _ = fmt.Fprintf(s.stderr, "%s\n", s.opts.Title)
@@ -172,6 +196,8 @@ func (s *pickerState) renderPage(visible []indexedItem, totalPages int) {
 	s.renderPrompt(totalPages)
 }
 
+// renderPickerRow formats a single numbered row with optional badge,
+// description, and metadata fields.
 func renderPickerRow(stderr io.Writer, num int, item PickerItem) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "  %2d) %s", num, item.Name)
@@ -191,6 +217,7 @@ func renderPickerRow(stderr io.Writer, num int, item PickerItem) {
 	_, _ = fmt.Fprintln(stderr, b.String())
 }
 
+// renderPrompt writes the context-sensitive prompt listing available controls.
 func (s *pickerState) renderPrompt(totalPages int) {
 	var controls []string
 	if s.opts.MultiSelect {
@@ -207,6 +234,8 @@ func (s *pickerState) renderPrompt(totalPages int) {
 	_, _ = fmt.Fprintf(s.stderr, "Select [%s]: ", strings.Join(controls, ", "))
 }
 
+// handleNav processes quit ("q"), filter ("/term", "/"), and pagination ("n",
+// "p") commands, returning (handled, aborted).
 func (s *pickerState) handleNav(input string, totalPages int) (bool, bool) {
 	if input == "q" || input == "Q" {
 		return true, true
@@ -241,6 +270,7 @@ func (s *pickerState) handleNav(input string, totalPages int) (bool, bool) {
 	return false, false
 }
 
+// parsePickerSelection parses a 1-based user selection against visible items.
 func parsePickerSelection(input string, visible []indexedItem, multiSelect bool) ([]indexedItem, error) {
 	if input == "" || len(visible) == 0 {
 		return nil, fmt.Errorf("invalid selection %q", input)
@@ -262,6 +292,9 @@ func parsePickerSelection(input string, visible []indexedItem, multiSelect bool)
 	return parseMultiSelection(input, visible)
 }
 
+// parseMultiSelection parses comma-separated 1-based indices and ranges (such
+// as "1,3-5"), deduplicating repeated selections while preserving first-seen
+// order.
 func parseMultiSelection(input string, visible []indexedItem) ([]indexedItem, error) {
 	seen := make(map[int]struct{})
 
@@ -291,6 +324,8 @@ func parseMultiSelection(input string, visible []indexedItem) ([]indexedItem, er
 	return out, nil
 }
 
+// parseIndexOrRange parses either a single 1-based index ("3") or an inclusive
+// ascending range ("2-5") within [1, maxIdx].
 func parseIndexOrRange(part string, maxIdx int) ([]int, error) {
 	left, right, isRange := strings.Cut(part, "-")
 	if !isRange {
@@ -324,6 +359,7 @@ func parseIndexOrRange(part string, maxIdx int) ([]int, error) {
 	return indices, nil
 }
 
+// parseOneIndex parses a 1-based integer within [1, maxIdx].
 func parseOneIndex(raw string, maxIdx int) (int, error) {
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 || n > maxIdx {
@@ -333,6 +369,9 @@ func parseOneIndex(raw string, maxIdx int) (int, error) {
 	return n, nil
 }
 
+// finalizeSelections converts chosen visible entries into PickerSelections,
+// invoking OnConflictRename (sharing s.scanner so buffered input is preserved)
+// for any conflicting item.
 func (s *pickerState) finalizeSelections(chosen []indexedItem) ([]PickerSelection, error) {
 	selections := make([]PickerSelection, 0, len(chosen))
 
@@ -361,6 +400,8 @@ func (s *pickerState) finalizeSelections(chosen []indexedItem) ([]PickerSelectio
 	return selections, nil
 }
 
+// abortPicker writes the standard abort notice to stderr and returns
+// *AbortError.
 func abortPicker(stderr io.Writer) ([]PickerSelection, error) {
 	_, _ = fmt.Fprintln(stderr, "Aborted.")
 

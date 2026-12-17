@@ -1,3 +1,7 @@
+// File cmd_config.go implements the "ars config" subcommands (list, get, set,
+// add, rm/remove, unset, path) along with global library locking, dry-run
+// handling, and schema-to-CLI error mapping.
+
 package cli
 
 import (
@@ -56,6 +60,7 @@ type ConfigPathOutput struct {
 	Path string `json:"path"`
 }
 
+// configCommandSpec returns the commandSpec for "ars config".
 func configCommandSpec() commandSpec {
 	return commandSpec{
 		name:    "config",
@@ -65,6 +70,8 @@ func configCommandSpec() commandSpec {
 	}
 }
 
+// resolveHomeDir returns the absolute library directory from --home / ARS_HOME,
+// falling back to ~/.ars when neither is set.
 func resolveHomeDir(global GlobalOptions) (string, error) {
 	if global.Home != "" {
 		abs, err := filepath.Abs(global.Home)
@@ -90,6 +97,8 @@ func resolveHomeDir(global GlobalOptions) (string, error) {
 	return filepath.Join(userHome, ".ars"), nil
 }
 
+// runConfig dispatches "ars config" subcommands, defaulting to "list" when no
+// subcommand is given.
 func runConfig(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	sub := configSubList
 	args := parsed.Positionals
@@ -128,6 +137,8 @@ func runConfig(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 }
 
+// runConfigList displays all resolved configuration keys and active environment
+// overrides.
 func runConfigList(env *runEnv, homeDir string, args []string, homeFlagSet bool) error {
 	if len(args) > 0 {
 		return &UsageError{
@@ -144,6 +155,8 @@ func runConfigList(env *runEnv, homeDir string, args []string, homeFlagSet bool)
 	resolved := schema.ResolveAllConfigValues(cfg, os.Getenv)
 
 	envOverrides := schema.EnvOverrides(os.Getenv)
+	// An explicit --home flag overrides ARS_HOME, so omit ARS_HOME from the
+	// reported active environment overrides.
 	if homeFlagSet {
 		delete(envOverrides, "ARS_HOME")
 	}
@@ -172,6 +185,8 @@ func runConfigList(env *runEnv, homeDir string, args []string, homeFlagSet bool)
 	return writeConfigListHuman(env, resolved, envOverrides)
 }
 
+// writeConfigListHuman prints resolved config keys and any active environment
+// overrides in aligned human-readable columns.
 func writeConfigListHuman(
 	env *runEnv,
 	resolved []schema.ResolvedConfigValue,
@@ -204,6 +219,8 @@ func writeConfigListHuman(
 	return nil
 }
 
+// runConfigGet prints a single resolved configuration value. It intentionally
+// ignores --quiet so scripts can capture the value directly.
 func runConfigGet(env *runEnv, homeDir string, args []string) error {
 	if len(args) != 1 {
 		return &UsageError{
@@ -246,6 +263,8 @@ func runConfigGet(env *runEnv, homeDir string, args []string) error {
 	return nil
 }
 
+// runConfigPath prints the absolute path to config.json. It intentionally
+// ignores --quiet so scripts can consume the path directly.
 func runConfigPath(env *runEnv, homeDir string, args []string) error {
 	if len(args) > 0 {
 		return &UsageError{
@@ -273,6 +292,7 @@ func runConfigPath(env *runEnv, homeDir string, args []string) error {
 	return nil
 }
 
+// runConfigSet validates and persists a new value for a single config key.
 func runConfigSet(ctx context.Context, env *runEnv, homeDir string, args []string) error {
 	if len(args) != 2 {
 		return &UsageError{
@@ -281,6 +301,8 @@ func runConfigSet(ctx context.Context, env *runEnv, homeDir string, args []strin
 		}
 	}
 
+	// Pre-validate key and value before mutateConfig so usage errors fail fast
+	// without creating homeDir or acquiring the library lock.
 	key, rawVal := args[0], args[1]
 	if err := validateConfigKeyForCLI(key); err != nil {
 		return err
@@ -300,6 +322,8 @@ func runConfigSet(ctx context.Context, env *runEnv, homeDir string, args []strin
 			return false, ActionItem{}, key + " unchanged", nil
 		}
 
+		// Pass nil env lookup so output reflects the persisted config value
+		// rather than an active environment override such as ARS_EDITOR.
 		resolved, err := schema.ResolveConfigValue(cfg, key, nil)
 		if err != nil {
 			return false, ActionItem{}, "", mapSchemaConfigError(key, err)
@@ -316,6 +340,8 @@ func runConfigSet(ctx context.Context, env *runEnv, homeDir string, args []strin
 	})
 }
 
+// arrayMutationSpec parameterizes shared add/remove logic for array-valued
+// configuration keys.
 type arrayMutationSpec struct {
 	kind string
 	verb string
@@ -323,6 +349,7 @@ type arrayMutationSpec struct {
 	op   func(cfg *schema.Config, key string, values []string) ([]string, error)
 }
 
+// runConfigAdd appends one or more values to an array-valued config key.
 func runConfigAdd(ctx context.Context, env *runEnv, homeDir string, args []string) error {
 	return runConfigArrayMutation(ctx, env, homeDir, args, arrayMutationSpec{
 		kind: configSubAdd,
@@ -332,6 +359,7 @@ func runConfigAdd(ctx context.Context, env *runEnv, homeDir string, args []strin
 	})
 }
 
+// runConfigRm removes one or more values from an array-valued config key.
 func runConfigRm(ctx context.Context, env *runEnv, homeDir string, args []string) error {
 	return runConfigArrayMutation(ctx, env, homeDir, args, arrayMutationSpec{
 		kind: configSubRm,
@@ -341,6 +369,8 @@ func runConfigRm(ctx context.Context, env *runEnv, homeDir string, args []string
 	})
 }
 
+// runConfigArrayMutation pre-validates key and element values, then applies
+// spec.op under the library lock.
 func runConfigArrayMutation(
 	ctx context.Context,
 	env *runEnv,
@@ -355,6 +385,7 @@ func runConfigArrayMutation(
 		}
 	}
 
+	// Pre-validate before mutateConfig so invalid inputs never touch disk.
 	key, values := args[0], args[1:]
 	if err := validateArrayConfigKeyForCLI(key); err != nil {
 		return err
@@ -385,6 +416,7 @@ func runConfigArrayMutation(
 	})
 }
 
+// runConfigUnset resets a single config key to its unset/default state.
 func runConfigUnset(ctx context.Context, env *runEnv, homeDir string, args []string) error {
 	if len(args) != 1 {
 		return &UsageError{
@@ -419,6 +451,8 @@ func runConfigUnset(ctx context.Context, env *runEnv, homeDir string, args []str
 	})
 }
 
+// mutateConfig runs a config mutation with exclusive library locking (skipped
+// on --dry-run), atomic persistence when changed, and structured output.
 func mutateConfig(
 	ctx context.Context,
 	env *runEnv,
@@ -430,6 +464,8 @@ func mutateConfig(
 
 	var lock *fsx.Lock
 
+	// Dry-run is strictly read-only: skip creating homeDir, acquiring .lock,
+	// and saving config.json.
 	if !env.global.DryRun {
 		var err error
 
@@ -464,6 +500,8 @@ func mutateConfig(
 		}
 	}
 
+	// Release the lock explicitly before writing stdout/stderr so unlock errors
+	// surface cleanly and the defer only handles early error returns.
 	if lock != nil {
 		unlockErr := lock.Unlock()
 		lock = nil
@@ -483,6 +521,8 @@ func mutateConfig(
 	return writeConfigMutationOutput(env, cmdName, changed, action, summary)
 }
 
+// writeConfigMutationOutput writes either a MutatingEnvelope JSON payload or a
+// human-readable summary line for a completed config mutation.
 func writeConfigMutationOutput(
 	env *runEnv,
 	cmdName string,
@@ -515,6 +555,7 @@ func writeConfigMutationOutput(
 	return nil
 }
 
+// logVerboseConfigMutation writes a single verbose diagnostic line to stderr.
 func logVerboseConfigMutation(env *runEnv, cfgPath string, changed bool, summary string) {
 	if !changed {
 		_, _ = fmt.Fprintf(env.stderr, "verbose: no-op (%s)\n", summary)
@@ -531,6 +572,7 @@ func logVerboseConfigMutation(env *runEnv, cfgPath string, changed bool, summary
 	_, _ = fmt.Fprintf(env.stderr, "verbose: wrote %s (%s)\n", cfgPath, summary)
 }
 
+// loadConfigForCLI loads config.json and wraps any failure as a *RuntimeError.
 func loadConfigForCLI(cfgPath string) (*schema.Config, error) {
 	cfg, err := schema.LoadConfig(cfgPath)
 	if err != nil {
@@ -543,6 +585,8 @@ func loadConfigForCLI(cfgPath string) (*schema.Config, error) {
 	return cfg, nil
 }
 
+// validateConfigKeyForCLI validates that key is a writable/readable config key
+// (rejecting profile-managed keys with a hint and unknown keys with suggestions).
 func validateConfigKeyForCLI(key string) error {
 	if schema.IsProfilesKey(key) {
 		return &UsageError{
@@ -561,6 +605,8 @@ func validateConfigKeyForCLI(key string) error {
 	return nil
 }
 
+// validateArrayConfigKeyForCLI validates that key is a known array-valued
+// configuration key.
 func validateArrayConfigKeyForCLI(key string) error {
 	if err := validateConfigKeyForCLI(key); err != nil {
 		return err
@@ -576,6 +622,8 @@ func validateArrayConfigKeyForCLI(key string) error {
 	return nil
 }
 
+// mapSchemaConfigError translates schema-layer config validation errors into
+// CLI *UsageError (with hints/suggestions) or *RuntimeError.
 func mapSchemaConfigError(key string, err error) error {
 	if ruleErr, ok := errors.AsType[*schema.UnknownLintRuleError](err); ok {
 		return &UsageError{
@@ -607,6 +655,8 @@ func mapSchemaConfigError(key string, err error) error {
 	}
 }
 
+// formatConfigValue formats a resolved config value for "config get" and
+// mutation summaries (comma-joining slices and rendering bare strings).
 func formatConfigValue(v any) string {
 	switch val := v.(type) {
 	case string:
@@ -622,6 +672,8 @@ func formatConfigValue(v any) string {
 	}
 }
 
+// formatConfigListValue formats a resolved config value for "config list",
+// rendering empty strings as "" and empty slices as [] for readability.
 func formatConfigListValue(v any) string {
 	switch val := v.(type) {
 	case string:
@@ -641,6 +693,8 @@ func formatConfigListValue(v any) string {
 	}
 }
 
+// acquireConfigLock ensures homeDir exists with 0700 permissions and acquires
+// the global library lock at <homeDir>/.lock.
 func acquireConfigLock(ctx context.Context, homeDir, cmdName string) (*fsx.Lock, error) {
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return nil, &RuntimeError{
@@ -662,6 +716,9 @@ func acquireConfigLock(ctx context.Context, homeDir, cmdName string) (*fsx.Lock,
 	return lock, nil
 }
 
+// releaseConfigLock unlocks the library lock during deferred error cleanup.
+// If the caller already has a non-nil error, unlock failure is logged as a
+// warning to stderr instead of masking the primary error.
 func releaseConfigLock(env *runEnv, lock *fsx.Lock, retErr *error) {
 	unlockErr := lock.Unlock()
 	if unlockErr == nil {

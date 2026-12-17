@@ -1,3 +1,6 @@
+// File flags.go implements interspersed CLI flag parsing, global option
+// resolution, and terminal color detection.
+
 package cli
 
 import (
@@ -56,6 +59,8 @@ type GlobalOptions struct {
 	Version bool
 }
 
+// flagParser holds lookup tables and accumulated state for a single ParseFlags
+// pass.
 type flagParser struct {
 	args     []string
 	byLong   map[string]FlagDef
@@ -82,7 +87,8 @@ func GlobalFlagDefs() []FlagDef {
 }
 
 // ResolveGlobalOptions extracts GlobalOptions from parsed flags and environment
-// variables, validating mutually exclusive flags such as -q and -v.
+// variables, validating mutually exclusive flags such as -q and -v. The --home
+// flag takes precedence over ARS_HOME; Cwd has no environment fallback.
 func ResolveGlobalOptions(parsed *ParsedFlags) (GlobalOptions, error) {
 	opts := GlobalOptions{
 		DryRun:  parsed.Bools["dry-run"],
@@ -129,6 +135,11 @@ func (g GlobalOptions) ColorEnabled(stdoutIsTTY bool) bool {
 // defs. Flags may appear before or after positionals; "--" terminates flag
 // parsing; single "-" is preserved as a positional argument; short flags must
 // be passed individually (bundled short flags like "-ny" are rejected).
+//
+// Scalar flags (FlagBool, FlagString, FlagInt) use last-wins semantics and
+// accept inline "=value" syntax (including "--flag=false" for booleans).
+// FlagStringSlice appends each occurrence in order. Unknown flags and invalid
+// values return *UsageError with up to three naming.Suggest matches.
 func ParseFlags(args []string, defs []FlagDef) (*ParsedFlags, error) {
 	byLong, byShort, allNames := indexFlagDefs(defs)
 	p := &flagParser{
@@ -170,6 +181,8 @@ func ParseFlags(args []string, defs []FlagDef) (*ParsedFlags, error) {
 	return p.res, nil
 }
 
+// indexFlagDefs builds long-name and short-name lookup maps along with the
+// "--<long>" candidate list used for unknown-flag suggestions.
 func indexFlagDefs(defs []FlagDef) (map[string]FlagDef, map[string]FlagDef, []string) {
 	byLong := make(map[string]FlagDef, len(defs))
 	byShort := make(map[string]FlagDef, len(defs))
@@ -187,6 +200,8 @@ func indexFlagDefs(defs []FlagDef) (map[string]FlagDef, map[string]FlagDef, []st
 	return byLong, byShort, names
 }
 
+// parseToken dispatches a single flag token at idx to long or short parsing
+// and returns the number of additional argument tokens consumed.
 func (p *flagParser) parseToken(idx int) (int, error) {
 	if strings.HasPrefix(p.args[idx], "--") {
 		return p.parseLong(idx)
@@ -195,6 +210,7 @@ func (p *flagParser) parseToken(idx int) (int, error) {
 	return p.parseShort(idx)
 }
 
+// parseLong parses a "--name" or "--name=value" flag token at idx.
 func (p *flagParser) parseLong(idx int) (int, error) {
 	raw := strings.TrimPrefix(p.args[idx], "--")
 	name, eqVal, hasEq := strings.Cut(raw, "=")
@@ -210,10 +226,13 @@ func (p *flagParser) parseLong(idx int) (int, error) {
 	return p.applyValue(def, "--"+name, idx, eqVal, hasEq)
 }
 
+// parseShort parses a single-character "-x" or "-x=value" flag token at idx.
 func (p *flagParser) parseShort(idx int) (int, error) {
 	raw := strings.TrimPrefix(p.args[idx], "-")
 	name, eqVal, hasEq := strings.Cut(raw, "=")
 
+	// Short flags must be passed individually; reject bundled forms like "-ny"
+	// so typos or combined flags fail explicitly with a hint.
 	if len(name) != 1 {
 		return 0, &UsageError{
 			Message: fmt.Sprintf("unknown or bundled short flag %q", "-"+name),
@@ -232,6 +251,8 @@ func (p *flagParser) parseShort(idx int) (int, error) {
 	return p.applyValue(def, "-"+name, idx, eqVal, hasEq)
 }
 
+// applyValue parses and stores a flag's value, consuming the next token when
+// a non-boolean flag was not given an inline "=value".
 func (p *flagParser) applyValue(
 	def FlagDef,
 	display string,
@@ -253,12 +274,15 @@ func (p *flagParser) applyValue(
 			}
 		}
 
+		// Consume the next token unconditionally so values beginning with "-"
+		// (such as negative integers or paths) work without requiring "=".
 		val = p.args[idx+1]
 		consumed = 1
 	}
 
 	switch def.Kind {
 	case FlagBool:
+		// Handled above; kept so the switch remains exhaustive over FlagKind.
 		return 0, nil
 	case FlagString:
 		p.res.Strings[def.Long] = val
@@ -278,6 +302,8 @@ func (p *flagParser) applyValue(
 	return consumed, nil
 }
 
+// applyBool sets a boolean flag to true when bare, or parses eqVal when given
+// as "--flag=<bool>".
 func (p *flagParser) applyBool(
 	longName string,
 	display string,

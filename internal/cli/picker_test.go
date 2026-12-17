@@ -1,3 +1,6 @@
+// File picker_test.go tests interactive picker pagination, substring filtering,
+// single/multi-select parsing, abort handling, and inline conflict renames.
+
 package cli_test
 
 import (

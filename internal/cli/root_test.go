@@ -1,3 +1,6 @@
+// File root_test.go tests CLI command dispatch, help and version output,
+// JSON error envelopes, and OS signal exit-code mapping.
+
 package cli
 
 import (

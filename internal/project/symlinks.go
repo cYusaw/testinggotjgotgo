@@ -87,6 +87,24 @@ func resolveContainedTargetDir(projectRoot, target string) (string, string, erro
 	return norm, cur, nil
 }
 
+// preflightTargets verifies target path containment for every target and
+// optionally probes native symlink capability before persisting ars.json.
+func preflightTargets(projectRoot string, targets []string, probeSymlink bool) error {
+	for _, target := range sortedUniqueStrings(targets) {
+		if _, _, err := resolveContainedTargetDir(projectRoot, target); err != nil {
+			return err
+		}
+	}
+
+	if probeSymlink && len(targets) > 0 {
+		if err := fsx.CheckSymlinkCapability(projectRoot); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // LinkSkillsToTargets projects each installed skill into every configured
 // target directory via absolute symlinks pointing to <canonical-store>/<skill>
 // without dereferencing <skill>. Mispointed managed symlinks are repaired in

@@ -167,6 +167,12 @@ func runTargetsMutation(
 		}
 	}
 
+	for _, raw := range args {
+		if _, err := naming.NormalizeTargetPath(raw); err != nil {
+			return &UsageError{Message: fmt.Sprintf("invalid target path %q: %v", raw, err)}
+		}
+	}
+
 	projectRoot, err := findProjectRootForCLI(env.global)
 	if err != nil {
 		return err

@@ -35,17 +35,18 @@ type InitOptions struct {
 // InitResult reports the outcome of Init, including all planned or applied
 // actions, symlink conflicts, uninstalled profile skills, and user hints.
 type InitResult struct {
-	ProjectRoot       string
-	ManifestPath      string
-	Manifest          *schema.Manifest
-	Actions           []SymlinkAction
-	Conflicts         []SymlinkConflict
-	MissingStore      []string
-	UnmanagedCount    int
-	UnmanagedTargets  []string
-	StaleSymlinksHint bool
-	WorktreeWarning   string
-	InGit             bool
+	ProjectRoot         string
+	ManifestPath        string
+	Manifest            *schema.Manifest
+	Actions             []SymlinkAction
+	Conflicts           []SymlinkConflict
+	MissingStore        []string
+	UnmanagedCount      int
+	UnmanagedTargets    []string
+	StaleSymlinksHint   bool
+	WorktreeWarning     string
+	InGit               bool
+	ExcludeSkippedNoGit bool
 }
 
 // Init initializes an ars project manifest, links active skills from any
@@ -199,6 +200,10 @@ func applyInitMutations(
 	active []string,
 	res *InitResult,
 ) error {
+	if err := preflightTargets(res.ProjectRoot, manifest.Targets, !opts.DryRun && len(active) > 0); err != nil {
+		return err
+	}
+
 	if !opts.DryRun {
 		if err := schema.SaveManifest(res.ManifestPath, opts.HomeDir, manifest); err != nil {
 			return fmt.Errorf("save manifest: %w", err)
@@ -266,6 +271,7 @@ func applyInitMutations(
 	res.Actions = append(res.Actions, hygieneRes.Actions...)
 	res.WorktreeWarning = hygieneRes.WorktreeWarning
 	res.InGit = hygieneRes.InGit
+	res.ExcludeSkippedNoGit = hygieneRes.ExcludeSkippedNoGit
 
 	if !opts.DryRun {
 		if err := RegisterProject(opts.HomeDir, res.ProjectRoot, opts.Now); err != nil {

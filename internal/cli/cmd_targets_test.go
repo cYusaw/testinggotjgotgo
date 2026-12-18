@@ -130,3 +130,23 @@ func TestTargets_ErrorsAndPartialFailure(t *testing.T) {
 		t.Fatalf("partial rm exit = %d, want 3 (stderr=%q)", code, stderr)
 	}
 }
+
+func TestTargets_InvalidPathFailsPreLockWithoutCreatingHome(t *testing.T) {
+	t.Parallel()
+
+	projDir := t.TempDir()
+	freshHome := filepath.Join(t.TempDir(), "ars-home-uncreated")
+
+	code, _, stderr := runTestCLI(
+		t,
+		[]string{testHomeArg, freshHome, "-C", projDir, testCmdTargets, "add", "../escape"},
+		"",
+	)
+	if code != ExitUsage {
+		t.Fatalf("invalid target add exit = %d, want 2 (stderr=%q)", code, stderr)
+	}
+
+	if _, err := os.Stat(freshHome); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to be created on invalid target path", freshHome)
+	}
+}

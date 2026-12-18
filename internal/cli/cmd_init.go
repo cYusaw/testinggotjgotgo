@@ -70,7 +70,7 @@ func runInit(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 
 	emitVerboseSymlinkActions(env, res.Actions)
 
-	if env.global.Verbose && !res.InGit && res.Manifest != nil {
+	if env.global.Verbose && res.ExcludeSkippedNoGit {
 		_, _ = fmt.Fprintln(env.stderr, "verbose: outside a Git repository; skipping git info/exclude hygiene")
 	}
 

@@ -1,6 +1,7 @@
 package project
 
 import (
+	"ars/internal/fsx"
 	"ars/internal/schema"
 	"errors"
 	"os"
@@ -93,5 +94,28 @@ func TestInit_ProfileLinkingForceAndDryRun(t *testing.T) {
 
 	if !forceRes.StaleSymlinksHint {
 		t.Fatalf("expected StaleSymlinksHint=true on init --force with leftover managed symlink")
+	}
+}
+
+func TestInit_PreflightContainmentDoesNotLeaveManifest(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	outsideDir := t.TempDir()
+	mustSymlink(t, outsideDir, filepath.Join(projDir, ".claude"))
+
+	_, err := Init(t.Context(), InitOptions{
+		HomeDir: homeDir,
+		WorkDir: projDir,
+		Targets: []string{testTargetClaude},
+		Now:     time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
+	})
+	if !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("Init escape err = %v, want ErrPathEscape", err)
+	}
+
+	if _, statErr := os.Stat(filepath.Join(projDir, ManifestFilename)); !os.IsNotExist(statErr) {
+		t.Fatalf("ars.json must not be left behind when target containment preflight fails")
 	}
 }

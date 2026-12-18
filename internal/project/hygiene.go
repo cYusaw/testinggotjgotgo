@@ -27,9 +27,10 @@ const (
 // HygieneResult describes the ignore-file updates performed (or planned under
 // dry-run) and any linked-worktree warning.
 type HygieneResult struct {
-	Actions         []SymlinkAction
-	WorktreeWarning string
-	InGit           bool
+	Actions             []SymlinkAction
+	WorktreeWarning     string
+	InGit               bool
+	ExcludeSkippedNoGit bool
 }
 
 // hygienePlan holds the computed target file paths and desired block contents
@@ -62,8 +63,9 @@ func RefreshGitHygiene(
 	}
 
 	res := HygieneResult{
-		Actions: []SymlinkAction{},
-		InGit:   plan.inGit,
+		Actions:             []SymlinkAction{},
+		InGit:               plan.inGit,
+		ExcludeSkippedNoGit: effectiveMode == schema.IgnoreModeExclude && !plan.inGit,
 	}
 
 	if plan.writeExclude && plan.inGit && plan.isLinkedWorktree {

@@ -101,6 +101,10 @@ func AddTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, error)
 
 	resolved := ResolveActive(m, cfg)
 
+	if err := preflightTargets(opts.ProjectRoot, added, !opts.DryRun && len(resolved.Active) > 0); err != nil {
+		return TargetsResult{}, err
+	}
+
 	if err := saveManifestIfLive(opts, m); err != nil {
 		return TargetsResult{}, err
 	}

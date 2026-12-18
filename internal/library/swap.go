@@ -34,6 +34,7 @@ type SwapResult struct {
 	BackupDir       string
 	BackupTimestamp string
 	PrunedBackups   []string
+	Warnings        []string
 }
 
 // vacatedStore records how an existing store entry was moved aside in step 1 so
@@ -60,12 +61,8 @@ type vacatedStore struct {
 // into place (or creates a symlink to LinkTarget when TargetKind is linked).
 // Any error in step 2 or lock.json commit rolls back prior steps.
 func SwapStoreEntry(req SwapRequest, lf *schema.LockFile) (SwapResult, error) {
-	if err := naming.ValidateSkillName(req.Skill); err != nil {
-		return SwapResult{}, &InvalidSkillNameError{Name: req.Skill, Err: err}
-	}
-
-	if err := os.MkdirAll(StoreDir(req.HomeDir), libraryDirPerm); err != nil {
-		return SwapResult{}, fmt.Errorf("create store directory: %w", err)
+	if err := prepareSwap(req, lf); err != nil {
+		return SwapResult{}, err
 	}
 
 	now := req.Now
@@ -111,15 +108,43 @@ func SwapStoreEntry(req SwapRequest, lf *schema.LockFile) (SwapResult, error) {
 	}
 
 	if vacated.backupDir != "" {
-		pruned, _, pruneErr := pruneSkillBackupsLocked(req.HomeDir, req.Skill, DefaultBackupRetention)
+		pruned, _, pruneErr := pruneSkillBackupsLocked(req.HomeDir, req.Skill, DefaultBackupRetention, vacated.backupDir)
 		if pruneErr != nil {
-			return res, fmt.Errorf("auto-prune backups for %q: %w", req.Skill, pruneErr)
+			res.Warnings = append(res.Warnings, fmt.Sprintf("auto-prune backups for %q failed: %v", req.Skill, pruneErr))
+		} else {
+			res.PrunedBackups = pruned
 		}
-
-		res.PrunedBackups = pruned
 	}
 
 	return res, nil
+}
+
+// prepareSwap validates swap preconditions, ensures the store directory exists,
+// and checks symlink capability before vacating an existing store entry.
+func prepareSwap(req SwapRequest, lf *schema.LockFile) error {
+	if err := naming.ValidateSkillName(req.Skill); err != nil {
+		return &InvalidSkillNameError{Name: req.Skill, Err: err}
+	}
+
+	if lf == nil {
+		return errors.New("lockfile must not be nil")
+	}
+
+	if lf.Skills == nil {
+		lf.Skills = make(map[string]schema.LockEntry)
+	}
+
+	if err := os.MkdirAll(StoreDir(req.HomeDir), libraryDirPerm); err != nil {
+		return fmt.Errorf("create store directory: %w", err)
+	}
+
+	if req.TargetKind == schema.KindLinked {
+		if err := fsx.CheckSymlinkCapability(StoreDir(req.HomeDir)); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // vacateExistingStore executes step 1 of the store swap: backing up and
@@ -188,7 +213,7 @@ func backupAndVacate(req SwapRequest, storePath string, state vacatedStore, now 
 		return vacatedStore{}, err
 	}
 
-	entry := resolveBackupLockEntry(req, state, now)
+	entry := resolveBackupLockEntry(req, storePath, state, now)
 	be := &schema.BackupEntry{
 		SchemaVersion: schema.CurrentSchemaVersion,
 		Skill:         req.Skill,
@@ -230,23 +255,43 @@ func backupAndVacate(req SwapRequest, storePath string, state vacatedStore, now 
 }
 
 // resolveBackupLockEntry chooses the LockEntry to record in lock-entry.json,
-// synthesizing a minimal fallback if a store entry existed without a lock entry.
-func resolveBackupLockEntry(req SwapRequest, state vacatedStore, now time.Time) schema.LockEntry {
-	if req.ExistingEntry != nil && schema.IsValidSkillKind(req.ExistingEntry.Kind) {
+// reconciling on-disk symlink state against lock.json so the resulting backup
+// is always self-consistent and restorable.
+func resolveBackupLockEntry(req SwapRequest, storePath string, state vacatedStore, now time.Time) schema.LockEntry {
+	ts := now.UTC().Format(time.RFC3339)
+
+	if state.wasSymlink {
+		installedAt := ts
+		originalName := ""
+
+		if req.ExistingEntry != nil {
+			if req.ExistingEntry.InstalledAt != "" {
+				installedAt = req.ExistingEntry.InstalledAt
+			}
+
+			originalName = req.ExistingEntry.OriginalName
+		}
+
+		return schema.LockEntry{
+			Kind:         schema.KindLinked,
+			Path:         state.oldLinkTarget,
+			OriginalName: originalName,
+			InstalledAt:  installedAt,
+		}
+	}
+
+	if req.ExistingEntry != nil && schema.IsValidSkillKind(req.ExistingEntry.Kind) && req.ExistingEntry.Kind != schema.KindLinked {
 		return *req.ExistingEntry
 	}
 
-	ts := now.UTC().Format(time.RFC3339)
-	if state.wasSymlink {
-		return schema.LockEntry{
-			Kind:        schema.KindLinked,
-			Path:        state.oldLinkTarget,
-			InstalledAt: ts,
-		}
+	contentHash := ""
+	if h, err := fsx.HashSkillDir(storePath); err == nil {
+		contentHash = h
 	}
 
 	return schema.LockEntry{
 		Kind:        schema.KindLocal,
+		ContentHash: contentHash,
 		InstalledAt: ts,
 		UpdatedAt:   ts,
 	}

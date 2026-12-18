@@ -356,3 +356,124 @@ func TestSwapStoreEntry_AutoPrunesBeyondRetention5(t *testing.T) {
 		t.Fatalf("expected %d retained backups after auto-prune, got %d", DefaultBackupRetention, len(backups))
 	}
 }
+
+func TestSwapStoreEntry_ClockSkewPreservesNewBackup(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	storePath := SkillStorePath(homeDir, skill)
+	writeTestSkillDir(t, storePath, skill, "current-body")
+
+	// Seed 5 backups with timestamps in the future relative to the swap time.
+	futureBase := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	for i := range DefaultBackupRetention {
+		seedBackup(t, homeDir, skill, futureBase.Add(time.Duration(i)*time.Minute), schema.ReasonUpdate, schema.LockEntry{
+			Kind:        schema.KindAuthored,
+			ContentHash: testLibHashABC,
+			InstalledAt: testLibTimeStr,
+			UpdatedAt:   testLibTimeStr,
+		}, "future")
+	}
+
+	stage, err := NewStageDir(homeDir)
+	if err != nil {
+		t.Fatalf("NewStageDir: %v", err)
+	}
+
+	defer func() { _ = stage.Cleanup() }()
+
+	stagedSkill := filepath.Join(stage.Path, "skill")
+	writeTestSkillDir(t, stagedSkill, skill, "new-body")
+
+	lf := schema.NewLockFile()
+	existing := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: testLibTimeStr,
+		UpdatedAt:   testLibTimeStr,
+	}
+	lf.Skills[skill] = existing
+
+	// Swap with an older clock timestamp; the newly created backup must NOT be self-pruned.
+	olderNow := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	res, err := SwapStoreEntry(SwapRequest{
+		HomeDir:       homeDir,
+		Skill:         skill,
+		StagedDir:     stagedSkill,
+		TargetKind:    schema.KindAuthored,
+		BackupReason:  schema.ReasonPreRestore,
+		ExistingEntry: &existing,
+		NewEntry:      existing,
+		Now:           olderNow,
+	}, lf)
+	if err != nil {
+		t.Fatalf("SwapStoreEntry: %v", err)
+	}
+
+	if _, err := os.Stat(res.BackupDir); err != nil {
+		t.Fatalf("newly created backup was self-pruned under clock skew: %v", err)
+	}
+}
+
+func TestSwapStoreEntry_ReconcilesDriftedSymlinkBackupEntry(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	externalDir := filepath.Join(t.TempDir(), "ext-target")
+	writeTestSkillDir(t, externalDir, skill, "external-content")
+
+	if err := os.MkdirAll(StoreDir(homeDir), 0o700); err != nil {
+		t.Fatalf("mkdir store: %v", err)
+	}
+
+	// Store on disk is a symlink, while ExistingEntry claims authored.
+	if err := os.Symlink(externalDir, SkillStorePath(homeDir, skill)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	stage, err := NewStageDir(homeDir)
+	if err != nil {
+		t.Fatalf("NewStageDir: %v", err)
+	}
+
+	defer func() { _ = stage.Cleanup() }()
+
+	stagedSkill := filepath.Join(stage.Path, "skill")
+	writeTestSkillDir(t, stagedSkill, skill, "replacement")
+
+	driftedExisting := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: testLibTimeStr,
+		UpdatedAt:   testLibTimeStr,
+	}
+
+	lf := schema.NewLockFile()
+	lf.Skills[skill] = driftedExisting
+
+	res, err := SwapStoreEntry(SwapRequest{
+		HomeDir:       homeDir,
+		Skill:         skill,
+		StagedDir:     stagedSkill,
+		TargetKind:    schema.KindAuthored,
+		BackupReason:  schema.ReasonPreRestore,
+		ExistingEntry: &driftedExisting,
+		NewEntry:      driftedExisting,
+		Now:           time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC),
+	}, lf)
+	if err != nil {
+		t.Fatalf("SwapStoreEntry: %v", err)
+	}
+
+	rec, err := SelectBackup(homeDir, skill, res.BackupTimestamp)
+	if err != nil {
+		t.Fatalf("SelectBackup: %v", err)
+	}
+
+	if rec.Kind != schema.KindLinked || rec.Entry.Path != externalDir {
+		t.Fatalf("expected reconciled linked backup pointing to %q, got kind=%q path=%q", externalDir, rec.Kind, rec.Entry.Path)
+	}
+}

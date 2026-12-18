@@ -122,22 +122,15 @@ func runRestore(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	diffOnly := parsed.Bools[flagDiff]
 	force := parsed.Bools[flagForce]
 
-	// Pre-validate skill and backup selector before prompting so usage errors
-	// exit 2 immediately without asking for confirmation.
-	if _, err := library.SelectBackup(homeDir, skill, selector); err != nil {
-		return mapLibraryError(err)
-	}
-
-	if err := confirmRestoreOverwrite(env, homeDir, skill, selector, diffOnly, force); err != nil {
-		return err
-	}
-
 	res, err := library.Restore(ctx, library.RestoreOptions{
 		HomeDir:        homeDir,
 		Skill:          skill,
 		BackupSelector: selector,
 		DiffOnly:       diffOnly,
 		DryRun:         env.global.DryRun,
+		ConfirmOverwrite: func(resolvedSkill string, storeExists bool) error {
+			return confirmRestoreOverwrite(env, resolvedSkill, selector, storeExists, force)
+		},
 	})
 	if err != nil {
 		return handleLibraryMutationError(env, "restore", env.global.DryRun || diffOnly, err)
@@ -213,23 +206,14 @@ func buildRestorePickerItems(homeDir string, skills []string) ([]PickerItem, err
 	return items, nil
 }
 
-// confirmRestoreOverwrite checks whether <homeDir>/store/<skill> exists and
-// requires --force or interactive confirmation when not in --diff or --dry-run.
+// confirmRestoreOverwrite requires --force or interactive confirmation when
+// restoring over an existing store entry.
 func confirmRestoreOverwrite(
 	env *runEnv,
-	homeDir, skill, selector string,
-	diffOnly, force bool,
+	skill, selector string,
+	storeExists, force bool,
 ) error {
-	if diffOnly || env.global.DryRun || force {
-		return nil
-	}
-
-	exists, err := library.StoreEntryExists(homeDir, skill)
-	if err != nil {
-		return mapLibraryError(err)
-	}
-
-	if !exists {
+	if !storeExists || force {
 		return nil
 	}
 
@@ -503,7 +487,7 @@ func runBackupsPrune(
 		}
 	}
 
-	if err := confirmPruneAll(env, skillFilter, all, force); err != nil {
+	if err := confirmPruneAll(env, skillFilter, all, keepSet, keepVal, force); err != nil {
 		return err
 	}
 
@@ -522,11 +506,12 @@ func runBackupsPrune(
 	return writePruneOutput(env, res)
 }
 
-// confirmPruneAll guards "ars backups prune --all" against accidental deletion
-// of all recovery points unless --dry-run, --yes, --force, or TTY confirmation
-// is provided.
-func confirmPruneAll(env *runEnv, skillFilter string, all, force bool) error {
-	if !all || env.global.DryRun || env.global.Yes || force {
+// confirmPruneAll guards "ars backups prune --all" and "--keep 0" against
+// accidental deletion of all recovery points unless --dry-run, --yes, --force,
+// or TTY confirmation is provided.
+func confirmPruneAll(env *runEnv, skillFilter string, all, keepSet bool, keepVal int, force bool) error {
+	deletesAll := all || (keepSet && keepVal == 0)
+	if !deletesAll || env.global.DryRun || env.global.Yes || force {
 		return nil
 	}
 
@@ -536,7 +521,11 @@ func confirmPruneAll(env *runEnv, skillFilter string, all, force bool) error {
 			rerun += " " + skillFilter
 		}
 
-		rerun += " --all --yes"
+		if all {
+			rerun += " --all --yes"
+		} else {
+			rerun += " --keep 0 --yes"
+		}
 
 		return &UsageError{
 			Message: "pruning all backups requires confirmation (--yes or --force)",
@@ -596,6 +585,13 @@ func confirmPrompt(env *runEnv, message string) error {
 
 	scanner := env.scanner()
 	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return &RuntimeError{
+				Message: fmt.Sprintf("read confirmation input: %v", err),
+				Err:     err,
+			}
+		}
+
 		_, _ = fmt.Fprintln(env.stderr, "Aborted.")
 
 		return &AbortError{}
@@ -629,6 +625,18 @@ func toLibraryActionItems(actions []library.Action) []ActionItem {
 // handleLibraryMutationError maps library errors during mutating commands,
 // routing concurrent lock drift to ExitFindings (exit 3) with diagnostics.
 func handleLibraryMutationError(env *runEnv, command string, dryRun bool, err error) error {
+	if _, ok := errors.AsType[*AbortError](err); ok {
+		return err
+	}
+
+	if _, ok := errors.AsType[*UsageError](err); ok {
+		return err
+	}
+
+	if _, ok := errors.AsType[*RuntimeError](err); ok {
+		return err
+	}
+
 	if driftErr, ok := errors.AsType[*library.LockDriftError](err); ok {
 		if env.global.JSON {
 			envelope := NewMutatingEnvelope(command, dryRun)

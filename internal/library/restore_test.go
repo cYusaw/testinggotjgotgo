@@ -113,7 +113,7 @@ func TestRestore_WhenStoreMissing(t *testing.T) {
 
 	bakEntry := schema.LockEntry{
 		Kind:        schema.KindLocal,
-		ContentHash: "sha256:v1",
+		ContentHash: testLibHashABC,
 		InstalledAt: t1.Format(time.RFC3339),
 		UpdatedAt:   t1.Format(time.RFC3339),
 	}
@@ -275,7 +275,7 @@ func TestRestore_ConcurrentLockDriftAborts(t *testing.T) {
 
 	seedBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
 		Kind:        schema.KindAuthored,
-		ContentHash: "sha256:v1",
+		ContentHash: testLibHashABC,
 		InstalledAt: t1.Format(time.RFC3339),
 		UpdatedAt:   t1.Format(time.RFC3339),
 	}, "v1")
@@ -395,7 +395,7 @@ func TestRestore_DiffAndDryRun(t *testing.T) {
 
 	seedBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
 		Kind:        schema.KindAuthored,
-		ContentHash: "sha256:v1",
+		ContentHash: testLibHashABC,
 		InstalledAt: t1.Format(time.RFC3339),
 		UpdatedAt:   t1.Format(time.RFC3339),
 	}, "backup-line")
@@ -434,5 +434,44 @@ func TestRestore_DiffAndDryRun(t *testing.T) {
 	data, err := fsx.ReadFileContained(storePath, "SKILL.md")
 	if err != nil || !strings.Contains(string(data), "current-line") {
 		t.Fatalf("diff/dry-run mutated store: err=%v data=%q", err, string(data))
+	}
+}
+
+func TestRestore_PromptWindowDriftAborts(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonRemove, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "v1")
+
+	// Store is initially absent, so ConfirmOverwrite sees storeExists=false.
+	// Simulate a concurrent install arriving during the prompt window.
+	_, err := Restore(t.Context(), RestoreOptions{
+		HomeDir: homeDir,
+		Skill:   skill,
+		ConfirmOverwrite: func(_ string, storeExists bool) error {
+			if storeExists {
+				t.Fatalf("expected storeExists=false before concurrent install")
+			}
+
+			writeTestSkillDir(t, SkillStorePath(homeDir, skill), skill, "concurrently-installed")
+
+			return nil
+		},
+	})
+	if !errors.Is(err, ErrLockDrift) {
+		t.Fatalf("expected ErrLockDrift across prompt window, got %v", err)
+	}
+
+	data, readErr := fsx.ReadFileContained(SkillStorePath(homeDir, skill), "SKILL.md")
+	if readErr != nil || !strings.Contains(string(data), "concurrently-installed") {
+		t.Fatalf("concurrently installed store entry was overwritten: err=%v data=%q", readErr, string(data))
 	}
 }

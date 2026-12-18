@@ -127,6 +127,7 @@ type StoreSnapshot struct {
 	InLock        bool
 	LockEntry     schema.LockEntry
 	OnDisk        bool
+	IsDir         bool
 	IsSymlink     bool
 	LinkTarget    string
 	DiskHash      string
@@ -160,6 +161,7 @@ func CaptureStoreSnapshot(homeDir, skill string, lf *schema.LockFile, hashDisk b
 	}
 
 	snap.OnDisk = true
+	snap.IsDir = info.IsDir()
 	snap.IsSymlink = info.Mode()&os.ModeSymlink != 0
 
 	if snap.IsSymlink {
@@ -208,7 +210,7 @@ func VerifyStoreSnapshot(homeDir string, lf *schema.LockFile, expected StoreSnap
 		}
 	}
 
-	if current.OnDisk != expected.OnDisk || current.IsSymlink != expected.IsSymlink {
+	if current.OnDisk != expected.OnDisk || current.IsDir != expected.IsDir || current.IsSymlink != expected.IsSymlink {
 		return &LockDriftError{
 			Skill:  expected.Skill,
 			Detail: "store entry changed on disk while waiting for lock",

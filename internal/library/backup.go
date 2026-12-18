@@ -317,16 +317,24 @@ func PruneBackups(ctx context.Context, opts PruneOptions) (PruneResult, error) {
 		return PruneResult{}, err
 	}
 
-	defer func() {
-		_ = lock.Unlock()
-	}()
+	res, execErr := executePruneBackupsLocked(opts.HomeDir, opts.Skill, keep)
+	unlockErr := lock.Unlock()
 
-	return executePruneBackupsLocked(opts.HomeDir, opts.Skill, keep)
+	if execErr != nil {
+		return res, errors.Join(execErr, unlockErr)
+	}
+
+	if unlockErr != nil {
+		return res, fmt.Errorf("release library lock: %w", unlockErr)
+	}
+
+	return res, nil
 }
 
 // pruneSkillBackupsLocked removes excess backups for a single skill beyond keep
-// while the caller holds the library advisory lock.
-func pruneSkillBackupsLocked(homeDir, skill string, keep int) ([]string, int64, error) {
+// while the caller holds the library advisory lock. When preserveDir is
+// non-empty, that backup directory is never pruned even under backward clock skew.
+func pruneSkillBackupsLocked(homeDir, skill string, keep int, preserveDir string) ([]string, int64, error) {
 	records, _, err := ListBackups(homeDir, skill)
 	if err != nil {
 		return nil, 0, err
@@ -340,7 +348,21 @@ func pruneSkillBackupsLocked(homeDir, skill string, keep int) ([]string, int64, 
 
 	var freed int64
 
-	for _, rec := range records[keep:] {
+	kept := 0
+
+	for _, rec := range records {
+		if preserveDir != "" && rec.DirPath == preserveDir {
+			kept++
+
+			continue
+		}
+
+		if kept < keep {
+			kept++
+
+			continue
+		}
+
 		if err := os.RemoveAll(rec.DirPath); err != nil {
 			return pruned, freed, fmt.Errorf("remove backup %q: %w", rec.DirPath, err)
 		}
@@ -503,6 +525,10 @@ func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) 
 	be, err := schema.LoadBackupEntry(entryPath)
 	if err != nil {
 		return BackupRecord{}, fmt.Errorf("load backup metadata %q: %w", entryPath, err)
+	}
+
+	if be.Skill != skill {
+		return BackupRecord{}, fmt.Errorf("backup metadata %q skill %q does not match directory skill %q", entryPath, be.Skill, skill)
 	}
 
 	fileCount, contentBytes, err := measureDir(filepath.Join(dirPath, backupContent))

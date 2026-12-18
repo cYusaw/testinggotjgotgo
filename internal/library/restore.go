@@ -27,6 +27,12 @@ type RestoreOptions struct {
 	DryRun         bool
 	Now            func() time.Time
 
+	// ConfirmOverwrite, when non-nil and neither DiffOnly nor DryRun is set,
+	// runs after selecting the backup and capturing the pre-lock store
+	// snapshot, but before staging or acquiring the library lock. Returning an
+	// error aborts the restore cleanly without mutating disk.
+	ConfirmOverwrite func(skill string, storeExists bool) error
+
 	// BeforeLockHook, when non-nil, runs after pre-lock snapshotting and
 	// staging but immediately before acquiring the library lock. Tests use it
 	// to simulate concurrent lock drift deterministically.
@@ -98,6 +104,12 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 
 	if opts.DryRun {
 		return buildRestoreDryRun(opts.HomeDir, selected, preSnap)
+	}
+
+	if opts.ConfirmOverwrite != nil {
+		if err := opts.ConfirmOverwrite(selected.Skill, preSnap.OnDisk); err != nil {
+			return RestoreResult{}, err
+		}
 	}
 
 	return executeRestore(ctx, opts, selected, preSnap)
@@ -376,7 +388,7 @@ func commitRestoreLocked(
 		return SwapResult{}, nil, nil, err
 	}
 
-	warnings := []string{}
+	warnings := append([]string{}, swapRes.Warnings...)
 
 	if selected.Kind == schema.KindLinked {
 		if _, statErr := os.Stat(selected.Entry.Path); statErr != nil {

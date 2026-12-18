@@ -336,3 +336,104 @@ func TestCLI_BackupsPrune_AllYesPreservesMigrations(t *testing.T) {
 		t.Fatalf("migration backup deleted by prune --all: %v", err)
 	}
 }
+
+func TestCLI_BackupsPrune_KeepZeroGuardAndAllForce(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	migDir := filepath.Join(homeDir, "backups", "migrations")
+	if err := os.MkdirAll(migDir, 0o700); err != nil {
+		t.Fatalf("mkdir migrations: %v", err)
+	}
+
+	migFile := filepath.Join(migDir, "lock-v0-20261217T100000Z.json")
+	if err := os.WriteFile(migFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write migration: %v", err)
+	}
+
+	seedCLIBackup(t, homeDir, testSkillAlpha, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "body")
+
+	// --keep 0 in non-TTY without --yes/--force exits 2 and deletes nothing.
+	code, _, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, "--keep", "0"}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "--keep 0 --yes") {
+		t.Fatalf("expected exit %d with --keep 0 --yes hint, got code=%d stderr=%q", ExitUsage, code, stderr)
+	}
+
+	// --all --force succeeds in non-TTY and preserves backups/migrations/.
+	code, _, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testAllArg, testFlagForce}, "")
+	if code != ExitOK {
+		t.Fatalf("prune --all --force exit=%d stderr=%q", code, stderr)
+	}
+
+	if _, err := os.Stat(migFile); err != nil {
+		t.Fatalf("migration backup deleted by prune --all --force: %v", err)
+	}
+}
+
+func TestCLI_Restore_AmbiguousPrefixAndLockDriftExitCodes(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t1 := time.Date(2026, 12, 17, 10, 15, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 17, 10, 16, 0, 0, time.UTC)
+
+	entry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}
+
+	seedCLIBackup(t, homeDir, testSkillAlpha, t1, schema.ReasonUpdate, entry, "v1")
+	seedCLIBackup(t, homeDir, testSkillAlpha, t2, schema.ReasonUpdate, entry, "v2")
+
+	// Ambiguous --backup prefix exits 2 and lists matching candidates.
+	code, _, stderr := runTestCLI(
+		t,
+		[]string{testFlagHome, homeDir, testCmdRestore, testSkillAlpha, "--backup", "20261217T101"},
+		"",
+	)
+	if code != ExitUsage || !strings.Contains(stderr, "20261217T101500Z") || !strings.Contains(stderr, "20261217T101600Z") {
+		t.Fatalf("expected exit %d listing candidates, got code=%d stderr=%q", ExitUsage, code, stderr)
+	}
+
+	// Concurrent lock drift maps to exit 3 (ExitFindings) in both human and --json modes.
+	driftErr := &library.LockDriftError{
+		Skill:  testSkillAlpha,
+		Detail: "lock.json entry changed while waiting for lock",
+	}
+
+	var humanOut, humanErr bytes.Buffer
+
+	humanEnv := &runEnv{stdout: &humanOut, stderr: &humanErr}
+
+	mapped := handleLibraryMutationError(humanEnv, testCmdRestore, false, driftErr)
+	if got := handleCommandError(t.Context(), humanEnv, mapped, false); got != ExitFindings {
+		t.Fatalf("human lock drift exit=%d, want %d", got, ExitFindings)
+	}
+
+	var jsonOut, jsonErr bytes.Buffer
+
+	jsonEnv := &runEnv{stdout: &jsonOut, stderr: &jsonErr, global: GlobalOptions{JSON: true}}
+
+	mappedJSON := handleLibraryMutationError(jsonEnv, testCmdRestore, false, driftErr)
+	if got := handleCommandError(t.Context(), jsonEnv, mappedJSON, true); got != ExitFindings {
+		t.Fatalf("json lock drift exit=%d, want %d", got, ExitFindings)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal(jsonOut.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal drift json: %v", err)
+	}
+
+	if env.Command != testCmdRestore || len(env.Errors) != 1 || !strings.Contains(env.Errors[0], "lock.json entry changed") {
+		t.Fatalf("unexpected drift json envelope: %+v", env)
+	}
+}

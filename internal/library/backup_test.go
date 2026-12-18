@@ -248,7 +248,7 @@ func TestPruneBackups_DryRunKeepAndValidation(t *testing.T) {
 		Keep:    2,
 		KeepSet: true,
 		All:     true,
-	}); !errors.Is(err, err) || err == nil {
+	}); err == nil {
 		t.Fatalf("expected conflict error")
 	} else if _, ok := errors.AsType[*PruneFlagConflictError](err); !ok {
 		t.Fatalf("expected *PruneFlagConflictError, got %v", err)

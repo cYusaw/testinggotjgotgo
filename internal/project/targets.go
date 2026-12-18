@@ -413,10 +413,8 @@ func preflightTargetMutation(
 		return err
 	}
 
-	if !opts.DryRun {
-		if err := PreflightRegistry(opts.HomeDir); err != nil {
-			return err
-		}
+	if err := PreflightRegistry(opts.HomeDir); err != nil {
+		return err
 	}
 
 	return nil

@@ -221,3 +221,37 @@ func assertListTargetsAfterAdd(t *testing.T, projDir, homeDir, mPath string) {
 		t.Fatalf("ListTargets claude counts = %+v, want managed=1 unmanaged=0", listed[1])
 	}
 }
+
+func TestTargets_DryRunPreflightRejectsCorruptRegistry(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	if _, err := Init(t.Context(), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	mustWriteFile(t, filepath.Join(homeDir, ProjectsFilename), "{corrupt")
+
+	if _, err := AddTargets(t.Context(), TargetsOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Targets:     []string{testTargetClaude},
+		DryRun:      true,
+		Now:         now,
+	}); err == nil {
+		t.Fatalf("AddTargets(--dry-run) should fail on corrupt projects.json")
+	}
+
+	if _, err := RemoveTargets(t.Context(), TargetsOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Targets:     []string{testTargetAgents},
+		DryRun:      true,
+		Now:         now,
+	}); err == nil {
+		t.Fatalf("RemoveTargets(--dry-run) should fail on corrupt projects.json")
+	}
+}

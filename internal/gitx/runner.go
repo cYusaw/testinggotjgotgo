@@ -806,7 +806,13 @@ func findGitRootByWalk(dir string) (string, bool) {
 		return "", false
 	}
 
+	cur = canonicalPathForCompare(cur)
+
 	for {
+		if filepath.Base(cur) == dotGitName {
+			return "", false
+		}
+
 		dotGit := filepath.Join(cur, dotGitName)
 		if _, err := os.Lstat(dotGit); err == nil {
 			// Verify the .git entry is not a dangling symlink before accepting cur.

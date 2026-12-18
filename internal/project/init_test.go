@@ -148,6 +148,14 @@ func TestInit_PreflightAndValidationEdgeCases(t *testing.T) {
 		projDir := t.TempDir()
 		mustWriteFile(t, filepath.Join(homeDir, ProjectsFilename), "{not valid json")
 
+		if _, err := Init(t.Context(), InitOptions{
+			HomeDir: homeDir,
+			DirFlag: projDir,
+			DryRun:  true,
+		}); err == nil {
+			t.Fatalf("Init(--dry-run) should fail on corrupt projects.json")
+		}
+
 		_, err := Init(t.Context(), InitOptions{
 			HomeDir: homeDir,
 			DirFlag: projDir,

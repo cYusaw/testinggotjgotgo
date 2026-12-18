@@ -1231,3 +1231,44 @@ func createBrokenDotGitSymlinkFixture(t *testing.T, parentRepo string) string {
 
 	return dir
 }
+
+func TestMissingGitFallbacks_SymlinkAndDotGitDir(t *testing.T) {
+	workDir := createTestWorkingRepo(t)
+
+	nested := filepath.Join(workDir, "apps", "web")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+
+	linkDir := filepath.Join(t.TempDir(), "web-link")
+	if err := os.Symlink(nested, linkDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	t.Setenv("PATH", t.TempDir())
+
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), linkDir)
+	if err != nil || !inGit || isLinked {
+		t.Fatalf(
+			"ExcludeInfo fallback(symlink) = (path=%q, linked=%v, inGit=%v, err=%v), want inGit=true",
+			excludePath,
+			isLinked,
+			inGit,
+			err,
+		)
+	}
+
+	wantReal, err := filepath.EvalSymlinks(filepath.Join(workDir, ".git", "info"))
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	if excludePath != filepath.Join(wantReal, "exclude") {
+		t.Fatalf("ExcludeInfo fallback(symlink) path = %q, want %q", excludePath, filepath.Join(wantReal, "exclude"))
+	}
+
+	_, _, inGitDotGit, err := gitx.ExcludeInfo(t.Context(), filepath.Join(workDir, ".git", "info"))
+	if err != nil || inGitDotGit {
+		t.Fatalf("ExcludeInfo fallback(.git/info) = (inGit=%v, err=%v), want (false, nil)", inGitDotGit, err)
+	}
+}

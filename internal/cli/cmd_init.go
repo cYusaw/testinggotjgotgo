@@ -322,7 +322,13 @@ func collectInitDiagnostics(res project.InitResult) ([]string, []string) {
 	for _, c := range res.Conflicts {
 		errMsgs = append(
 			errMsgs,
-			fmt.Sprintf("unmanaged %s at %s/%s: %s", c.EntryKind, c.Target, c.Skill, c.Hint),
+			fmt.Sprintf(
+				"unmanaged %s at %s/%s: %s",
+				c.EntryKind,
+				c.Target,
+				c.Skill,
+				c.Hint,
+			),
 		)
 	}
 

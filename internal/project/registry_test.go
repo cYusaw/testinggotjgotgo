@@ -2,6 +2,7 @@ package project
 
 import (
 	"ars/internal/schema"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -138,5 +139,18 @@ func TestRegisterProject_PreservesUnknownNestedFields(t *testing.T) {
 	got := mustReadFile(t, projectsPath)
 	if !strings.Contains(got, `"futureField": "keep-me"`) {
 		t.Fatalf("unknown nested field was lost:\n%s", got)
+	}
+}
+
+func TestPreflightRegistry_RejectsSymlink(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	extFile := filepath.Join(t.TempDir(), "projects.json")
+	mustWriteFile(t, extFile, `{"schemaVersion":1,"projects":{}}`)
+	mustSymlink(t, extFile, filepath.Join(homeDir, ProjectsFilename))
+
+	if err := PreflightRegistry(homeDir); !errors.Is(err, schema.ErrCorruptJSON) {
+		t.Fatalf("PreflightRegistry(symlink) err = %v, want ErrCorruptJSON", err)
 	}
 }

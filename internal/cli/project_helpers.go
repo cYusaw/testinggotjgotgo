@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -187,9 +188,7 @@ func splitCommaFlags(values []string) []string {
 	var out []string
 
 	for _, raw := range values {
-		for part := range strings.SplitSeq(raw, ",") {
-			out = append(out, part)
-		}
+		out = slices.AppendSeq(out, strings.SplitSeq(raw, ","))
 	}
 
 	return out

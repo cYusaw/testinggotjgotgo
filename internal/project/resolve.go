@@ -164,11 +164,11 @@ func SyncManifestSources(m *schema.Manifest, active []string, lockFile *schema.L
 
 	activeSet := toStringSet(active)
 
-	for skill := range m.Sources {
-		if _, ok := activeSet[skill]; !ok {
-			delete(m.Sources, skill)
-		}
-	}
+	maps.DeleteFunc(m.Sources, func(skill string, _ schema.SourceEntry) bool {
+		_, ok := activeSet[skill]
+
+		return !ok
+	})
 
 	if lockFile == nil || lockFile.Skills == nil {
 		return nil
@@ -219,11 +219,11 @@ func UpdateProfileSnapshots(m *schema.Manifest, cfg *schema.Config) {
 	}
 
 	attached := toStringSet(m.Profiles)
-	for p := range m.ProfileSnapshots {
-		if _, ok := attached[p]; !ok {
-			delete(m.ProfileSnapshots, p)
-		}
-	}
+	maps.DeleteFunc(m.ProfileSnapshots, func(p string, _ []string) bool {
+		_, ok := attached[p]
+
+		return !ok
+	})
 
 	if cfg == nil || cfg.Profiles == nil {
 		return

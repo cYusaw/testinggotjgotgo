@@ -75,7 +75,7 @@ func assertTargetsRemoveBehavior(t *testing.T, homeDir, projDir string) {
 		t.Fatalf("targets rm empty exit = %d, want 0 (stderr=%q)", code, stderr)
 	}
 
-	if _, statErr := os.Stat(filepath.Join(projDir, ".claude", "skills")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(projDir, ".claude", "skills")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("expected empty .claude/skills dir to be deleted, stat err=%v", statErr)
 	}
 
@@ -232,13 +232,15 @@ func TestTargets_EmptyListAndUsageErrors(t *testing.T) {
 		t.Fatalf("empty targets list = (code=%d, out=%q, err=%q)", code, stdout, stderr)
 	}
 
-	// Unknown subcommand & missing args -> exit 2
-	if code, _, _ = runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, "bogus"}, ""); code != ExitUsage {
-		t.Fatalf("unknown targets subcommand exit = %d, want 2", code)
+	// Unknown subcommand & missing args -> exit 2 with actionable stderr
+	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, "bogus"}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "unknown targets subcommand") {
+		t.Fatalf("unknown targets subcommand = (code=%d, stderr=%q), want exit 2", code, stderr)
 	}
 
-	if code, _, _ = runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubAdd}, ""); code != ExitUsage {
-		t.Fatalf("targets add missing args exit = %d, want 2", code)
+	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubAdd}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "requires at least one target path") {
+		t.Fatalf("targets add missing args = (code=%d, stderr=%q), want exit 2", code, stderr)
 	}
 }
 

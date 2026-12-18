@@ -1,6 +1,7 @@
 package project
 
 import (
+	"ars/internal/fsx"
 	"ars/internal/schema"
 	"errors"
 	"path/filepath"
@@ -139,8 +140,8 @@ func TestTargets_PreflightPreventsPartialMutation(t *testing.T) {
 			Targets:     []string{testTargetClaude},
 			Now:         now,
 		})
-		if err == nil {
-			t.Fatalf("AddTargets should fail when .gitignore is a symlink")
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("AddTargets(symlink .gitignore) err = %v, want ErrPathEscape", err)
 		}
 
 		m, loadErr := schema.LoadManifest(filepath.Join(projDir, ManifestFilename))
@@ -191,8 +192,8 @@ func TestTargets_PreflightPreventsPartialMutation(t *testing.T) {
 			Targets:     []string{testTargetAgents, testTargetClaude},
 			Now:         now,
 		})
-		if err == nil {
-			t.Fatalf("RemoveTargets should fail when second target escapes via symlink")
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("RemoveTargets(symlink escape) err = %v, want ErrPathEscape", err)
 		}
 
 		// First target's symlink must still be intact.
@@ -241,8 +242,8 @@ func TestTargets_DryRunPreflightRejectsCorruptRegistry(t *testing.T) {
 		Targets:     []string{testTargetClaude},
 		DryRun:      true,
 		Now:         now,
-	}); err == nil {
-		t.Fatalf("AddTargets(--dry-run) should fail on corrupt projects.json")
+	}); !errors.Is(err, schema.ErrCorruptJSON) {
+		t.Fatalf("AddTargets(--dry-run) err = %v, want ErrCorruptJSON", err)
 	}
 
 	if _, err := RemoveTargets(t.Context(), TargetsOptions{
@@ -251,7 +252,7 @@ func TestTargets_DryRunPreflightRejectsCorruptRegistry(t *testing.T) {
 		Targets:     []string{testTargetAgents},
 		DryRun:      true,
 		Now:         now,
-	}); err == nil {
-		t.Fatalf("RemoveTargets(--dry-run) should fail on corrupt projects.json")
+	}); !errors.Is(err, schema.ErrCorruptJSON) {
+		t.Fatalf("RemoveTargets(--dry-run) err = %v, want ErrCorruptJSON", err)
 	}
 }

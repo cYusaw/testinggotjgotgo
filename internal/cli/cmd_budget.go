@@ -62,7 +62,14 @@ func runBudget(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	targetSkills, sources, emptyStdin, err := resolveBudgetTargetSkills(env, cfg, allFlag, profiles, parsed.Positionals, knownSkills)
+	targetSkills, sources, emptyStdin, err := resolveBudgetTargetSkills(
+		env,
+		cfg,
+		allFlag,
+		profiles,
+		parsed.Positionals,
+		knownSkills,
+	)
 	if err != nil {
 		return err
 	}

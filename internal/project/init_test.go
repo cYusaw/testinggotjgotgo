@@ -55,7 +55,7 @@ func TestInit_ProfileLinkingForceAndDryRun(t *testing.T) {
 		t.Fatalf("Init dry-run: %v", err)
 	}
 
-	if _, statErr := os.Stat(dryRes.ManifestPath); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(dryRes.ManifestPath); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("dry-run should not write ars.json")
 	}
 
@@ -116,7 +116,7 @@ func TestInit_PreflightContainmentDoesNotLeaveManifest(t *testing.T) {
 		t.Fatalf("Init escape err = %v, want ErrPathEscape", err)
 	}
 
-	if _, statErr := os.Stat(filepath.Join(projDir, ManifestFilename)); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(projDir, ManifestFilename)); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("ars.json must not be left behind when target containment preflight fails")
 	}
 }
@@ -152,7 +152,7 @@ func TestInit_PreflightAndValidationEdgeCases(t *testing.T) {
 			HomeDir: homeDir,
 			DirFlag: projDir,
 			DryRun:  true,
-		}); err == nil {
+		}); !errors.Is(err, schema.ErrCorruptJSON) {
 			t.Fatalf("Init(--dry-run) should fail on corrupt projects.json")
 		}
 
@@ -160,8 +160,8 @@ func TestInit_PreflightAndValidationEdgeCases(t *testing.T) {
 			HomeDir: homeDir,
 			DirFlag: projDir,
 		})
-		if err == nil {
-			t.Fatalf("Init should fail on corrupt projects.json")
+		if !errors.Is(err, schema.ErrCorruptJSON) {
+			t.Fatalf("Init(corrupt projects.json) err = %v, want ErrCorruptJSON", err)
 		}
 
 		if _, statErr := os.Lstat(filepath.Join(projDir, ManifestFilename)); !errors.Is(statErr, fs.ErrNotExist) {

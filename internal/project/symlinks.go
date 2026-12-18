@@ -274,10 +274,24 @@ func ensureSingleSymlink(
 			return nil
 		}
 
-		return repairManagedSymlink(target, skill, linkPath, wantDest, dryRun, res)
+		return repairManagedSymlink(
+			target,
+			skill,
+			linkPath,
+			wantDest,
+			dryRun,
+			res,
+		)
 
 	case fsx.EntryManagedWrongDest:
-		return repairManagedSymlink(target, skill, linkPath, wantDest, dryRun, res)
+		return repairManagedSymlink(
+			target,
+			skill,
+			linkPath,
+			wantDest,
+			dryRun,
+			res,
+		)
 
 	case fsx.EntryUnmanagedFile, fsx.EntryUnmanagedDir, fsx.EntryUnmanagedSymlink:
 		res.Conflicts = append(res.Conflicts, SymlinkConflict{

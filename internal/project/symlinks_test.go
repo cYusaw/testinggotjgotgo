@@ -128,7 +128,7 @@ func TestRemoveTarget_EmptyDeletedNonEmptyPreserved(t *testing.T) {
 		t.Fatalf("actions = %+v, want unlink + remove-target-dir", actions)
 	}
 
-	if _, statErr := os.Stat(filepath.Join(projRoot, ".agents", "skills")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(projRoot, ".agents", "skills")); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("expected empty target dir to be removed, stat err = %v", statErr)
 	}
 

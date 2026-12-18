@@ -65,7 +65,13 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	targetSkills, sources, emptyStdin, err := resolveLintTargetSkills(env, cfg, allFlag, parsed.Positionals, knownSkills)
+	targetSkills, sources, emptyStdin, err := resolveLintTargetSkills(
+		env,
+		cfg,
+		allFlag,
+		parsed.Positionals,
+		knownSkills,
+	)
 	if err != nil {
 		return err
 	}

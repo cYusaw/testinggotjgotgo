@@ -65,7 +65,8 @@ func configCommandSpec() commandSpec {
 	return commandSpec{
 		name:    "config",
 		summary: "Inspect or modify ars configuration",
-		usage:   "ars config [--project] [list|get <key>|set <key> <value>|add <key> <value...>|rm <key> <value...>|unset <key>|path]",
+		usage: "ars config [--project] " +
+			"[list|get <key>|set <key> <value>|add <key> <value...>|rm <key> <value...>|unset <key>|path]",
 		flags: []FlagDef{
 			{Long: flagProject, Kind: FlagBool, Usage: "Operate on project-scoped ars.json ignoreMode"},
 		},
@@ -117,7 +118,13 @@ func runConfig(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 
 	if parsed.Bools[flagProject] {
-		return runConfigProject(ctx, env, homeDir, sub, args)
+		return runConfigProject(
+			ctx,
+			env,
+			homeDir,
+			sub,
+			args,
+		)
 	}
 
 	switch sub {

@@ -162,7 +162,7 @@ func TestConfigProject_RejectsInvalidKeysAndSubcommands(t *testing.T) {
 	}
 }
 
-func TestConfigProject_ListDryRunVerboseAndPreflight(t *testing.T) {
+func TestConfigProject_ListAndDryRun(t *testing.T) {
 	t.Parallel()
 
 	homeDir, _ := setupLintBudgetHome(t)
@@ -184,8 +184,17 @@ func TestConfigProject_ListDryRunVerboseAndPreflight(t *testing.T) {
 		[]string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "list", "--json"},
 		"",
 	)
-	if code != ExitOK || !strings.Contains(stdout, `"scope":"project"`) {
+	if code != ExitOK {
 		t.Fatalf("config --project list --json = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	var listOut ConfigListOutput
+	if err := json.Unmarshal([]byte(stdout), &listOut); err != nil {
+		t.Fatalf("unmarshal config --project list: %v", err)
+	}
+
+	if listOut.Scope != "project" || listOut.Values[schema.KeyIgnoreMode] != schema.IgnoreModeExclude {
+		t.Fatalf("unexpected ConfigListOutput: %+v", listOut)
 	}
 
 	// Quiet list
@@ -197,9 +206,20 @@ func TestConfigProject_ListDryRunVerboseAndPreflight(t *testing.T) {
 	if code != ExitOK || stdout != "" {
 		t.Fatalf("config --project list --quiet = (code=%d, out=%q, err=%q)", code, stdout, stderr)
 	}
+}
+
+func TestConfigProject_DryRunJSONDoesNotMutateManifest(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupLintBudgetHome(t)
+	projDir := t.TempDir()
+
+	if code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdInit}, ""); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%q)", code, stderr)
+	}
 
 	// Dry-run JSON set
-	code, stdout, stderr = runTestCLI(
+	code, stdout, stderr := runTestCLI(
 		t,
 		[]string{
 			testHomeArg, homeDir, "-C", projDir,
@@ -208,8 +228,22 @@ func TestConfigProject_ListDryRunVerboseAndPreflight(t *testing.T) {
 		},
 		"",
 	)
-	if code != ExitOK || !strings.Contains(stdout, `"dryRun":true`) {
+	if code != ExitOK {
 		t.Fatalf("config --project set --dry-run --json = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	var dryEnv MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &dryEnv); err != nil {
+		t.Fatalf("unmarshal dry-run envelope: %v", err)
+	}
+
+	if !dryEnv.DryRun || len(dryEnv.Actions) == 0 {
+		t.Fatalf("unexpected dry-run envelope: %+v", dryEnv)
+	}
+
+	mAfterDry, loadErr := schema.LoadManifest(filepath.Join(projDir, "ars.json"))
+	if loadErr != nil || mAfterDry.IgnoreMode != nil {
+		t.Fatalf("dry-run should not mutate ars.json ignoreMode: m=%+v err=%v", mAfterDry, loadErr)
 	}
 }
 
@@ -246,6 +280,36 @@ func TestConfigProject_VerboseAndPreflight(t *testing.T) {
 		t.Fatalf("idempotent set = (code=%d, out=%q, err=%q)", code, stdout, stderr)
 	}
 
+	// Unset then idempotent unset.
+	code, _, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "unset", schema.KeyIgnoreMode},
+		"",
+	)
+	if code != ExitOK {
+		t.Fatalf("first unset exit = %d (err=%q)", code, stderr)
+	}
+
+	code, stdout, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "unset", schema.KeyIgnoreMode},
+		"",
+	)
+	if code != ExitOK || !strings.Contains(stdout, "already unset") {
+		t.Fatalf("idempotent unset = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+}
+
+func TestConfigProject_SymlinkGitignorePreflight(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupLintBudgetHome(t)
+	projDir := t.TempDir()
+
+	if code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdInit}, ""); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%q)", code, stderr)
+	}
+
 	// Preflight prevents writing ars.json when .gitignore is a symlink
 	extFile := filepath.Join(t.TempDir(), "secret")
 	if err := os.WriteFile(extFile, []byte("x\n"), 0o600); err != nil {
@@ -256,7 +320,7 @@ func TestConfigProject_VerboseAndPreflight(t *testing.T) {
 		t.Fatalf("symlink .gitignore: %v", err)
 	}
 
-	code, _, _ = runTestCLI(
+	code, _, _ := runTestCLI(
 		t,
 		[]string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, configSubSet, schema.KeyIgnoreMode, schema.IgnoreModeGitignore},
 		"",

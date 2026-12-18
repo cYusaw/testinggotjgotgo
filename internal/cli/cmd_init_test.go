@@ -272,7 +272,7 @@ func TestInit_InvalidDirAndEmptyFlagsExit2WithoutMutatingHome(t *testing.T) {
 	}
 }
 
-func TestInit_DryRunVerboseJSONExistsUnmanagedAndConflict(t *testing.T) {
+func TestInit_DryRunVerboseAndUnmanagedDiscovery(t *testing.T) {
 	t.Parallel()
 
 	homeDir, _ := setupLintBudgetHome(t)
@@ -320,13 +320,28 @@ func TestInit_DryRunVerboseJSONExistsUnmanagedAndConflict(t *testing.T) {
 		t.Fatalf("expected unmanaged skill warning, got %q", stderr)
 	}
 
+	assertInitExistsJSON(t, homeDir, projDir)
+}
+
+func assertInitExistsJSON(t *testing.T, homeDir, projDir string) {
+	t.Helper()
+
 	// Re-running init --json without --force returns exit 3 JSON envelope.
-	code, stdout, stderr = runTestCLI(
+	code, stdout, stderr := runTestCLI(
 		t,
 		[]string{testHomeArg, homeDir, "-C", projDir, testCmdInit, "--json"},
 		"",
 	)
-	if code != ExitFindings || !strings.Contains(stdout, "already exists") {
+	if code != ExitFindings {
 		t.Fatalf("init --json exists = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	var existsEnv MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &existsEnv); err != nil {
+		t.Fatalf("unmarshal init exists json: %v (raw=%q)", err, stdout)
+	}
+
+	if existsEnv.Command != testCmdInit || len(existsEnv.Errors) == 0 || !strings.Contains(existsEnv.Errors[0], "already exists") {
+		t.Fatalf("unexpected exists envelope: %+v", existsEnv)
 	}
 }

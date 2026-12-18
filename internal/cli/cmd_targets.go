@@ -304,7 +304,13 @@ func collectTargetsDiagnostics(res project.TargetsResult) ([]string, []string) {
 	for _, c := range res.Conflicts {
 		errMsgs = append(
 			errMsgs,
-			fmt.Sprintf("unmanaged %s at %s/%s: %s", c.EntryKind, c.Target, c.Skill, c.Hint),
+			fmt.Sprintf(
+				"unmanaged %s at %s/%s: %s",
+				c.EntryKind,
+				c.Target,
+				c.Skill,
+				c.Hint,
+			),
 		)
 	}
 
@@ -348,12 +354,22 @@ func writeTargetsHumanSummary(env *runEnv, cmdName string, res project.TargetsRe
 				return fmt.Errorf("write targets output: %w", err)
 			}
 		} else {
-			if _, err := fmt.Fprintf(env.stdout, "%sAdded target(s): %s\n", prefix, strings.Join(res.Added, ", ")); err != nil {
+			if _, err := fmt.Fprintf(
+				env.stdout,
+				"%sAdded target(s): %s\n",
+				prefix,
+				strings.Join(res.Added, ", "),
+			); err != nil {
 				return fmt.Errorf("write targets output: %w", err)
 			}
 		}
 	case "targets rm":
-		if _, err := fmt.Fprintf(env.stdout, "%sRemoved target(s): %s\n", prefix, strings.Join(res.Removed, ", ")); err != nil {
+		if _, err := fmt.Fprintf(
+			env.stdout,
+			"%sRemoved target(s): %s\n",
+			prefix,
+			strings.Join(res.Removed, ", "),
+		); err != nil {
 			return fmt.Errorf("write targets output: %w", err)
 		}
 	}

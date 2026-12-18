@@ -39,6 +39,7 @@
             # Hash of Go module dependencies (go.yaml.in/yaml/v3, github.com/yuin/goldmark).
             vendorHash = "sha256-frawx0ZMkxwRpMGVLF1fTIQlytIWZ6SJpf7DWx8K5lI=";
             subPackages = [ "cmd/ars" ];
+            nativeCheckInputs = [ pkgs.git ];
             ldflags = [
               "-s"
               "-w"

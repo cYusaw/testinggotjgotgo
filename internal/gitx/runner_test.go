@@ -1,0 +1,463 @@
+package gitx_test
+
+import (
+	"ars/internal/gitx"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestGitTimeout(t *testing.T) {
+	t.Run("default when unset", func(t *testing.T) {
+		t.Setenv(gitx.EnvGitTimeout, "")
+
+		got, err := gitx.GitTimeout()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got != gitx.DefaultGitTimeout {
+			t.Errorf("GitTimeout() = %v, want %v", got, gitx.DefaultGitTimeout)
+		}
+	})
+
+	t.Run("valid custom duration", func(t *testing.T) {
+		t.Setenv(gitx.EnvGitTimeout, "15s")
+
+		got, err := gitx.GitTimeout()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if got != 15*time.Second {
+			t.Errorf("GitTimeout() = %v, want 15s", got)
+		}
+	})
+
+	for _, bad := range []string{"0s", "-5s", "not-a-duration"} {
+		t.Run("invalid_"+bad, func(t *testing.T) {
+			t.Setenv(gitx.EnvGitTimeout, bad)
+
+			_, err := gitx.GitTimeout()
+			if !errors.Is(err, gitx.ErrInvalidTimeout) {
+				t.Fatalf("GitTimeout(%q) err = %v, want ErrInvalidTimeout", bad, err)
+			}
+		})
+	}
+}
+
+func TestDefaultBranch(t *testing.T) {
+	t.Parallel()
+
+	bareDir, _ := createTestBareRepo(t, testMainBranch)
+
+	branch, ok := gitx.DefaultBranch(t.Context(), bareDir)
+	if !ok || branch != testMainBranch {
+		t.Fatalf("DefaultBranch() = (%q, %v), want (%q, true)", branch, ok, testMainBranch)
+	}
+
+	trunkBare, _ := createTestBareRepo(t, "trunk")
+
+	branch, ok = gitx.DefaultBranch(t.Context(), trunkBare)
+	if !ok || branch != "trunk" {
+		t.Fatalf("DefaultBranch(trunk) = (%q, %v), want (%q, true)", branch, ok, "trunk")
+	}
+
+	if got, found := gitx.DefaultBranch(t.Context(), filepath.Join(t.TempDir(), "missing.git")); found || got != "" {
+		t.Errorf("DefaultBranch(missing) = (%q, %v), want (\"\", false)", got, found)
+	}
+}
+
+func TestFetch_BranchAndTag(t *testing.T) {
+	t.Parallel()
+
+	bareDir, commits := createTestBareRepo(t, testMainBranch)
+
+	tests := []struct {
+		name       string
+		ref        string
+		wantRef    string
+		wantCommit string
+	}{
+		{
+			name:       "default branch shallow clone",
+			ref:        "",
+			wantRef:    testMainBranch,
+			wantCommit: commits.mainTip,
+		},
+		{
+			name:       "named branch shallow clone",
+			ref:        "feature",
+			wantRef:    "feature",
+			wantCommit: commits.featureTip,
+		},
+		{
+			name:       "tag shallow clone",
+			ref:        testTagV100,
+			wantRef:    testTagV100,
+			wantCommit: commits.firstCommit,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			dest := filepath.Join(t.TempDir(), "clone")
+
+			ref, sha, err := gitx.Fetch(t.Context(), bareDir, tt.ref, dest)
+			if err != nil {
+				t.Fatalf("Fetch(%q) error: %v", tt.ref, err)
+			}
+
+			if ref != tt.wantRef || sha != tt.wantCommit {
+				t.Errorf("got (%q, %q), want (%q, %q)", ref, sha, tt.wantRef, tt.wantCommit)
+			}
+		})
+	}
+}
+
+func TestFetch_CommitSHAWithFallback(t *testing.T) {
+	t.Parallel()
+
+	bareDir, commits := createTestBareRepo(t, testMainBranch)
+
+	// Disallow direct shallow SHA fetch on this dedicated bare repo so Fetch
+	// exercises its unshallowed fallback for the non-tip firstCommit.
+	runTestGit(t, bareDir, "config", "uploadpack.allowAnySHA1InWant", "false")
+	runTestGit(t, bareDir, "config", "uploadpack.allowReachableSHA1InWant", "false")
+
+	dest := filepath.Join(t.TempDir(), "sha")
+
+	ref, sha, err := gitx.Fetch(t.Context(), bareDir, commits.firstCommit, dest)
+	if err != nil {
+		t.Fatalf("Fetch SHA error: %v", err)
+	}
+
+	if ref != commits.firstCommit || sha != commits.firstCommit {
+		t.Errorf("got (%q, %q), want (%q, %q)", ref, sha, commits.firstCommit, commits.firstCommit)
+	}
+
+	versionFile := filepath.Join(dest, "version.txt")
+
+	data, err := os.ReadFile(versionFile) //nolint:gosec // test reads file inside t.TempDir()
+	if err != nil {
+		t.Fatalf("read version.txt: %v", err)
+	}
+
+	if strings.TrimSpace(string(data)) != "v1" {
+		t.Errorf("version.txt = %q, want v1", string(data))
+	}
+}
+
+func TestFetch_RejectsUnsafeArguments(t *testing.T) {
+	t.Parallel()
+
+	bareDir, _ := createTestBareRepo(t, testMainBranch)
+
+	cases := []struct {
+		name string
+		repo string
+		ref  string
+		dest string
+	}{
+		{name: "leading hyphen repo", repo: "--upload-pack=id", dest: t.TempDir()},
+		{name: "ext transport", repo: "ext::sh -c id", dest: t.TempDir()},
+		{name: "scp option injection", repo: "git@-oProxyCommand=id:acme/repo.git", dest: t.TempDir()},
+		{name: "leading hyphen ref", repo: bareDir, ref: "--branch=main", dest: t.TempDir()},
+		{name: "leading hyphen dest", repo: bareDir, ref: testMainBranch, dest: "-bad-dest"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, _, err := gitx.Fetch(t.Context(), tc.repo, tc.ref, tc.dest); !errors.Is(err, gitx.ErrInvalidSource) {
+				t.Errorf("Fetch(%q, %q, %q) err = %v, want ErrInvalidSource", tc.repo, tc.ref, tc.dest, err)
+			}
+		})
+	}
+}
+
+func TestRepoRoot(t *testing.T) {
+	t.Parallel()
+
+	workDir := createTestWorkingRepo(t)
+	nestedDir := filepath.Join(workDir, "packages", "api")
+
+	if err := os.MkdirAll(nestedDir, 0o750); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+
+	t.Run("inside nested subdir", func(t *testing.T) {
+		t.Parallel()
+
+		root, ok := gitx.RepoRoot(t.Context(), nestedDir)
+		if !ok {
+			t.Fatalf("RepoRoot(%q) returned false", nestedDir)
+		}
+
+		if evalClean(t, root) != evalClean(t, workDir) {
+			t.Errorf("RepoRoot = %q, want %q", root, workDir)
+		}
+	})
+
+	t.Run("outside git repo", func(t *testing.T) {
+		t.Parallel()
+
+		if root, ok := gitx.RepoRoot(t.Context(), t.TempDir()); ok || root != "" {
+			t.Errorf("RepoRoot(non-git) = (%q, %v), want empty/false", root, ok)
+		}
+	})
+}
+
+func TestExcludeInfo(t *testing.T) {
+	t.Parallel()
+
+	workDir := createTestWorkingRepo(t)
+	nestedDir := filepath.Join(workDir, "packages", "api")
+
+	if err := os.MkdirAll(nestedDir, 0o750); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+
+	wtDir := filepath.Join(t.TempDir(), "linked-wt")
+	runTestGit(t, workDir, "worktree", "add", "-b", "wt-branch", wtDir)
+
+	wantExclude := filepath.Join(evalClean(t, workDir), ".git", "info", "exclude")
+
+	t.Run("main working tree", func(t *testing.T) {
+		t.Parallel()
+
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), nestedDir)
+		if err != nil {
+			t.Fatalf("ExcludeInfo error: %v", err)
+		}
+
+		if !inGit || isLinked {
+			t.Errorf("got (inGit=%v, isLinked=%v), want (true, false)", inGit, isLinked)
+		}
+
+		if evalClean(t, excludePath) != wantExclude {
+			t.Errorf("excludePath = %q, want %q", excludePath, wantExclude)
+		}
+	})
+
+	t.Run("linked worktree", func(t *testing.T) {
+		t.Parallel()
+
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), wtDir)
+		if err != nil {
+			t.Fatalf("ExcludeInfo(worktree) error: %v", err)
+		}
+
+		if !inGit || !isLinked {
+			t.Errorf("got (inGit=%v, isLinked=%v), want (true, true)", inGit, isLinked)
+		}
+
+		if evalClean(t, excludePath) != wantExclude {
+			t.Errorf("excludePath = %q, want %q", excludePath, wantExclude)
+		}
+	})
+}
+
+func TestExcludeInfo_OutsideGitRepo(t *testing.T) {
+	t.Parallel()
+
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), t.TempDir())
+	if err != nil || inGit || isLinked || excludePath != "" {
+		t.Errorf("got (path=%q, linked=%v, inGit=%v, err=%v), want non-git no-op", excludePath, isLinked, inGit, err)
+	}
+}
+
+func TestExcludeInfoAndTrackedPaths_MissingGitFallback(t *testing.T) {
+	workDir := createTestWorkingRepo(t)
+	wtDir := filepath.Join(t.TempDir(), "linked-wt-nogit")
+	runTestGit(t, workDir, "worktree", "add", "-b", "wt-nogit", wtDir)
+
+	// Hide git from PATH to exercise missing-git fallbacks.
+	t.Setenv("PATH", "")
+
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), wtDir)
+	if err != nil {
+		t.Fatalf("ExcludeInfo fallback error: %v", err)
+	}
+
+	if !inGit || !isLinked {
+		t.Errorf("fallback got (inGit=%v, isLinked=%v), want (true, true)", inGit, isLinked)
+	}
+
+	wantExclude := filepath.Join(evalClean(t, workDir), ".git", "info", "exclude")
+	if evalClean(t, excludePath) != wantExclude {
+		t.Errorf("fallback excludePath = %q, want %q", excludePath, wantExclude)
+	}
+
+	relPaths := []string{".agents/skills/tracked", ".agents/skills/untracked"}
+
+	tracked, err := gitx.TrackedPaths(t.Context(), workDir, relPaths)
+	if err != nil {
+		t.Fatalf("TrackedPaths fallback error: %v", err)
+	}
+
+	if !slices.Equal(tracked, relPaths) {
+		t.Errorf("TrackedPaths fallback = %v, want conservative %v", tracked, relPaths)
+	}
+}
+
+func TestTrackedPaths(t *testing.T) {
+	t.Parallel()
+
+	workDir := createTestWorkingRepo(t)
+
+	trackedDir := filepath.Join(workDir, ".agents", "skills", "tracked-skill")
+	untrackedDir := filepath.Join(workDir, ".agents", "skills", "untracked-skill")
+
+	if err := os.MkdirAll(trackedDir, 0o750); err != nil {
+		t.Fatalf("mkdir tracked: %v", err)
+	}
+
+	if err := os.MkdirAll(untrackedDir, 0o750); err != nil {
+		t.Fatalf("mkdir untracked: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(trackedDir, "SKILL.md"), []byte("# tracked\n"), 0o600); err != nil {
+		t.Fatalf("write tracked SKILL.md: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(untrackedDir, "SKILL.md"), []byte("# untracked\n"), 0o600); err != nil {
+		t.Fatalf("write untracked SKILL.md: %v", err)
+	}
+
+	runTestGit(t, workDir, "add", ".agents/skills/tracked-skill/SKILL.md")
+	runTestGit(t, workDir, "commit", "-m", "add tracked skill")
+
+	got, err := gitx.TrackedPaths(
+		t.Context(),
+		workDir,
+		[]string{".agents/skills/tracked-skill", ".agents/skills/untracked-skill"},
+	)
+	if err != nil {
+		t.Fatalf("TrackedPaths error: %v", err)
+	}
+
+	want := []string{".agents/skills/tracked-skill"}
+	if !slices.Equal(got, want) {
+		t.Errorf("TrackedPaths() = %v, want %v", got, want)
+	}
+
+	nonGitGot, err := gitx.TrackedPaths(t.Context(), t.TempDir(), []string{".agents/skills/any"})
+	if err != nil || len(nonGitGot) != 0 {
+		t.Errorf("TrackedPaths(non-git) = (%v, %v), want ([], nil)", nonGitGot, err)
+	}
+}
+
+type testRepoCommits struct {
+	firstCommit string
+	mainTip     string
+	featureTip  string
+}
+
+func createTestBareRepo(t *testing.T, defaultBranch string) (string, testRepoCommits) {
+	t.Helper()
+
+	bareDir := filepath.Join(t.TempDir(), "remote.git")
+	runTestGit(t, "", "init", "--bare", "--initial-branch", defaultBranch, bareDir)
+
+	workDir := filepath.Join(t.TempDir(), "work")
+	runTestGit(t, "", "init", "--initial-branch", defaultBranch, workDir)
+	configureTestGitUser(t, workDir)
+
+	if err := os.WriteFile(filepath.Join(workDir, "version.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+
+	runTestGit(t, workDir, "add", "version.txt")
+	runTestGit(t, workDir, "commit", "-m", "first commit")
+	runTestGit(t, workDir, "tag", testTagV100)
+
+	firstSHA := strings.TrimSpace(runTestGit(t, workDir, "rev-parse", "HEAD"))
+
+	if err := os.WriteFile(filepath.Join(workDir, "version.txt"), []byte("v2\n"), 0o600); err != nil {
+		t.Fatalf("write v2: %v", err)
+	}
+
+	runTestGit(t, workDir, "add", "version.txt")
+	runTestGit(t, workDir, "commit", "-m", "second commit")
+
+	mainTip := strings.TrimSpace(runTestGit(t, workDir, "rev-parse", "HEAD"))
+
+	runTestGit(t, workDir, "checkout", "-b", "feature")
+
+	if err := os.WriteFile(filepath.Join(workDir, "feature.txt"), []byte("feat\n"), 0o600); err != nil {
+		t.Fatalf("write feature: %v", err)
+	}
+
+	runTestGit(t, workDir, "add", "feature.txt")
+	runTestGit(t, workDir, "commit", "-m", "feature commit")
+
+	featureTip := strings.TrimSpace(runTestGit(t, workDir, "rev-parse", "HEAD"))
+
+	runTestGit(t, workDir, "remote", "add", "origin", bareDir)
+	runTestGit(t, workDir, "push", "origin", defaultBranch, "feature", "--tags")
+
+	return bareDir, testRepoCommits{
+		firstCommit: firstSHA,
+		mainTip:     mainTip,
+		featureTip:  featureTip,
+	}
+}
+
+func createTestWorkingRepo(t *testing.T) string {
+	t.Helper()
+
+	workDir := filepath.Join(t.TempDir(), "repo")
+	runTestGit(t, "", "init", "--initial-branch", testMainBranch, workDir)
+	configureTestGitUser(t, workDir)
+
+	if err := os.WriteFile(filepath.Join(workDir, "README.md"), []byte("# repo\n"), 0o600); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+
+	runTestGit(t, workDir, "add", "README.md")
+	runTestGit(t, workDir, "commit", "-m", "initial commit")
+
+	return workDir
+}
+
+func configureTestGitUser(t *testing.T, dir string) {
+	t.Helper()
+
+	runTestGit(t, dir, "config", "user.name", "Test User")
+	runTestGit(t, dir, "config", "user.email", "test@example.com")
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper invokes git on local temp repos
+	if dir != "" {
+		cmd.Dir = dir
+	}
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+
+	return string(out)
+}
+
+func evalClean(t *testing.T, path string) string {
+	t.Helper()
+
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved)
+	}
+
+	return filepath.Clean(path)
+}

@@ -85,6 +85,9 @@ func ResolveActive(m *schema.Manifest, cfg *schema.Config) Resolution {
 // precedence as ResolveActive.
 func SkillProfileProvenance(m *schema.Manifest, cfg *schema.Config) map[string][]string {
 	out := make(map[string][]string)
+	if m == nil {
+		return out
+	}
 
 	for _, p := range m.Profiles {
 		members, found, _ := resolveProfileForProject(p, m, cfg)

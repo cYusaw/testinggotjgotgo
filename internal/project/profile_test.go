@@ -367,6 +367,11 @@ func TestProfileCreateFromProjectUsesEffectiveActiveSkills(t *testing.T) {
 	})
 
 	if !slices.Equal(res.Added, []string{testSkillAlpha, testSkillBeta}) {
-		t.Fatalf("res.Added = %v, want [%s %s]", res.Added, testSkillAlpha, testSkillBeta)
+		t.Fatalf(
+			"res.Added = %v, want [%s %s]",
+			res.Added,
+			testSkillAlpha,
+			testSkillBeta,
+		)
 	}
 }

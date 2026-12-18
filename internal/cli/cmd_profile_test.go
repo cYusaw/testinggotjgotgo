@@ -553,7 +553,11 @@ func TestProfileCLIDuplicateConfigPickerEmptyAndModes(t *testing.T) {
 	}
 
 	// Add all store skills to dup, then profile add picker exits 0 with no-additional-skills notice.
-	mustRunCLIExit(t, []string{testFlagHome, homeDir, flagProfile, profileSubAdd, testProfileDup, testSkillBeta}, ExitOK)
+	mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, flagProfile, profileSubAdd, testProfileDup, testSkillBeta},
+		ExitOK,
+	)
 
 	code, _, stderr = runCLIWithTTY(
 		t,

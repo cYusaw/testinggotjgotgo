@@ -192,13 +192,7 @@ func runTargetsMutation(
 		}
 	}
 
-	for _, raw := range args {
-		if _, err := naming.NormalizeTargetPath(raw); err != nil {
-			return &UsageError{Message: fmt.Sprintf("invalid target path %q: %v", raw, err)}
-		}
-	}
-
-	projectRoot, err := findProjectRootForCLI(env.global)
+	projectRoot, err := preflightTargetsMutationArgs(env, sub, args)
 	if err != nil {
 		return err
 	}
@@ -318,6 +312,24 @@ func collectTargetsDiagnostics(res project.TargetsResult) ([]string, []string) {
 		errMsgs = append(errMsgs, fmt.Sprintf("target %q is not configured in ars.json", u))
 	}
 
+	for _, skill := range res.MissingStore {
+		if src, ok := res.MissingStoreSources[skill]; ok && src != "" {
+			errMsgs = append(
+				errMsgs,
+				fmt.Sprintf(
+					"skill %q is not installed in store; run 'ars sync --fetch' (or 'ars add %s')",
+					skill,
+					src,
+				),
+			)
+		} else {
+			errMsgs = append(
+				errMsgs,
+				fmt.Sprintf("skill %q is not installed in store; run 'ars add <source>'", skill),
+			)
+		}
+	}
+
 	return warnings, errMsgs
 }
 
@@ -362,4 +374,27 @@ func emitTargetsVerboseLogs(env *runEnv, sub string, res project.TargetsResult) 
 	if env.global.Verbose && sub == targetsSubAdd && len(res.Added) == 0 {
 		_, _ = fmt.Fprintln(env.stderr, "verbose: targets unchanged")
 	}
+}
+
+// preflightTargetsMutationArgs validates target path syntax, locates the
+// project root, and pre-validates targets rm arguments before locking homeDir.
+func preflightTargetsMutationArgs(env *runEnv, sub string, args []string) (string, error) {
+	for _, raw := range args {
+		if _, err := naming.NormalizeTargetPath(raw); err != nil {
+			return "", &UsageError{Message: fmt.Sprintf("invalid target path %q: %v", raw, err)}
+		}
+	}
+
+	projectRoot, err := findProjectRootForCLI(env.global)
+	if err != nil {
+		return "", err
+	}
+
+	if sub == targetsSubRm {
+		if err := project.PreflightRemoveTargets(projectRoot, args); err != nil {
+			return "", mapProjectError(err)
+		}
+	}
+
+	return projectRoot, nil
 }

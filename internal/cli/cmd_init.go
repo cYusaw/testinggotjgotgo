@@ -64,6 +64,10 @@ func runInit(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
+	if err := project.PreflightInitProfiles(homeDir, parsed.StringSlices[flagProfile]); err != nil {
+		return mapProjectError(err)
+	}
+
 	res, err := executeInitWithLock(
 		ctx,
 		env,

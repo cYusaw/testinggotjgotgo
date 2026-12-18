@@ -385,6 +385,23 @@ func normalizeTargetList(raw []string) ([]string, error) {
 	return sortedUniqueStrings(out), nil
 }
 
+// PreflightInitProfiles performs a read-only check that every requested profile
+// exists in <homeDir>/config.json without creating homeDir or acquiring locks.
+func PreflightInitProfiles(homeDir string, profiles []string) error {
+	if len(profiles) == 0 {
+		return nil
+	}
+
+	cfg, err := schema.LoadConfig(filepath.Join(homeDir, "config.json"))
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	_, err = validateProfilesExist(profiles, cfg)
+
+	return err
+}
+
 // validateProfilesExist verifies that every requested profile exists in
 // cfg.Profiles, returning *UnknownProfileError with fuzzy suggestions on the
 // first missing profile.

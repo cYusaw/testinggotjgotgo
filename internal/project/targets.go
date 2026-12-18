@@ -37,6 +37,7 @@ type TargetsResult struct {
 	Actions             []SymlinkAction
 	Conflicts           []SymlinkConflict
 	MissingStore        []string
+	MissingStoreSources map[string]string
 	EmptyTargetsWarning bool
 	WorktreeWarning     string
 	InGit               bool
@@ -142,6 +143,12 @@ func AddTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, error)
 	res.Conflicts = linkRes.Conflicts
 	res.MissingStore = linkRes.MissingStore
 
+	for _, skill := range linkRes.MissingStore {
+		if entry, ok := m.Sources[skill]; ok && entry.Source != "" {
+			res.MissingStoreSources[skill] = entry.Source
+		}
+	}
+
 	if err := finalizeTargetMutation(
 		ctx,
 		opts,
@@ -154,6 +161,35 @@ func AddTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, error)
 	}
 
 	return res, nil
+}
+
+// PreflightRemoveTargets validates target paths and verifies at least one
+// matches ars.json without creating homeDir or acquiring locks.
+func PreflightRemoveTargets(projectRoot string, rawTargets []string) error {
+	normalized, err := normalizeTargetList(rawTargets)
+	if err != nil {
+		return err
+	}
+
+	m, err := schema.LoadManifest(filepath.Join(projectRoot, ManifestFilename))
+	if err != nil {
+		return fmt.Errorf("load manifest: %w", err)
+	}
+
+	matched, unknown := partitionConfiguredTargets(m.Targets, normalized)
+	if len(matched) == 0 {
+		var suggestions []string
+		if len(unknown) > 0 {
+			suggestions = naming.Suggest(unknown[0], m.Targets, 3)
+		}
+
+		return &UnknownTargetsError{
+			Unknown:     unknown,
+			Suggestions: suggestions,
+		}
+	}
+
+	return nil
 }
 
 // RemoveTargets removes matched targets from ars.json, unlinks their managed
@@ -273,12 +309,13 @@ func newTargetsResult(added, removed, unknown []string) TargetsResult {
 	}
 
 	return TargetsResult{
-		Added:          added,
-		Removed:        removed,
-		UnknownTargets: unknown,
-		Actions:        []SymlinkAction{},
-		Conflicts:      []SymlinkConflict{},
-		MissingStore:   []string{},
+		Added:               added,
+		Removed:             removed,
+		UnknownTargets:      unknown,
+		Actions:             []SymlinkAction{},
+		Conflicts:           []SymlinkConflict{},
+		MissingStore:        []string{},
+		MissingStoreSources: map[string]string{},
 	}
 }
 

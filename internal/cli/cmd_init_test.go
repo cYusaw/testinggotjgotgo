@@ -246,6 +246,7 @@ func TestInit_InvalidDirAndEmptyFlagsExit2WithoutMutatingHome(t *testing.T) {
 		{name: "empty ignore", args: []string{"-C", projDir, testCmdInit, "--ignore", ""}},
 		{name: "empty targets", args: []string{"-C", projDir, testCmdInit, "--targets", ""}},
 		{name: "empty cwd with dir", args: []string{"-C", "", testCmdInit, testDirArg, projDir}},
+		{name: "unknown profile", args: []string{testCmdInit, testDirArg, projDir, "-p", "nonexistent"}},
 	}
 
 	for _, tt := range cases {

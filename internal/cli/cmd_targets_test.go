@@ -241,3 +241,83 @@ func TestTargets_EmptyListAndUsageErrors(t *testing.T) {
 		t.Fatalf("targets add missing args exit = %d, want 2", code)
 	}
 }
+
+func TestTargets_UnknownRmDoesNotCreateHome(t *testing.T) {
+	t.Parallel()
+
+	projDir := t.TempDir()
+
+	manifest := `{"schemaVersion":1,"targets":[".agents/skills"],"profiles":[],"enabled":[],"disabled":[],"sources":{},"profileSnapshots":{}}` + "\n"
+	if err := os.WriteFile(filepath.Join(projDir, "ars.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write ars.json: %v", err)
+	}
+
+	freshHome := filepath.Join(t.TempDir(), "ars-home-uncreated")
+
+	code, _, stderr := runTestCLI(
+		t,
+		[]string{testHomeArg, freshHome, "-C", projDir, testCmdTargets, "rm", ".nonexistent/skills"},
+		"",
+	)
+	if code != ExitUsage || !strings.Contains(stderr, "not configured") {
+		t.Fatalf("unknown targets rm = (code=%d, stderr=%q), want exit 2", code, stderr)
+	}
+
+	if _, err := os.Lstat(freshHome); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected %s not to be created on unknown targets rm, err=%v", freshHome, err)
+	}
+}
+
+func TestTargets_AddReportsMissingStoreSkillsExit3(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	manifest := `{
+  "schemaVersion": 1,
+  "targets": [".agents/skills"],
+  "profiles": [],
+  "enabled": ["ghost-sourced", "ghost-plain"],
+  "disabled": [],
+  "sources": {"ghost-sourced": {"source": "https://github.com/acme/skills.git"}},
+  "profileSnapshots": {}
+}
+`
+	if err := os.WriteFile(filepath.Join(projDir, "ars.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write ars.json: %v", err)
+	}
+
+	// Human mode: exits 3 and reports both missing skills with appropriate hints.
+	code, _, stderr := runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubAdd, ".extra/skills"},
+		"",
+	)
+	if code != ExitFindings {
+		t.Fatalf("targets add missing store exit = %d, want 3 (stderr=%q)", code, stderr)
+	}
+
+	if !strings.Contains(stderr, "ars sync --fetch") || !strings.Contains(stderr, "ars add <source>") {
+		t.Fatalf("targets add missing store stderr = %q, want sync/add hints", stderr)
+	}
+
+	// JSON mode: exits 3 and populates envelope.Errors.
+	code, stdout, stderr := runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubAdd, ".extra2/skills", testJSONArg},
+		"",
+	)
+	if code != ExitFindings {
+		t.Fatalf("targets add --json missing store exit = %d, want 3 (out=%q err=%q)", code, stdout, stderr)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal targets add json: %v (raw=%q)", err, stdout)
+	}
+
+	if len(env.Errors) != 2 {
+		t.Fatalf("expected 2 missing-store errors in JSON envelope, got %v", env.Errors)
+	}
+}

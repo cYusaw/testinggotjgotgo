@@ -30,6 +30,7 @@ const cmdVersionName = "version"
 // commandSpec registers a top-level subcommand, its help metadata, and handler.
 type commandSpec struct {
 	name    string
+	aliases []string
 	summary string
 	usage   string
 	flags   []FlagDef
@@ -120,9 +121,11 @@ func resolveTTY(stream any, override *bool) bool {
 // defaultRegistry builds the built-in top-level command table.
 func defaultRegistry() map[string]commandSpec {
 	return map[string]commandSpec{
-		"budget": budgetCommandSpec(),
-		"config": configCommandSpec(),
-		"lint":   lintCommandSpec(),
+		"budget":  budgetCommandSpec(),
+		"config":  configCommandSpec(),
+		"init":    initCommandSpec(),
+		"lint":    lintCommandSpec(),
+		"targets": targetsCommandSpec(),
 		cmdHelpName: {
 			name:    cmdHelpName,
 			summary: "Show help for ars or a specific command",
@@ -146,7 +149,7 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 		return dispatchNoCommand(ctx, env, args)
 	}
 
-	spec, ok := env.registry[cmdName]
+	spec, ok := lookupCommand(env.registry, cmdName)
 	if !ok {
 		// Validate leading flags before reporting an unknown command so
 		// "ars --bad foo" surfaces the invalid flag rather than treating "foo"
@@ -451,7 +454,7 @@ func runHelp(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 
 	target := parsed.Positionals[0]
 
-	spec, ok := env.registry[target]
+	spec, ok := lookupCommand(env.registry, target)
 	if !ok {
 		return &UsageError{
 			Message:     fmt.Sprintf("unknown command %q", target),
@@ -547,4 +550,19 @@ func formatFlagSpec(def FlagDef) string {
 	}
 
 	return "    --" + def.Long
+}
+
+// lookupCommand finds a commandSpec by canonical name or registered alias.
+func lookupCommand(registry map[string]commandSpec, name string) (commandSpec, bool) {
+	if spec, ok := registry[name]; ok {
+		return spec, true
+	}
+
+	for _, spec := range registry {
+		if slices.Contains(spec.aliases, name) {
+			return spec, true
+		}
+	}
+
+	return commandSpec{}, false
 }

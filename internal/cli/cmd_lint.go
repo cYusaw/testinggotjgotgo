@@ -7,6 +7,7 @@ package cli
 import (
 	"ars/internal/lint"
 	"ars/internal/naming"
+	"ars/internal/project"
 	"ars/internal/schema"
 	"context"
 	"errors"
@@ -64,7 +65,7 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	targetSkills, emptyStdin, err := resolveLintTargetSkills(env, allFlag, parsed.Positionals, knownSkills)
+	targetSkills, sources, emptyStdin, err := resolveLintTargetSkills(env, cfg, allFlag, parsed.Positionals, knownSkills)
 	if err != nil {
 		return err
 	}
@@ -87,6 +88,7 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		Skills:   targetSkills,
 		Config:   cfg,
 		LockFile: lockFile,
+		Sources:  sources,
 		Rules:    rules,
 		Ignore:   ignore,
 		Fix:      fixFlag,
@@ -125,41 +127,67 @@ func validateLintFlags(rules, ignore []string, allFlag bool, positionals []strin
 		}
 	}
 
-	if !allFlag && len(positionals) == 0 {
-		return &UsageError{
-			Message: "no skills specified and no initialized project found",
-			Hint:    "Specify skill names, --all, or run inside an initialized project.",
-		}
-	}
-
 	return nil
 }
 
-// resolveLintTargetSkills determines which skills to lint, validating explicit
-// skill names against knownSkills with fuzzy suggestions.
+// resolveLintTargetSkills determines which skills to lint (falling back to the
+// current project's active skills when neither --all nor explicit skills are
+// provided) and returns any manifest sources for missing-from-store hints.
 func resolveLintTargetSkills(
 	env *runEnv,
+	cfg *schema.Config,
 	allFlag bool,
 	positionals, knownSkills []string,
-) ([]string, bool, error) {
+) ([]string, map[string]schema.SourceEntry, bool, error) {
 	if allFlag {
-		return knownSkills, false, nil
+		return knownSkills, nil, false, nil
+	}
+
+	if len(positionals) == 0 {
+		active, sources, err := resolveCurrentProjectSkills(env, cfg)
+		if err != nil {
+			return nil, nil, false, err
+		}
+
+		return active, sources, false, nil
 	}
 
 	names, err := ReadSkillNamesFromStdin(env.stdin, env.stdinIsTTY, positionals)
 	if err != nil {
 		if errors.Is(err, ErrEmptyStdinSelection) {
-			return nil, true, nil
+			return nil, nil, true, nil
 		}
 
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
 	if err := validateKnownSkills(names, knownSkills); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
-	return names, false, nil
+	return names, nil, false, nil
+}
+
+// resolveCurrentProjectSkills locates the enclosing ars.json and returns its
+// resolved active skills and source map.
+func resolveCurrentProjectSkills(env *runEnv, cfg *schema.Config) ([]string, map[string]schema.SourceEntry, error) {
+	projectRoot, err := findProjectRootForCLI(env.global)
+	if err != nil {
+		if usageErr, ok := errors.AsType[*UsageError](err); ok && usageErr.Hint == "Run 'ars init'" {
+			usageErr.Hint = "Run 'ars init'. Specify skill names, --all, or run inside an initialized project."
+		}
+
+		return nil, nil, err
+	}
+
+	m, err := schema.LoadManifest(filepath.Join(projectRoot, project.ManifestFilename))
+	if err != nil {
+		return nil, nil, &RuntimeError{Message: err.Error(), Err: err}
+	}
+
+	res := project.ResolveActive(m, cfg)
+
+	return res.Active, m.Sources, nil
 }
 
 // loadLibraryStateForCLI loads config.json, lock.json, and discovers all known

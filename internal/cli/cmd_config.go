@@ -65,8 +65,11 @@ func configCommandSpec() commandSpec {
 	return commandSpec{
 		name:    "config",
 		summary: "Inspect or modify ars configuration",
-		usage:   "ars config [list|get <key>|set <key> <value>|add <key> <value...>|rm <key> <value...>|unset <key>|path]",
-		run:     runConfig,
+		usage:   "ars config [--project] [list|get <key>|set <key> <value>|add <key> <value...>|rm <key> <value...>|unset <key>|path]",
+		flags: []FlagDef{
+			{Long: flagProject, Kind: FlagBool, Usage: "Operate on project-scoped ars.json ignoreMode"},
+		},
+		run: runConfig,
 	}
 }
 
@@ -111,6 +114,10 @@ func runConfig(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	homeDir, err := resolveHomeDir(env.global)
 	if err != nil {
 		return err
+	}
+
+	if parsed.Bools[flagProject] {
+		return runConfigProject(ctx, env, homeDir, sub, args)
 	}
 
 	switch sub {
@@ -545,7 +552,7 @@ func writeConfigMutationOutput(
 
 	prefix := ""
 	if env.global.DryRun {
-		prefix = "[dry-run] "
+		prefix = dryRunPrefix
 	}
 
 	if _, err := fmt.Fprintf(env.stdout, "%s%s\n", prefix, summary); err != nil {

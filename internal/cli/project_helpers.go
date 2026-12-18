@@ -1,0 +1,177 @@
+// File project_helpers.go provides shared working-directory, project-root
+// discovery, project-error mapping, and action-envelope helpers for project
+// commands.
+
+package cli
+
+import (
+	"ars/internal/project"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const dryRunPrefix = "[dry-run] "
+
+// resolveWorkDir returns the effective working directory from --cwd/-C or
+// os.Getwd(), verifying that an explicit --cwd points to an existing directory.
+func resolveWorkDir(global GlobalOptions) (string, error) {
+	if global.Cwd == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", &RuntimeError{
+				Message: fmt.Sprintf("get working directory: %v", err),
+				Err:     err,
+			}
+		}
+
+		return wd, nil
+	}
+
+	abs, err := filepath.Abs(global.Cwd)
+	if err != nil {
+		return "", &RuntimeError{
+			Message: fmt.Sprintf("resolve --cwd %q: %v", global.Cwd, err),
+			Err:     err,
+		}
+	}
+
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", &UsageError{
+			Message: fmt.Sprintf("invalid --cwd directory %q: %v", global.Cwd, err),
+		}
+	}
+
+	if !info.IsDir() {
+		return "", &UsageError{
+			Message: fmt.Sprintf("--cwd path %q is not a directory", global.Cwd),
+		}
+	}
+
+	return abs, nil
+}
+
+// findProjectRootForCLI locates the nearest enclosing ars.json starting from
+// resolveWorkDir(global), mapping ErrNotInProject to ExitUsage with the
+// standard "Run 'ars init'" hint.
+func findProjectRootForCLI(global GlobalOptions) (string, error) {
+	workDir, err := resolveWorkDir(global)
+	if err != nil {
+		return "", err
+	}
+
+	root, err := project.FindProjectRoot(workDir)
+	if err != nil {
+		if errors.Is(err, project.ErrNotInProject) {
+			return "", &UsageError{
+				Message: "not inside an initialized ars project",
+				Hint:    "Run 'ars init'",
+			}
+		}
+
+		return "", &RuntimeError{
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+
+	return root, nil
+}
+
+// mapProjectError translates internal/project domain errors into CLI UsageError
+// or RuntimeError values.
+func mapProjectError(err error) error {
+	if errors.Is(err, project.ErrNotInProject) {
+		return &UsageError{
+			Message: "not inside an initialized ars project",
+			Hint:    "Run 'ars init'",
+		}
+	}
+
+	if profErr, ok := errors.AsType[*project.UnknownProfileError](err); ok {
+		return &UsageError{
+			Message:     profErr.Error(),
+			Suggestions: profErr.Suggestions,
+		}
+	}
+
+	if targetErr, ok := errors.AsType[*project.InvalidTargetError](err); ok {
+		return &UsageError{
+			Message: targetErr.Error(),
+		}
+	}
+
+	if unkErr, ok := errors.AsType[*project.UnknownTargetsError](err); ok {
+		return &UsageError{
+			Message:     unkErr.Error(),
+			Suggestions: unkErr.Suggestions,
+		}
+	}
+
+	return &RuntimeError{
+		Message: err.Error(),
+		Err:     err,
+	}
+}
+
+// toActionItems converts project.SymlinkAction records into JSON envelope
+// ActionItems.
+func toActionItems(actions []project.SymlinkAction) []ActionItem {
+	out := make([]ActionItem, 0, len(actions))
+	for _, a := range actions {
+		out = append(out, ActionItem{
+			Kind:   a.Kind,
+			Target: a.Target,
+			Detail: a.Detail,
+		})
+	}
+
+	return out
+}
+
+// emitWorktreeWarning prints a linked-worktree exclude warning to stderr unless
+// suppressed by --quiet or --json.
+func emitWorktreeWarning(env *runEnv, warning string) {
+	if warning == "" || env.global.Quiet || env.global.JSON {
+		return
+	}
+
+	_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", warning)
+}
+
+// emitVerboseSymlinkActions logs each project mutation (or dry-run plan) to
+// stderr when --verbose is active.
+func emitVerboseSymlinkActions(env *runEnv, actions []project.SymlinkAction) {
+	if !env.global.Verbose {
+		return
+	}
+
+	prefix := "verbose: "
+	if env.global.DryRun {
+		prefix = "verbose: [dry-run] "
+	}
+
+	for _, a := range actions {
+		_, _ = fmt.Fprintf(env.stderr, "%s%s\n", prefix, a.Detail)
+	}
+}
+
+// splitCommaFlags splits repeatable string-slice flags that may also contain
+// comma-separated items.
+func splitCommaFlags(values []string) []string {
+	var out []string
+
+	for _, raw := range values {
+		for part := range strings.SplitSeq(raw, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+
+	return out
+}

@@ -62,7 +62,7 @@ func runBudget(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	targetSkills, emptyStdin, err := resolveBudgetTargetSkills(env, cfg, allFlag, profiles, parsed.Positionals, knownSkills)
+	targetSkills, sources, emptyStdin, err := resolveBudgetTargetSkills(env, cfg, allFlag, profiles, parsed.Positionals, knownSkills)
 	if err != nil {
 		return err
 	}
@@ -86,6 +86,7 @@ func runBudget(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 		HomeDir:           homeDir,
 		Skills:            targetSkills,
 		Config:            cfg,
+		Sources:           sources,
 		IncludeReferences: includeRefs,
 		MaxOverride:       maxOverride,
 	})
@@ -130,59 +131,62 @@ func validateBudgetFlags(allFlag bool, profiles, positionals []string, maxOverri
 		}
 	}
 
-	if !allFlag && len(profiles) == 0 && len(positionals) == 0 {
-		return &UsageError{
-			Message: "no skills or profiles specified and no initialized project found",
-			Hint:    "Specify skill names, --profile, --all, or run inside an initialized project.",
-		}
-	}
-
 	return nil
 }
 
 // resolveBudgetTargetSkills resolves the union of skills from --all,
-// --profile, and explicit skill arguments (or "-" stdin).
+// --profile, explicit skill arguments (or "-" stdin), or the current project's
+// active skills when no explicit selector is given.
 func resolveBudgetTargetSkills(
 	env *runEnv,
 	cfg *schema.Config,
 	allFlag bool,
 	profiles, positionals, knownSkills []string,
-) ([]string, bool, error) {
+) ([]string, map[string]schema.SourceEntry, bool, error) {
 	if allFlag {
-		return knownSkills, false, nil
+		return knownSkills, nil, false, nil
+	}
+
+	if len(profiles) == 0 && len(positionals) == 0 {
+		active, sources, err := resolveCurrentProjectSkills(env, cfg)
+		if err != nil {
+			return nil, nil, false, err
+		}
+
+		return active, sources, false, nil
 	}
 
 	profileSkills, err := resolveProfileSkills(cfg, profiles)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
 	if len(positionals) == 0 {
-		return profileSkills, false, nil
+		return profileSkills, nil, false, nil
 	}
 
 	explicit, err := ReadSkillNamesFromStdin(env.stdin, env.stdinIsTTY, positionals)
 	if err != nil {
 		if errors.Is(err, ErrEmptyStdinSelection) {
 			if len(profiles) == 0 {
-				return nil, true, nil
+				return nil, nil, true, nil
 			}
 
-			return profileSkills, false, nil
+			return profileSkills, nil, false, nil
 		}
 
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
 	if err := validateKnownSkills(explicit, knownSkills); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
 	combined := make([]string, 0, len(profileSkills)+len(explicit))
 	combined = append(combined, profileSkills...)
 	combined = append(combined, explicit...)
 
-	return combined, false, nil
+	return combined, nil, false, nil
 }
 
 // resolveProfileSkills validates each requested profile name against

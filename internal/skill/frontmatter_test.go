@@ -719,3 +719,29 @@ func TestParseSkillMDCommentTerminatesPlainAndBlockLeadingBlanks(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSkillMDDoubleQuotedEscapedNewlineFollowedByBlanks(t *testing.T) {
+	t.Parallel()
+
+	oneBlank := "---\nname: demo\ndescription: \"a\\\n\n  b\"\n---\n"
+
+	got1, err := ParseSkillMD([]byte(oneBlank))
+	if err != nil {
+		t.Fatalf("ParseSkillMD(oneBlank) error = %v", err)
+	}
+
+	if got1.Description != "a\nb" {
+		t.Errorf("oneBlank Description = %q, want %q", got1.Description, "a\nb")
+	}
+
+	twoBlanks := "---\nname: demo\ndescription: \"a\\\n\n\n  b\"\n---\n"
+
+	got2, err := ParseSkillMD([]byte(twoBlanks))
+	if err != nil {
+		t.Fatalf("ParseSkillMD(twoBlanks) error = %v", err)
+	}
+
+	if got2.Description != "a\n\nb" {
+		t.Errorf("twoBlanks Description = %q, want %q", got2.Description, "a\n\nb")
+	}
+}

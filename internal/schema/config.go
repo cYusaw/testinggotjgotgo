@@ -70,9 +70,7 @@ type Config struct {
 	Lint           *LintConfig
 	Profiles       map[string][]string
 
-	// extra preserves unknown top-level keys; hasMigration/migratedFrom record
-	// a load-time schemaVersion < CurrentSchemaVersion so SaveConfig backs up
-	// the pre-migration file before rewriting.
+	// extra preserves unknown top-level keys.
 	extra map[string]jsontext.Value
 }
 

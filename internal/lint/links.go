@@ -107,59 +107,21 @@ func hasPercentDecodedEscape(cleanTarget string) bool {
 	return path.IsAbs(unescaped) || hasParentEscape(unescaped)
 }
 
-// statRelativePath verifies every intermediate directory traversed before ".."
-// segments on disk before cleaning and stat-ing the final relative target in
-// root, preventing lexical path.Clean from hiding broken "nonexistent/.." or
-// "file/../file" paths.
+// statRelativePath stats slashPath directly through root without lexical
+// path.Clean so OS-level resolution catches trailing slashes on regular files,
+// missing intermediate directories before "..", and in-tree directory symlinks
+// followed by "..". Returns the cleaned display path alongside any stat error.
 func statRelativePath(root *os.Root, slashPath string) (string, error) {
-	if err := verifyIntermediateParents(root, slashPath); err != nil {
-		return path.Clean(slashPath), err
-	}
-
 	rel := path.Clean(slashPath)
-	if rel == "." || rel == "" {
+	if slashPath == "" {
 		return rel, nil
 	}
 
-	if _, err := root.Stat(rel); err != nil {
+	if _, err := root.Stat(slashPath); err != nil {
 		return rel, err
 	}
 
 	return rel, nil
-}
-
-// verifyIntermediateParents checks that every directory prefix popped by a ".."
-// segment actually exists as a directory inside root.
-func verifyIntermediateParents(root *os.Root, slashPath string) error {
-	var stack []string
-
-	for seg := range strings.SplitSeq(slashPath, "/") {
-		switch seg {
-		case "", ".":
-			continue
-		case "..":
-			if len(stack) == 0 {
-				return os.ErrNotExist
-			}
-
-			prefix := strings.Join(stack, "/")
-
-			info, err := root.Stat(prefix)
-			if err != nil {
-				return err
-			}
-
-			if !info.IsDir() {
-				return os.ErrNotExist
-			}
-
-			stack = stack[:len(stack)-1]
-		default:
-			stack = append(stack, seg)
-		}
-	}
-
-	return nil
 }
 
 // inaccessibleLinkFinding constructs a broken-link finding for targets that
@@ -222,8 +184,7 @@ func verifyPercentDecodedLink(skillName string, root *os.Root, link markdownLink
 // 1-indexed line numbers.
 func extractRelativeLinks(body string, startLine int) []markdownLink {
 	unfenced := blankFencedCodeBlocks(body)
-	noCode := stripInlineCodeSpans(unfenced)
-	cleaned := stripHTMLComments(noCode)
+	cleaned := stripInlineCodeAndHTMLComments(unfenced)
 
 	var links []markdownLink
 
@@ -250,51 +211,6 @@ func extractRelativeLinks(body string, startLine int) []markdownLink {
 	}
 
 	return links
-}
-
-// stripHTMLComments replaces HTML comments ("<!-- ... -->") with spaces while
-// preserving newline bytes so extracted link line numbers stay accurate.
-func stripHTMLComments(s string) string {
-	if !strings.Contains(s, "<!--") {
-		return s
-	}
-
-	var b strings.Builder
-	b.Grow(len(s))
-
-	i := 0
-	for i < len(s) {
-		openIdx := strings.Index(s[i:], "<!--")
-		if openIdx < 0 {
-			b.WriteString(s[i:])
-
-			break
-		}
-
-		b.WriteString(s[i : i+openIdx])
-
-		commentStart := i + openIdx + len("<!--")
-		closeRel := strings.Index(s[commentStart:], "-->")
-
-		var commentEnd int
-		if closeRel < 0 {
-			commentEnd = len(s)
-		} else {
-			commentEnd = commentStart + closeRel + len("-->")
-		}
-
-		for j := i + openIdx; j < commentEnd; j++ {
-			if s[j] == '\n' {
-				b.WriteByte('\n')
-			} else {
-				b.WriteByte(' ')
-			}
-		}
-
-		i = commentEnd
-	}
-
-	return b.String()
 }
 
 // blankFencedCodeBlocks replaces fenced code blocks and their delimiter lines
@@ -385,11 +301,13 @@ func isClosingFence(line string, ch byte, count int) bool {
 	return strings.TrimSpace(rest) == "" && strings.Repeat(string(ch), count) == trimmed[:count]
 }
 
-// stripInlineCodeSpans replaces CommonMark inline backtick code spans
-// (including spans crossing lines) with spaces while preserving newlines so
-// line numbers stay exact. Backslash-escaped backticks are left literal.
-func stripInlineCodeSpans(text string) string {
-	if !strings.ContainsRune(text, '`') {
+// stripInlineCodeAndHTMLComments replaces CommonMark inline backtick code spans
+// and HTML comments ("<!-- ... -->", including self-closing "<!-->" / "<!--->")
+// in a single left-to-right pass while preserving newlines so line numbers stay
+// exact. Single-pass scanning ensures backticks inside HTML comments do not
+// swallow links and "<!--" inside inline code spans stays literal.
+func stripInlineCodeAndHTMLComments(text string) string {
+	if !strings.ContainsRune(text, '`') && !strings.Contains(text, "<!--") {
 		return text
 	}
 
@@ -398,6 +316,14 @@ func stripInlineCodeSpans(text string) string {
 
 	i := 0
 	for i < len(text) {
+		if text[i] == '<' && strings.HasPrefix(text[i:], "<!--") {
+			end := htmlCommentEnd(text, i)
+			writeBlankPreservingNewlines(&b, text[i:end])
+			i = end
+
+			continue
+		}
+
 		if text[i] != '`' || isBackslashEscaped(text, i) {
 			b.WriteByte(text[i])
 			i++
@@ -423,6 +349,26 @@ func stripInlineCodeSpans(text string) string {
 	}
 
 	return b.String()
+}
+
+// htmlCommentEnd returns the exclusive end byte offset of the HTML comment
+// starting with "<!--" at text[start:], supporting CommonMark/HTML5 abrupt
+// closing forms "<!-->" and "<!--->" as well as standard "<!-- ... -->".
+func htmlCommentEnd(text string, start int) int {
+	afterOpen := start + len("<!--")
+	if afterOpen < len(text) && text[afterOpen] == '>' {
+		return afterOpen + 1
+	}
+
+	if afterOpen+1 < len(text) && text[afterOpen] == '-' && text[afterOpen+1] == '>' {
+		return afterOpen + 2
+	}
+
+	if closeRel := strings.Index(text[afterOpen:], "-->"); closeRel >= 0 {
+		return afterOpen + closeRel + len("-->")
+	}
+
+	return len(text)
 }
 
 // writeBlankPreservingNewlines writes spaces for a stripped span while keeping

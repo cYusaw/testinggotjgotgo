@@ -1022,13 +1022,19 @@ func scanMultilineDoubleQuoted(lines []sourceLine, idx int, rawVal string, paren
 
 		var blankRun int
 
-		curIdx, blankRun, err = nextQuotedContinuationLine(lines, curIdx, startLineNum, parentIndent, escapedNL, "double")
+		curIdx, blankRun, err = nextQuotedContinuationLine(lines, curIdx, startLineNum, parentIndent, "double")
 		if err != nil {
 			return "", 0, err
 		}
 
 		if !escapedNL {
 			appendFoldedLineBreak(&b, blankRun)
+		} else {
+			// Under YAML 1.2, a trailing backslash escapes only the immediate
+			// line break; any subsequent blank lines still emit newlines.
+			for range blankRun {
+				b.WriteByte('\n')
+			}
 		}
 
 		cur := lines[curIdx]
@@ -1120,7 +1126,7 @@ func parseMultilineSingleQuoted(lines []sourceLine, idx int, rawVal string, pare
 
 		var blankRun int
 
-		curIdx, blankRun, err = nextQuotedContinuationLine(lines, curIdx, startLineNum, parentIndent, false, "single")
+		curIdx, blankRun, err = nextQuotedContinuationLine(lines, curIdx, startLineNum, parentIndent, "single")
 		if err != nil {
 			return "", 0, err
 		}
@@ -1179,7 +1185,6 @@ func scanSingleQuotedLine(b *strings.Builder, text string, lineNum int) (bool, e
 func nextQuotedContinuationLine(
 	lines []sourceLine,
 	curIdx, startLineNum, parentIndent int,
-	escapedNL bool,
 	kind string,
 ) (int, int, error) {
 	nextIdx := curIdx + 1
@@ -1188,14 +1193,7 @@ func nextQuotedContinuationLine(
 	for nextIdx < len(lines) {
 		cur := lines[nextIdx]
 		if strings.TrimSpace(cur.text) == "" {
-			if escapedNL {
-				// Escaped newline consumes only the immediate line break;
-				// subsequent empty lines fold normally if needed.
-				escapedNL = false
-			} else {
-				blankRun++
-			}
-
+			blankRun++
 			nextIdx++
 
 			continue

@@ -254,3 +254,46 @@ func TestCheckBrokenLinksSegmentDotDotAndPercentSymlinkEscape(t *testing.T) {
 		t.Errorf("nested link finding message = %q, want nested-missing.md", findings[5].Message)
 	}
 }
+
+func TestCheckBrokenLinksTrailingSlashSymlinkDotDotAndHTMLComments(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: demo\ndescription: test\n---\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, "a", "b"), 0o700); err != nil {
+		t.Fatalf("mkdir a/b: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "a", "only-in-a.md"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write only-in-a.md: %v", err)
+	}
+
+	if err := os.Symlink(filepath.Join("a", "b"), filepath.Join(dir, "link")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	body := []byte(
+		"<!-->\n" +
+			"[after-short-comment](missing1.md)\n" +
+			"<!--->\n" +
+			"[after-short-comment-2](missing2.md)\n" +
+			"<!-- ` --> [between-backtick-comments](missing3.md) <!-- ` -->\n" +
+			"`<!--` [after-code-comment](missing4.md)\n" +
+			"[trailing-slash-file](SKILL.md/)\n" +
+			"[trailing-dot-file](SKILL.md/.)\n" +
+			"[symlink-dotdot-missing](link/../SKILL.md)\n" +
+			"[symlink-dotdot-valid](link/../only-in-a.md)\n",
+	)
+
+	findings, err := checkBrokenLinks("demo", dir, body, 5)
+	if err != nil {
+		t.Fatalf("checkBrokenLinks() error = %v", err)
+	}
+
+	if len(findings) != 7 {
+		t.Fatalf("expected 7 broken-link findings, got %d: %+v", len(findings), findings)
+	}
+}

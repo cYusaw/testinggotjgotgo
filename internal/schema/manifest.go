@@ -768,8 +768,8 @@ func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 	return obj, nil
 }
 
-// encodeManifestSources normalizes and encodes every entry in sources in sorted
-// skill-name order.
+// encodeManifestSlices validates and encodes the targets, profiles, enabled,
+// and disabled slices of m into obj.
 func encodeManifestSlices(obj map[string]jsontext.Value, m *Manifest) error {
 	normTargets, err := validateTargetPaths(m.Targets)
 	if err != nil {
@@ -810,6 +810,8 @@ func encodeManifestSlices(obj map[string]jsontext.Value, m *Manifest) error {
 	return nil
 }
 
+// validateIdentifierSlice validates every identifier in items and returns a
+// sorted, deduplicated copy.
 func validateIdentifierSlice(field string, items []string, validate func(string) error) ([]string, error) {
 	for _, item := range items {
 		if err := validate(item); err != nil {
@@ -820,6 +822,8 @@ func validateIdentifierSlice(field string, items []string, validate func(string)
 	return normalizeSortedUnique(items), nil
 }
 
+// encodeManifestSources normalizes and encodes every entry in sources in sorted
+// skill-name order.
 func encodeManifestSources(sources map[string]SourceEntry) (map[string]map[string]jsontext.Value, error) {
 	sourcesMap := make(map[string]map[string]jsontext.Value, len(sources))
 	for _, skill := range sortedMapKeys(sources) {

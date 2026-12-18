@@ -243,11 +243,13 @@ func UpdateProfileSnapshots(m *schema.Manifest, cfg *schema.Config) {
 // following the precedence: ars.json ignoreMode -> config.json ignoreMode ->
 // built-in default ("exclude").
 func ResolveIgnoreMode(m *schema.Manifest, cfg *schema.Config) (string, schema.ConfigValueSource) {
-	if m != nil && m.IgnoreMode != nil && *m.IgnoreMode != "" {
+	hasProjectMode := m != nil && m.IgnoreMode != nil && *m.IgnoreMode != ""
+	if hasProjectMode {
 		return *m.IgnoreMode, schema.SourceProject
 	}
 
-	if cfg != nil && cfg.IgnoreMode != nil && *cfg.IgnoreMode != "" {
+	hasConfigMode := cfg != nil && cfg.IgnoreMode != nil && *cfg.IgnoreMode != ""
+	if hasConfigMode {
 		return *cfg.IgnoreMode, schema.SourceConfig
 	}
 

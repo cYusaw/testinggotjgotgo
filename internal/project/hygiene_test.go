@@ -417,3 +417,51 @@ func TestHygiene_UnsupportedModeAndDirectoryGitignore(t *testing.T) {
 		}
 	})
 }
+
+func TestHygiene_NoTrailingNewlineAndNestedStartMarker(t *testing.T) {
+	t.Parallel()
+
+	t.Run("appends managed block cleanly when existing file lacks trailing newline", func(t *testing.T) {
+		t.Parallel()
+
+		projDir := t.TempDir()
+		giPath := filepath.Join(projDir, gitignoreFilename)
+		mustWriteFile(t, giPath, "dist/")
+
+		if _, err := RefreshGitHygiene(
+			t.Context(),
+			projDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeGitignore,
+			false,
+		); err != nil {
+			t.Fatalf("RefreshGitHygiene(no trailing newline): %v", err)
+		}
+
+		got := mustReadFile(t, giPath)
+		if !strings.HasPrefix(got, "dist/\n\n# >>> ars managed (root: .) >>>\n") {
+			t.Fatalf("unexpected .gitignore content:\n%q", got)
+		}
+	})
+
+	t.Run("nested start marker without closing end marker returns ErrCorruptIgnoreBlock", func(t *testing.T) {
+		t.Parallel()
+
+		projDir := t.TempDir()
+		giPath := filepath.Join(projDir, gitignoreFilename)
+		nested := "# >>> ars managed (root: .) >>>\n# >>> ars managed (root: .) >>>\n# <<< ars managed (root: .) <<<\n"
+		mustWriteFile(t, giPath, nested)
+
+		if _, err := RefreshGitHygiene(
+			t.Context(),
+			projDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeGitignore,
+			false,
+		); !errors.Is(err, ErrCorruptIgnoreBlock) {
+			t.Fatalf("RefreshGitHygiene(nested start) err = %v, want ErrCorruptIgnoreBlock", err)
+		}
+	})
+}

@@ -250,7 +250,12 @@ func ensureSingleSymlink(
 	case fsx.EntryMissing:
 		if !dryRun {
 			if err := os.Symlink(wantDest, linkPath); err != nil {
-				return fmt.Errorf("create symlink %s -> %s: %w", linkPath, wantDest, err)
+				return fmt.Errorf(
+					"create symlink %s -> %s: %w",
+					linkPath,
+					wantDest,
+					err,
+				)
 			}
 		}
 
@@ -260,7 +265,12 @@ func ensureSingleSymlink(
 			Skill:    skill,
 			LinkPath: linkPath,
 			DestPath: wantDest,
-			Detail:   fmt.Sprintf("linked %s/%s -> %s", target, skill, wantDest),
+			Detail: fmt.Sprintf(
+				"linked %s/%s -> %s",
+				target,
+				skill,
+				wantDest,
+			),
 		})
 
 		return nil
@@ -336,7 +346,12 @@ func repairManagedSymlink(
 		Skill:    skill,
 		LinkPath: linkPath,
 		DestPath: wantDest,
-		Detail:   fmt.Sprintf("repaired %s/%s -> %s", target, skill, wantDest),
+		Detail: fmt.Sprintf(
+			"repaired %s/%s -> %s",
+			target,
+			skill,
+			wantDest,
+		),
 	})
 
 	return nil

@@ -87,7 +87,8 @@ func RefreshGitHygiene(
 		ExcludeSkippedNoGit: effectiveMode == schema.IgnoreModeExclude && !plan.inGit,
 	}
 
-	if plan.writeExclude && plan.inGit && plan.isLinkedWorktree {
+	warnLinkedWorktree := plan.writeExclude && plan.inGit && plan.isLinkedWorktree
+	if warnLinkedWorktree {
 		res.WorktreeWarning = worktreeHintText
 	}
 
@@ -233,7 +234,9 @@ func computeRelRoot(projectRoot, repoRoot string) string {
 	}
 
 	rel, err := filepath.Rel(canonRepo, canonProject)
-	if err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
+
+	isRootOrOutside := err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..")
+	if isRootOrOutside {
 		return "."
 	}
 
@@ -438,23 +441,22 @@ func splitRawLines(content string) []rawLine {
 
 	rest := content
 	for rest != "" {
-		idx := strings.IndexByte(rest, '\n')
-		if idx < 0 {
-			lines = append(lines, rawLine{text: rest, eol: ""})
+		segment, after, found := strings.Cut(rest, "\n")
+		if !found {
+			lines = append(lines, rawLine{text: segment, eol: ""})
 
 			break
 		}
 
-		segment := rest[:idx]
 		eol := "\n"
 
-		if strings.HasSuffix(segment, "\r") {
-			segment = segment[:len(segment)-1]
+		if trimmed, hadCR := strings.CutSuffix(segment, "\r"); hadCR {
+			segment = trimmed
 			eol = "\r\n"
 		}
 
 		lines = append(lines, rawLine{text: segment, eol: eol})
-		rest = rest[idx+1:]
+		rest = after
 	}
 
 	return lines
@@ -582,7 +584,10 @@ func removeRanges(lines []rawLine, ranges [][2]int) []rawLine {
 
 		// Trim a single separator blank line that ars inserted before the block
 		// when the block was at the end of the file or followed by another blank line.
-		if len(before) > 0 && before[len(before)-1].text == "" && (len(after) == 0 || after[0].text == "") {
+		hasTrailingBlank := len(before) > 0 && before[len(before)-1].text == ""
+
+		followedByBoundary := len(after) == 0 || after[0].text == ""
+		if hasTrailingBlank && followedByBoundary {
 			before = before[:len(before)-1]
 		}
 

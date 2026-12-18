@@ -345,3 +345,70 @@ func assertInitExistsJSON(t *testing.T, homeDir, projDir string) {
 		t.Fatalf("unexpected exists envelope: %+v", existsEnv)
 	}
 }
+
+func TestInit_UnmanagedConflictAndUsageEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	homeDir := setupCoreProfileHome(t)
+	projDir := t.TempDir()
+
+	// Unexpected positional argument -> exit 2
+	code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdInit, "extra-arg"}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "positional") {
+		t.Fatalf("init extra positional = (code=%d, stderr=%q), want exit 2", code, stderr)
+	}
+
+	// Non-directory --dir -> exit 2
+	notDir := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(notDir, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, testCmdInit, testDirArg, notDir}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "not a directory") {
+		t.Fatalf("init file --dir = (code=%d, stderr=%q), want exit 2", code, stderr)
+	}
+
+	// Unmanaged directory colliding with a profile skill -> exit 3 (JSON envelope)
+	conflictDir := filepath.Join(projDir, ".agents", "skills", "alpha-skill")
+	if err := os.MkdirAll(conflictDir, 0o750); err != nil {
+		t.Fatalf("mkdir conflict: %v", err)
+	}
+
+	code, stdout, stderr := runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdInit, "-p", testProfileCore, testJSONArg},
+		"",
+	)
+	if code != ExitFindings {
+		t.Fatalf("init unmanaged conflict = (code=%d, out=%q, err=%q), want exit 3", code, stdout, stderr)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal init conflict json: %v (raw=%q)", err, stdout)
+	}
+
+	if len(env.Errors) == 0 || !strings.Contains(env.Errors[0], "ars import") {
+		t.Fatalf("expected ars import conflict hint in JSON errors, got %v", env.Errors)
+	}
+}
+
+func setupCoreProfileHome(t *testing.T) string {
+	t.Helper()
+
+	homeDir, _ := setupLintBudgetHome(t)
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{testProfileCore: {"alpha-skill"}}
+
+	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(homeDir, "store", "alpha-skill"), 0o750); err != nil {
+		t.Fatalf("mkdir store skill: %v", err)
+	}
+
+	return homeDir
+}

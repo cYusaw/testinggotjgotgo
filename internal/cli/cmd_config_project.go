@@ -297,17 +297,16 @@ func mutateProjectIgnoreMode(
 	resolved := project.ResolveActive(m, cfg)
 	effectiveMode, _ := project.ResolveIgnoreMode(m, cfg)
 
-	hygieneRes, err := applyProjectIgnoreModeAndHygiene(
-		ctx,
-		env.global.DryRun,
-		projectRoot,
-		homeDir,
-		manifestPath,
-		m,
-		resolved.Active,
-		effectiveMode,
-		changed,
-	)
+	hygieneRes, err := applyProjectIgnoreModeAndHygiene(ctx, projectIgnoreModeOp{
+		dryRun:        env.global.DryRun,
+		projectRoot:   projectRoot,
+		homeDir:       homeDir,
+		manifestPath:  manifestPath,
+		manifest:      m,
+		active:        resolved.Active,
+		effectiveMode: effectiveMode,
+		changed:       changed,
+	})
 	if err != nil {
 		return &RuntimeError{Message: err.Error(), Err: err}
 	}
@@ -420,41 +419,45 @@ func loadProjectAndConfigForCLI(projectRoot, homeDir string) (*schema.Manifest, 
 	return m, cfg, nil
 }
 
+// projectIgnoreModeOp bundles the inputs for applyProjectIgnoreModeAndHygiene.
+type projectIgnoreModeOp struct {
+	dryRun        bool
+	projectRoot   string
+	homeDir       string
+	manifestPath  string
+	manifest      *schema.Manifest
+	active        []string
+	effectiveMode string
+	changed       bool
+}
+
 // applyProjectIgnoreModeAndHygiene preflights Git hygiene before saving
 // ars.json and then refreshes ignore files when not in dry-run mode.
-func applyProjectIgnoreModeAndHygiene(
-	ctx context.Context,
-	dryRun bool,
-	projectRoot, homeDir, manifestPath string,
-	m *schema.Manifest,
-	active []string,
-	effectiveMode string,
-	changed bool,
-) (project.HygieneResult, error) {
+func applyProjectIgnoreModeAndHygiene(ctx context.Context, op projectIgnoreModeOp) (project.HygieneResult, error) {
 	hygieneRes, err := project.RefreshGitHygiene(
 		ctx,
-		projectRoot,
-		m.Targets,
-		active,
-		effectiveMode,
+		op.projectRoot,
+		op.manifest.Targets,
+		op.active,
+		op.effectiveMode,
 		true,
 	)
-	if err != nil || dryRun {
+	if err != nil || op.dryRun {
 		return hygieneRes, err
 	}
 
-	if changed {
-		if err := schema.SaveManifest(manifestPath, homeDir, m); err != nil {
+	if op.changed {
+		if err := schema.SaveManifest(op.manifestPath, op.homeDir, op.manifest); err != nil {
 			return project.HygieneResult{}, err
 		}
 	}
 
 	return project.RefreshGitHygiene(
 		ctx,
-		projectRoot,
-		m.Targets,
-		active,
-		effectiveMode,
+		op.projectRoot,
+		op.manifest.Targets,
+		op.active,
+		op.effectiveMode,
 		false,
 	)
 }

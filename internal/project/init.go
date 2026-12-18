@@ -362,7 +362,8 @@ func resolveInitTargets(explicit []string, cfg *schema.Config) ([]string, error)
 		return normalizeTargetList(explicit)
 	}
 
-	if cfg != nil && cfg.DefaultTargets != nil && len(*cfg.DefaultTargets) > 0 {
+	hasDefaultTargets := cfg != nil && cfg.DefaultTargets != nil && len(*cfg.DefaultTargets) > 0
+	if hasDefaultTargets {
 		return normalizeTargetList(*cfg.DefaultTargets)
 	}
 

@@ -387,7 +387,8 @@ func emitTargetsVerboseLogs(env *runEnv, sub string, res project.TargetsResult) 
 	emitVerboseSymlinkActions(env, res.Actions)
 	emitVerboseExcludeSkippedNoGit(env, res.ExcludeSkippedNoGit)
 
-	if env.global.Verbose && sub == targetsSubAdd && len(res.Added) == 0 {
+	isNoOpAdd := sub == targetsSubAdd && len(res.Added) == 0
+	if env.global.Verbose && isNoOpAdd {
 		_, _ = fmt.Fprintln(env.stderr, "verbose: targets unchanged")
 	}
 }

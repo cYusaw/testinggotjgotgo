@@ -103,16 +103,15 @@ func AddTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, error)
 
 	resolved := ResolveActive(m, cfg)
 
-	if err := preflightTargetMutation(
-		ctx,
-		opts,
-		added,
-		m.Targets,
-		m,
-		cfg,
-		resolved.Active,
-		!opts.DryRun && len(resolved.Active) > 0,
-	); err != nil {
+	if err := preflightTargetMutation(ctx, targetPreflightReq{
+		opts:           opts,
+		checkTargets:   added,
+		finalTargets:   m.Targets,
+		manifest:       m,
+		cfg:            cfg,
+		active:         resolved.Active,
+		willCreateDirs: !opts.DryRun && len(resolved.Active) > 0,
+	}); err != nil {
 		return TargetsResult{}, err
 	}
 
@@ -218,16 +217,14 @@ func RemoveTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, err
 	remaining := dropTargets(m.Targets, matched)
 	resolved := ResolveActive(m, cfg)
 
-	if err := preflightTargetMutation(
-		ctx,
-		opts,
-		matched,
-		remaining,
-		m,
-		cfg,
-		resolved.Active,
-		false,
-	); err != nil {
+	if err := preflightTargetMutation(ctx, targetPreflightReq{
+		opts:         opts,
+		checkTargets: matched,
+		finalTargets: remaining,
+		manifest:     m,
+		cfg:          cfg,
+		active:       resolved.Active,
+	}); err != nil {
 		return TargetsResult{}, err
 	}
 
@@ -422,35 +419,38 @@ func finalizeTargetMutation(
 	return nil
 }
 
+// targetPreflightReq bundles the inputs for preflightTargetMutation.
+type targetPreflightReq struct {
+	opts           TargetsOptions
+	checkTargets   []string
+	finalTargets   []string
+	manifest       *schema.Manifest
+	cfg            *schema.Config
+	active         []string
+	willCreateDirs bool
+}
+
 // preflightTargetMutation validates target containment, ignore-file health, and
 // projects.json readability before mutating symlinks or ars.json.
-func preflightTargetMutation(
-	ctx context.Context,
-	opts TargetsOptions,
-	checkTargets, finalTargets []string,
-	m *schema.Manifest,
-	cfg *schema.Config,
-	active []string,
-	willCreateDirs bool,
-) error {
-	if err := preflightTargets(opts.ProjectRoot, checkTargets, willCreateDirs); err != nil {
+func preflightTargetMutation(ctx context.Context, req targetPreflightReq) error {
+	if err := preflightTargets(req.opts.ProjectRoot, req.checkTargets, req.willCreateDirs); err != nil {
 		return err
 	}
 
-	effectiveMode, _ := ResolveIgnoreMode(m, cfg)
+	effectiveMode, _ := ResolveIgnoreMode(req.manifest, req.cfg)
 
 	if _, err := RefreshGitHygiene(
 		ctx,
-		opts.ProjectRoot,
-		finalTargets,
-		active,
+		req.opts.ProjectRoot,
+		req.finalTargets,
+		req.active,
 		effectiveMode,
 		true,
 	); err != nil {
 		return err
 	}
 
-	if err := PreflightRegistry(opts.HomeDir); err != nil {
+	if err := PreflightRegistry(req.opts.HomeDir); err != nil {
 		return err
 	}
 

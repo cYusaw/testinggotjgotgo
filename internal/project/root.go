@@ -107,7 +107,8 @@ func FindProjectRoot(startDir string) (string, error) {
 			}
 		}
 
-		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
+		isUnexpectedStatErr := err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission)
+		if isUnexpectedStatErr {
 			return "", fmt.Errorf("stat %s: %w", manifestPath, err)
 		}
 

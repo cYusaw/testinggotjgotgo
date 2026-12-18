@@ -142,7 +142,8 @@ func toActionItems(actions []project.SymlinkAction) []ActionItem {
 // emitWorktreeWarning prints a linked-worktree exclude warning to stderr unless
 // suppressed by --quiet or --json.
 func emitWorktreeWarning(env *runEnv, warning string) {
-	if warning == "" || env.global.Quiet || env.global.JSON {
+	suppressWarning := warning == "" || env.global.Quiet || env.global.JSON
+	if suppressWarning {
 		return
 	}
 

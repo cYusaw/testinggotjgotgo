@@ -304,3 +304,52 @@ func assertUnmanagedStaleAndBlocker(t *testing.T, projDir, homeDir string) {
 		t.Fatalf("expected error when target parent is a regular file")
 	}
 }
+
+func TestSymlinks_RepairNonCanonicalAndPreserveNonEmptyTarget(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	createTestStoreSkill(t, homeDir, testSkillAlpha)
+
+	// Clean HasStaleManagedSymlinks on missing target dir returns false.
+	if stale, err := HasStaleManagedSymlinks(projDir, homeDir, []string{testTargetAgents}, []string{testSkillAlpha}); err != nil || stale {
+		t.Fatalf("HasStaleManagedSymlinks(missing dir) = (%v, %v), want (false, nil)", stale, err)
+	}
+
+	// Create a relative symlink pointing to the canonical store skill (managed, non-canonical rawDest).
+	targetDir := filepath.Join(projDir, ".agents", "skills")
+	mustMkdirAll(t, targetDir)
+
+	storeSkill := filepath.Join(homeDir, "store", testSkillAlpha)
+
+	relDest, err := filepath.Rel(targetDir, storeSkill)
+	if err != nil {
+		t.Fatalf("filepath.Rel: %v", err)
+	}
+
+	linkPath := filepath.Join(targetDir, testSkillAlpha)
+	mustSymlink(t, relDest, linkPath)
+
+	// LinkSkillsToTargets should repair relative symlink to canonical absolute destination.
+	res, err := LinkSkillsToTargets(projDir, homeDir, []string{testTargetAgents}, []string{testSkillAlpha}, false)
+	if err != nil || len(res.Actions) != 1 || res.Actions[0].Kind != "repair-link" {
+		t.Fatalf("LinkSkillsToTargets(repair relative) = (%+v, %v), want 1 repair action", res, err)
+	}
+
+	// With alpha active, HasStaleManagedSymlinks is false.
+	if stale, err := HasStaleManagedSymlinks(projDir, homeDir, []string{testTargetAgents}, []string{testSkillAlpha}); err != nil || stale {
+		t.Fatalf("HasStaleManagedSymlinks(clean) = (%v, %v), want (false, nil)", stale, err)
+	}
+
+	// Add an unmanaged file in targetDir, then RemoveTarget should unlink alpha but keep targetDir.
+	mustWriteFile(t, filepath.Join(targetDir, "keep.txt"), "keep")
+
+	if _, err := RemoveTarget(projDir, homeDir, testTargetAgents, false); err != nil {
+		t.Fatalf("RemoveTarget: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(targetDir, "keep.txt")); err != nil {
+		t.Fatalf("expected unmanaged keep.txt and targetDir to be preserved: %v", err)
+	}
+}

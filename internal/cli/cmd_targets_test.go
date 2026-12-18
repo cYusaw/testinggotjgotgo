@@ -323,3 +323,64 @@ func TestTargets_AddReportsMissingStoreSkillsExit3(t *testing.T) {
 		t.Fatalf("expected 2 missing-store errors in JSON envelope, got %v", env.Errors)
 	}
 }
+
+func TestTargets_ConflictListQuietAndDryRunHuman(t *testing.T) {
+	t.Parallel()
+
+	homeDir := setupCoreProfileHome(t)
+	projDir := t.TempDir()
+
+	if code, _, stderr := runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdInit, "-p", testProfileCore},
+		"",
+	); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%q)", code, stderr)
+	}
+
+	// targets list rejects extra positional arg
+	code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubList, "unexpected"}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "positional") {
+		t.Fatalf("targets list extra arg = (code=%d, stderr=%q), want exit 2", code, stderr)
+	}
+
+	// targets list --quiet suppresses output
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubList, testFlagQuiet}, "")
+	if code != ExitOK || stdout != "" {
+		t.Fatalf("targets list --quiet = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	// targets add --dry-run human prefix
+	code, stdout, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubAdd, ".dry/skills", testFlagDryRun},
+		"",
+	)
+	if code != ExitOK || !strings.Contains(stdout, "[dry-run]") {
+		t.Fatalf("targets add --dry-run = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	// Unmanaged conflict in new target -> exit 3 with ars import hint in JSON
+	conflictDir := filepath.Join(projDir, ".conflict", "skills", "alpha-skill")
+	if err := os.MkdirAll(conflictDir, 0o750); err != nil {
+		t.Fatalf("mkdir conflict: %v", err)
+	}
+
+	code, stdout, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubAdd, ".conflict/skills", testJSONArg},
+		"",
+	)
+	if code != ExitFindings {
+		t.Fatalf("targets add conflict = (code=%d, out=%q, err=%q), want exit 3", code, stdout, stderr)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal conflict json: %v (raw=%q)", err, stdout)
+	}
+
+	if len(env.Errors) == 0 || !strings.Contains(env.Errors[0], "ars import") {
+		t.Fatalf("expected ars import conflict hint in JSON errors, got %v", env.Errors)
+	}
+}

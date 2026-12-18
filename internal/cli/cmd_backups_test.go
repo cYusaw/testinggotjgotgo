@@ -233,7 +233,7 @@ func TestCLI_BackupsList_DefaultAliasAndJSON(t *testing.T) {
 	}
 
 	// Alias "backup list --json" matches schema.
-	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, "backup", "list", testJSONArg}, "")
+	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, "backup", backupsSubList, testJSONArg}, "")
 	if code != ExitOK {
 		t.Fatalf("backup list --json exit=%d stderr=%q", code, stderr)
 	}
@@ -435,5 +435,34 @@ func TestCLI_Restore_AmbiguousPrefixAndLockDriftExitCodes(t *testing.T) {
 
 	if env.Command != testCmdRestore || len(env.Errors) != 1 || !strings.Contains(env.Errors[0], "lock.json entry changed") {
 		t.Fatalf("unexpected drift json envelope: %+v", env)
+	}
+}
+
+func TestCLI_BackupsList_CorruptMetadataExitsRuntime(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	badDir := filepath.Join(library.SkillBackupsDir(homeDir), testSkillAlpha+"-20261217T100000Z")
+	if err := os.MkdirAll(badDir, 0o700); err != nil {
+		t.Fatalf("mkdir bad backup: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(badDir, "lock-entry.json"), []byte(`{"schemaVersion":99}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write bad lock-entry.json: %v", err)
+	}
+
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubList, testJSONArg}, "")
+	if code != ExitRuntime {
+		t.Fatalf("expected exit %d for unsupported schemaVersion, got %d (stderr=%q)", ExitRuntime, code, stderr)
+	}
+
+	var errEnv ErrorEnvelope
+	if err := json.Unmarshal([]byte(stdout), &errEnv); err != nil {
+		t.Fatalf("unmarshal error envelope: %v\nraw: %s", err, stdout)
+	}
+
+	if errEnv.Error.Code != ExitRuntime || !strings.Contains(errEnv.Error.Message, "schemaVersion") {
+		t.Fatalf("unexpected error envelope: %+v", errEnv)
 	}
 }

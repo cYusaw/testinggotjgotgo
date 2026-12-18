@@ -415,6 +415,15 @@ func TestSwapStoreEntry_ClockSkewPreservesNewBackup(t *testing.T) {
 	if _, err := os.Stat(res.BackupDir); err != nil {
 		t.Fatalf("newly created backup was self-pruned under clock skew: %v", err)
 	}
+
+	backups, _, err := ListBackups(homeDir, skill)
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+
+	if len(backups) != DefaultBackupRetention {
+		t.Fatalf("expected exactly %d retained backups under clock skew, got %d", DefaultBackupRetention, len(backups))
+	}
 }
 
 func TestSwapStoreEntry_ReconcilesDriftedSymlinkBackupEntry(t *testing.T) {

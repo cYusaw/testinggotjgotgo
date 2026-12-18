@@ -348,17 +348,22 @@ func pruneSkillBackupsLocked(homeDir, skill string, keep int, preserveDir string
 
 	var freed int64
 
-	kept := 0
+	maxOthers := keep
+	if preserveDir != "" && keep > 0 && slices.ContainsFunc(records, func(r BackupRecord) bool {
+		return r.DirPath == preserveDir
+	}) {
+		maxOthers = keep - 1
+	}
+
+	keptOthers := 0
 
 	for _, rec := range records {
 		if preserveDir != "" && rec.DirPath == preserveDir {
-			kept++
-
 			continue
 		}
 
-		if kept < keep {
-			kept++
+		if keptOthers < maxOthers {
+			keptOthers++
 
 			continue
 		}

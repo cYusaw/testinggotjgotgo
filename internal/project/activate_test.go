@@ -31,7 +31,12 @@ func assertSkillLinkedInTargets(t *testing.T, exp targetExpectation) {
 	for _, target := range exp.targets {
 		link := filepath.Join(exp.projDir, target, exp.skill)
 		if got := mustReadlink(t, link); got != exp.wantDest {
-			t.Fatalf("symlink %s = %q, want %q", link, got, exp.wantDest)
+			t.Fatalf(
+				"symlink %s = %q, want %q",
+				link,
+				got,
+				exp.wantDest,
+			)
 		}
 	}
 }
@@ -50,13 +55,24 @@ func assertSkillUnlinkedInTargets(t *testing.T, projDir, skill string, targets [
 func assertExcludeEntries(t *testing.T, projDir string, entries []string, wantPresent bool) {
 	t.Helper()
 
-	excludePath := filepath.Join(projDir, ".git", "info", "exclude")
+	excludePath := filepath.Join(
+		projDir,
+		".git",
+		"info",
+		"exclude",
+	)
 	content := mustReadFile(t, excludePath)
 
 	for _, entry := range entries {
 		has := strings.Contains(content, entry)
 		if has != wantPresent {
-			t.Fatalf(".git/info/exclude entry %q present=%v, want %v:\n%s", entry, has, wantPresent, content)
+			t.Fatalf(
+				".git/info/exclude entry %q present=%v, want %v:\n%s",
+				entry,
+				has,
+				wantPresent,
+				content,
+			)
 		}
 	}
 }
@@ -128,7 +144,7 @@ func setupActivateProject(t *testing.T) (string, string) {
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		Targets: []string{testTargetAgents, testTargetClaude},
-		Now:     time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
+		Now:     time.Unix(1797595200, 0).UTC(),
 	})
 	if err != nil {
 		t.Fatalf("Init: %v", err)
@@ -146,7 +162,7 @@ func TestEnableTwoTargetsAndDisableRestore(t *testing.T) {
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha},
-		Now:         time.Date(2026, 12, 18, 13, 0, 0, 0, time.UTC),
+		Now:         time.Unix(1797598800, 0).UTC(),
 	})
 
 	hasIssues := len(enRes.Conflicts) != 0 || len(enRes.MissingStore) != 0 || len(enRes.UnknownItems) != 0
@@ -169,7 +185,12 @@ func TestEnableTwoTargetsAndDisableRestore(t *testing.T) {
 		wantDest: wantDest,
 		targets:  targets,
 	})
-	assertExcludeEntries(t, projDir, excludeEntries, true)
+	assertExcludeEntries(
+		t,
+		projDir,
+		excludeEntries,
+		true,
+	)
 
 	m := mustLoadManifestForTest(t, projDir)
 	if !slices.Equal(m.Enabled, []string{testSkillAlpha}) {
@@ -177,8 +198,16 @@ func TestEnableTwoTargetsAndDisableRestore(t *testing.T) {
 	}
 
 	src, ok := m.Sources[testSkillAlpha]
-	if !ok || src.Source != testRepoURL || src.Ref != testPinnedRef {
-		t.Fatalf("m.Sources[alpha] = %+v (ok=%v), want source=%q ref=%q", src, ok, testRepoURL, testPinnedRef)
+	sourceMismatch := !ok || src.Source != testRepoURL || src.Ref != testPinnedRef
+
+	if sourceMismatch {
+		t.Fatalf(
+			"m.Sources[alpha] = %+v (ok=%v), want source=%q ref=%q",
+			src,
+			ok,
+			testRepoURL,
+			testPinnedRef,
+		)
 	}
 
 	// Disable removes managed symlinks and .git/info/exclude entries while preserving store.
@@ -186,16 +215,32 @@ func TestEnableTwoTargetsAndDisableRestore(t *testing.T) {
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha},
-		Now:         time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC),
+		Now:         time.Unix(1797602400, 0).UTC(),
 	})
 	if disRes.BudgetDelta.Delta >= 0 {
 		t.Fatalf("expected negative budget delta on disable, got %+v", disRes.BudgetDelta)
 	}
 
-	assertSkillUnlinkedInTargets(t, projDir, testSkillAlpha, targets)
-	assertExcludeEntries(t, projDir, excludeEntries, false)
+	assertSkillUnlinkedInTargets(
+		t,
+		projDir,
+		testSkillAlpha,
+		targets,
+	)
+	assertExcludeEntries(
+		t,
+		projDir,
+		excludeEntries,
+		false,
+	)
 
-	if _, statErr := os.Stat(filepath.Join(homeDir, StoreDirName, testSkillAlpha, "SKILL.md")); statErr != nil {
+	storeSkillMD := filepath.Join(
+		homeDir,
+		StoreDirName,
+		testSkillAlpha,
+		"SKILL.md",
+	)
+	if _, statErr := os.Stat(storeSkillMD); statErr != nil {
 		t.Fatalf("expected store copy intact: %v", statErr)
 	}
 
@@ -606,7 +651,12 @@ func TestDisableIdempotentAndDryRun(t *testing.T) {
 
 	manifestPath := filepath.Join(projDir, ManifestFilename)
 	registryPath := filepath.Join(homeDir, ProjectsFilename)
-	excludePath := filepath.Join(projDir, ".git", "info", "exclude")
+	excludePath := filepath.Join(
+		projDir,
+		".git",
+		"info",
+		"exclude",
+	)
 	manifestEnabled := mustReadFile(t, manifestPath)
 	registryEnabled := mustReadFile(t, registryPath)
 	excludeEnabled := mustReadFile(t, excludePath)

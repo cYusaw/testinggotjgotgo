@@ -554,7 +554,15 @@ func pickProfileSkills(req profileEditReq) ([]string, bool, error) {
 		return nil, empty, err
 	}
 
-	items := buildProfilePickerItems(req, candidates, cfg, lockFile)
+	items, err := buildProfilePickerItems(
+		req,
+		candidates,
+		cfg,
+		lockFile,
+	)
+	if err != nil {
+		return nil, false, err
+	}
 
 	selections, err := RunPicker(
 		req.env.stdin,
@@ -629,8 +637,12 @@ func buildProfilePickerItems(
 	candidates []string,
 	cfg *schema.Config,
 	lockFile *schema.LockFile,
-) []PickerItem {
-	tokens := skillMetadataTokens(req.homeDir, candidates, cfg)
+) ([]PickerItem, error) {
+	tokens, err := skillMetadataTokens(req.homeDir, candidates, cfg)
+	if err != nil {
+		return nil, &RuntimeError{Message: err.Error(), Err: err}
+	}
+
 	storeDir := filepath.Join(req.homeDir, project.StoreDirName)
 	items := make([]PickerItem, 0, len(candidates))
 
@@ -650,7 +662,7 @@ func buildProfilePickerItems(
 		})
 	}
 
-	return items
+	return items, nil
 }
 
 // runProfileDelete handles "ars profile delete <profile> [--force]".
@@ -805,7 +817,12 @@ func writeProfileMutationOutput(env *runEnv, cmdName string, res project.Profile
 	}
 
 	for _, s := range res.NotMember {
-		_, _ = fmt.Fprintf(env.stderr, "Note: '%s' is not in profile '%s' (no-op)\n", s, res.Profile)
+		_, _ = fmt.Fprintf(
+			env.stderr,
+			"Note: '%s' is not in profile '%s' (no-op)\n",
+			s,
+			res.Profile,
+		)
 	}
 
 	for _, w := range formatStaleProjectWarnings(res.StaleProjects) {

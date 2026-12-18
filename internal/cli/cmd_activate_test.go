@@ -63,7 +63,14 @@ func mustRunCLIExit(t *testing.T, args []string, wantCode int) (string, string) 
 
 	code, stdout, stderr := runTestCLI(t, args, "")
 	if code != wantCode {
-		t.Fatalf("ars %v: exit=%d, want %d\nstdout=%s\nstderr=%s", args, code, wantCode, stdout, stderr)
+		t.Fatalf(
+			"ars %v: exit=%d, want %d\nstdout=%s\nstderr=%s",
+			args,
+			code,
+			wantCode,
+			stdout,
+			stderr,
+		)
 	}
 
 	return stdout, stderr
@@ -114,7 +121,12 @@ func TestEnableDisableCLIDryRunQuietAndVerbose(t *testing.T) {
 		t.Fatalf("expected portability note on stderr, got:\n%s", stderr)
 	}
 
-	betaLink := filepath.Join(projDir, ".agents", "skills", testSkillBeta)
+	betaLink := filepath.Join(
+		projDir,
+		".agents",
+		"skills",
+		testSkillBeta,
+	)
 	if _, err := os.Lstat(betaLink); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("dry-run must not create symlink, err=%v", err)
 	}
@@ -148,7 +160,9 @@ func TestEnableDisableCLIJSONEnvelopes(t *testing.T) {
 	}
 
 	env := mustUnmarshalMutatingEnvelope(t, stdout)
-	if env.Command != cmdEnableName || env.DryRun || len(env.Actions) == 0 || len(env.Errors) != 0 {
+
+	badEnableEnv := env.Command != cmdEnableName || env.DryRun || len(env.Actions) == 0 || len(env.Errors) != 0
+	if badEnableEnv {
 		t.Fatalf("unexpected enable envelope: %+v", env)
 	}
 
@@ -214,7 +228,12 @@ func TestEnableDisableCLIStdinEdgeCases(t *testing.T) {
 	mustRunCLIExit(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName}, ExitUsage)
 
 	// "-" on TTY exits 2.
-	code, _, _ := runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-"}, "alpha\n", true)
+	code, _, _ := runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-"},
+		"alpha\n",
+		true,
+	)
 	if code != ExitUsage {
 		t.Fatalf("expected ExitUsage for '-' on TTY, got %d", code)
 	}
@@ -293,7 +312,12 @@ func TestEnableDisableCLITTYPickersAndAbort(t *testing.T) {
 	homeDir, projDir := setupActivateCLITest(t)
 
 	// --json with no args exits 2 even on TTY.
-	code, _, _ := runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdEnableName}, "1\n", true)
+	code, _, _ := runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdEnableName},
+		"1\n",
+		true,
+	)
 	if code != ExitUsage {
 		t.Fatalf("expected ExitUsage for --json enable without args on TTY, got %d", code)
 	}
@@ -309,7 +333,12 @@ func TestEnableDisableCLITTYPickersAndAbort(t *testing.T) {
 	mustRunCLIExit(t, []string{testFlagHome, homeDir, "-C", projDir, cmdDisableName, testSkillAlpha}, ExitOK)
 
 	// Enable TTY picker abort with "q" exits 3 with "Aborted." and shows profile:core provenance.
-	code, _, stderr := runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName}, "q\n", true)
+	code, _, stderr := runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdEnableName},
+		"q\n",
+		true,
+	)
 	if code != ExitFindings {
 		t.Fatalf("expected ExitFindings (3) on picker abort, got %d (stderr=%s)", code, stderr)
 	}
@@ -319,12 +348,22 @@ func TestEnableDisableCLITTYPickersAndAbort(t *testing.T) {
 	}
 
 	// Enable TTY picker selects items 1,2 (unmutes alpha and enables beta), then disable picker selects item 2 (beta).
-	code, _, stderr = runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName}, "1,2\n", true)
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdEnableName},
+		"1,2\n",
+		true,
+	)
 	if code != ExitOK {
 		t.Fatalf("TTY picker enable failed (%d): %s", code, stderr)
 	}
 
-	code, _, stderr = runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, cmdDisableName}, "2\n", true)
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdDisableName},
+		"2\n",
+		true,
+	)
 	if code != ExitOK {
 		t.Fatalf("TTY picker disable failed (%d): %s", code, stderr)
 	}
@@ -338,7 +377,12 @@ func TestEnableDisableCLITTYPickersAndAbort(t *testing.T) {
 	emptyProj := t.TempDir()
 	mustRunCLIExit(t, []string{testFlagHome, emptyHome, "-C", emptyProj, "init"}, ExitOK)
 
-	code, _, stderr = runCLIWithTTY(t, []string{testFlagHome, emptyHome, "-C", emptyProj, cmdEnableName}, "", true)
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, emptyHome, "-C", emptyProj, cmdEnableName},
+		"",
+		true,
+	)
 	if code != ExitOK {
 		t.Fatalf("expected ExitOK for empty-store TTY enable, got %d (stderr=%s)", code, stderr)
 	}

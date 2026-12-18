@@ -66,7 +66,7 @@ func TestProfileListAndShow(t *testing.T) {
 		HomeDir:  homeDir,
 		WorkDir:  projDir,
 		Profiles: []string{testProfileCore},
-		Now:      time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC),
+		Now:      time.Unix(1797595200, 0).UTC(),
 	}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}

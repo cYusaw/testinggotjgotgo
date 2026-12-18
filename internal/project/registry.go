@@ -170,7 +170,9 @@ func ProjectsUsingProfileWithStale(homeDir, profile string) ([]string, []string,
 
 	for _, root := range roots {
 		info, statErr := os.Stat(root)
-		if errors.Is(statErr, fs.ErrNotExist) || (statErr == nil && !info.IsDir()) {
+
+		isStaleDir := errors.Is(statErr, fs.ErrNotExist) || (statErr == nil && !info.IsDir())
+		if isStaleDir {
 			stale = append(stale, root)
 
 			continue

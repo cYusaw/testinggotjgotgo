@@ -90,20 +90,30 @@ func disableCommandSpec() commandSpec {
 
 // runEnable handles "ars enable".
 func runEnable(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
-	return runActivate(ctx, env, parsed, activateCommand{
-		name:      cmdEnableName,
-		preflight: project.PreflightEnable,
-		op:        project.Enable,
-	})
+	return runActivate(
+		ctx,
+		env,
+		parsed,
+		activateCommand{
+			name:      cmdEnableName,
+			preflight: project.PreflightEnable,
+			op:        project.Enable,
+		},
+	)
 }
 
 // runDisable handles "ars disable".
 func runDisable(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
-	return runActivate(ctx, env, parsed, activateCommand{
-		name:      cmdDisableName,
-		preflight: project.PreflightDisable,
-		op:        project.Disable,
-	})
+	return runActivate(
+		ctx,
+		env,
+		parsed,
+		activateCommand{
+			name:      cmdDisableName,
+			preflight: project.PreflightDisable,
+			op:        project.Disable,
+		},
+	)
 }
 
 // runActivate executes shared preflight, stdin/picker resolution, locking,
@@ -167,7 +177,12 @@ func runActivate(
 		return mapProjectError(err)
 	}
 
-	res, err := executeActivateLocked(ctx, env, cmd, opts)
+	res, err := executeActivateLocked(
+		ctx,
+		env,
+		cmd,
+		opts,
+	)
 	if err != nil {
 		return err
 	}
@@ -283,7 +298,10 @@ func loadActivatePickerItems(req activatePickerReq) ([]PickerItem, string, bool,
 		return nil, "", true, nil
 	}
 
-	items := buildDisablePickerItems(req)
+	items, err := buildDisablePickerItems(req)
+	if err != nil {
+		return nil, "", false, err
+	}
 
 	return items, "Select skills to disable:", false, nil
 }
@@ -322,7 +340,11 @@ func buildEnablePickerItems(req activatePickerReq) ([]PickerItem, bool, error) {
 		return nil, true, nil
 	}
 
-	tokens := skillMetadataTokens(req.homeDir, inactive, req.cfg)
+	tokens, err := skillMetadataTokens(req.homeDir, inactive, req.cfg)
+	if err != nil {
+		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
+	}
+
 	provBySkill := skillProfileProvenance(req.manifest, req.cfg)
 	items := make([]PickerItem, 0, len(inactive))
 
@@ -345,8 +367,12 @@ func buildEnablePickerItems(req activatePickerReq) ([]PickerItem, bool, error) {
 
 // buildDisablePickerItems constructs picker rows for currently active skills
 // including explicit/profile provenance and metadata token cost.
-func buildDisablePickerItems(req activatePickerReq) []PickerItem {
-	tokens := skillMetadataTokens(req.homeDir, req.active, req.cfg)
+func buildDisablePickerItems(req activatePickerReq) ([]PickerItem, error) {
+	tokens, err := skillMetadataTokens(req.homeDir, req.active, req.cfg)
+	if err != nil {
+		return nil, &RuntimeError{Message: err.Error(), Err: err}
+	}
+
 	provBySkill := skillProfileProvenance(req.manifest, req.cfg)
 	items := make([]PickerItem, 0, len(req.active))
 
@@ -359,7 +385,7 @@ func buildDisablePickerItems(req activatePickerReq) []PickerItem {
 		})
 	}
 
-	return items
+	return items, nil
 }
 
 // skillProfileProvenance maps each skill name to the sorted list of attached
@@ -368,15 +394,17 @@ func skillProfileProvenance(m *schema.Manifest, cfg *schema.Config) map[string][
 	out := make(map[string][]string)
 
 	for _, p := range m.Profiles {
-		var members []string
+		members := make([]string, 0)
+		found := false
 
 		if cfg != nil && cfg.Profiles != nil {
 			if localMembers, ok := cfg.Profiles[p]; ok {
 				members = localMembers
+				found = true
 			}
 		}
 
-		if members == nil && m.ProfileSnapshots != nil {
+		if !found && m.ProfileSnapshots != nil {
 			members = m.ProfileSnapshots[p]
 		}
 
@@ -430,7 +458,7 @@ func formatSkillKindTokensMeta(lockFile *schema.LockFile, name string, tokens in
 }
 
 // skillMetadataTokens returns a map of skill name to metadata token count.
-func skillMetadataTokens(homeDir string, skills []string, cfg *schema.Config) map[string]int {
+func skillMetadataTokens(homeDir string, skills []string, cfg *schema.Config) (map[string]int, error) {
 	out := make(map[string]int, len(skills))
 
 	res, err := budget.Calculate(budget.Options{
@@ -439,14 +467,14 @@ func skillMetadataTokens(homeDir string, skills []string, cfg *schema.Config) ma
 		Config:  cfg,
 	})
 	if err != nil {
-		return out
+		return nil, fmt.Errorf("calculate metadata tokens: %w", err)
 	}
 
 	for _, s := range res.Skills {
 		out[s.Name] = s.MetadataTokens
 	}
 
-	return out
+	return out, nil
 }
 
 // executeActivateLocked acquires the library lock (unless --dry-run), executes

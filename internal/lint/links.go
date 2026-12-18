@@ -55,12 +55,7 @@ func verifySkillLink(skillName string, root *os.Root, link markdownLink) (Findin
 		return escapedLinkFinding(skillName, link), true
 	}
 
-	rel := path.Clean(cleanTarget)
-	if rel == "." || rel == "" {
-		return Finding{}, false
-	}
-
-	_, err := root.Stat(rel)
+	rel, err := statRelativePath(root, cleanTarget)
 	if err == nil {
 		return Finding{}, false
 	}
@@ -83,15 +78,7 @@ func verifySkillLink(skillName string, root *os.Root, link markdownLink) (Findin
 		}, true
 	}
 
-	return Finding{
-		Skill:    skillName,
-		Rule:     RuleBrokenLink,
-		Severity: SeverityError,
-		File:     skillMDFile,
-		Line:     link.line,
-		Message:  fmt.Sprintf("link target %q is not accessible inside the skill directory", link.target),
-		Hint:     "Ensure the link target exists and stays within the skill directory.",
-	}, true
+	return inaccessibleLinkFinding(skillName, link), true
 }
 
 // hasParentEscape reports whether a slash-normalized relative path escapes the
@@ -118,6 +105,75 @@ func hasPercentDecodedEscape(cleanTarget string) bool {
 	unescaped = strings.ReplaceAll(unescaped, "\\", "/")
 
 	return path.IsAbs(unescaped) || hasParentEscape(unescaped)
+}
+
+// statRelativePath verifies every intermediate directory traversed before ".."
+// segments on disk before cleaning and stat-ing the final relative target in
+// root, preventing lexical path.Clean from hiding broken "nonexistent/.." or
+// "file/../file" paths.
+func statRelativePath(root *os.Root, slashPath string) (string, error) {
+	if err := verifyIntermediateParents(root, slashPath); err != nil {
+		return path.Clean(slashPath), err
+	}
+
+	rel := path.Clean(slashPath)
+	if rel == "." || rel == "" {
+		return rel, nil
+	}
+
+	if _, err := root.Stat(rel); err != nil {
+		return rel, err
+	}
+
+	return rel, nil
+}
+
+// verifyIntermediateParents checks that every directory prefix popped by a ".."
+// segment actually exists as a directory inside root.
+func verifyIntermediateParents(root *os.Root, slashPath string) error {
+	var stack []string
+
+	for seg := range strings.SplitSeq(slashPath, "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(stack) == 0 {
+				return os.ErrNotExist
+			}
+
+			prefix := strings.Join(stack, "/")
+
+			info, err := root.Stat(prefix)
+			if err != nil {
+				return err
+			}
+
+			if !info.IsDir() {
+				return os.ErrNotExist
+			}
+
+			stack = stack[:len(stack)-1]
+		default:
+			stack = append(stack, seg)
+		}
+	}
+
+	return nil
+}
+
+// inaccessibleLinkFinding constructs a broken-link finding for targets that
+// cannot be accessed inside the skill directory (such as escaping symlinks).
+func inaccessibleLinkFinding(skillName string, link markdownLink) Finding {
+	return Finding{
+		Skill:    skillName,
+		Rule:     RuleBrokenLink,
+		Severity: SeverityError,
+		File:     skillMDFile,
+		Line:     link.line,
+		Message:  fmt.Sprintf("link target %q is not accessible inside the skill directory", link.target),
+		Hint:     "Ensure the link target exists and stays within the skill directory.",
+	}
 }
 
 // escapedLinkFinding constructs a broken-link finding for escaping link targets.
@@ -148,13 +204,13 @@ func verifyPercentDecodedLink(skillName string, root *os.Root, link markdownLink
 		return escapedLinkFinding(skillName, link), true
 	}
 
-	rel := path.Clean(unescaped)
-	if rel == "." || rel == "" {
+	_, statErr := statRelativePath(root, unescaped)
+	if statErr == nil {
 		return Finding{}, true
 	}
 
-	if _, statErr := root.Stat(rel); statErr == nil {
-		return Finding{}, true
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return inaccessibleLinkFinding(skillName, link), true
 	}
 
 	return Finding{}, false
@@ -166,7 +222,8 @@ func verifyPercentDecodedLink(skillName string, root *os.Root, link markdownLink
 // 1-indexed line numbers.
 func extractRelativeLinks(body string, startLine int) []markdownLink {
 	unfenced := blankFencedCodeBlocks(body)
-	cleaned := stripInlineCodeSpans(unfenced)
+	noCode := stripInlineCodeSpans(unfenced)
+	cleaned := stripHTMLComments(noCode)
 
 	var links []markdownLink
 
@@ -193,6 +250,51 @@ func extractRelativeLinks(body string, startLine int) []markdownLink {
 	}
 
 	return links
+}
+
+// stripHTMLComments replaces HTML comments ("<!-- ... -->") with spaces while
+// preserving newline bytes so extracted link line numbers stay accurate.
+func stripHTMLComments(s string) string {
+	if !strings.Contains(s, "<!--") {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+
+	i := 0
+	for i < len(s) {
+		openIdx := strings.Index(s[i:], "<!--")
+		if openIdx < 0 {
+			b.WriteString(s[i:])
+
+			break
+		}
+
+		b.WriteString(s[i : i+openIdx])
+
+		commentStart := i + openIdx + len("<!--")
+		closeRel := strings.Index(s[commentStart:], "-->")
+
+		var commentEnd int
+		if closeRel < 0 {
+			commentEnd = len(s)
+		} else {
+			commentEnd = commentStart + closeRel + len("-->")
+		}
+
+		for j := i + openIdx; j < commentEnd; j++ {
+			if s[j] == '\n' {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+
+		i = commentEnd
+	}
+
+	return b.String()
 }
 
 // blankFencedCodeBlocks replaces fenced code blocks and their delimiter lines
@@ -499,7 +601,7 @@ func parseLineLinkDestinations(line string) []string {
 
 		dest, endParen, ok := parseParenDestination(line, closeBracket+2)
 		if !ok {
-			i = closeBracket + 1
+			i = pos + 1
 
 			continue
 		}

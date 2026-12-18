@@ -3,6 +3,7 @@ package lint
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -196,5 +197,60 @@ func TestCheckBrokenLinksPercentEncodedTraversalBeforeClean(t *testing.T) {
 
 	if len(findings) != 2 {
 		t.Fatalf("expected 2 escape findings, got %+v", findings)
+	}
+}
+
+func TestCheckBrokenLinksSegmentDotDotAndPercentSymlinkEscape(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	outside := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: demo\ndescription: test\n---\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, "references"), 0o700); err != nil {
+		t.Fatalf("mkdir references: %v", err)
+	}
+
+	outsideFile := filepath.Join(outside, "secret.md")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	if err := os.Symlink(outsideFile, filepath.Join(dir, "references", "my guide.md")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	body := []byte(
+		"[a](nonexistent/..)\n" +
+			"[b](nonexistent/../SKILL.md)\n" +
+			"[c](SKILL.md/../SKILL.md)\n" +
+			"[d](nonexistent/%2e%2e/SKILL.md)\n" +
+			"[e](references/my%20guide.md)\n" +
+			"[ok](references/../SKILL.md)\n" +
+			"<!-- [commented](missing.md) -->\n" +
+			"[[inner](nested-missing.md)](unclosed\n",
+	)
+
+	findings, err := checkBrokenLinks("demo", dir, body, 5)
+	if err != nil {
+		t.Fatalf("checkBrokenLinks() error = %v", err)
+	}
+
+	if len(findings) != 6 {
+		t.Fatalf("expected 6 broken-link findings, got %d: %+v", len(findings), findings)
+	}
+
+	// Finding 4 (index 4) is the escaping percent-decoded symlink and must report
+	// inaccessible inside the skill directory rather than does not exist.
+	if !strings.Contains(findings[4].Message, "is not accessible inside the skill directory") {
+		t.Errorf("percent-decoded escaping symlink message = %q, want inaccessible message", findings[4].Message)
+	}
+
+	// Finding 5 (index 5) is the nested link inside an unclosed outer paren.
+	if !strings.Contains(findings[5].Message, "nested-missing.md") {
+		t.Errorf("nested link finding message = %q, want nested-missing.md", findings[5].Message)
 	}
 }

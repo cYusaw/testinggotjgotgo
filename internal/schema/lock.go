@@ -96,9 +96,7 @@ type LockFile struct {
 	SchemaVersion int
 	Skills        map[string]LockEntry
 
-	extra        map[string]jsontext.Value
-	hasMigration bool
-	migratedFrom int
+	extra map[string]jsontext.Value
 }
 
 // BackupEntry represents backups/skills/<skill>-<ts>/lock-entry.json.
@@ -109,9 +107,7 @@ type BackupEntry struct {
 	BackedUpAt    string
 	Entry         LockEntry
 
-	extra        map[string]jsontext.Value
-	hasMigration bool
-	migratedFrom int
+	extra map[string]jsontext.Value
 }
 
 // NewLockFile returns an empty v1 LockFile.
@@ -126,7 +122,7 @@ func NewLockFile() *LockFile {
 // LoadLockFile reads ~/.ars/lock.json. A missing file returns an empty v1
 // LockFile without creating any file on disk.
 func LoadLockFile(path string) (*LockFile, error) {
-	obj, version, exists, err := loadOptionalJSONDocument(path, "lock file")
+	obj, _, exists, err := loadOptionalJSONDocument(path, "lock file")
 	if err != nil {
 		return nil, err
 	}
@@ -134,11 +130,6 @@ func LoadLockFile(path string) (*LockFile, error) {
 	lf := NewLockFile()
 	if !exists {
 		return lf, nil
-	}
-
-	if version < CurrentSchemaVersion {
-		lf.hasMigration = true
-		lf.migratedFrom = version
 	}
 
 	for key, raw := range obj {
@@ -191,8 +182,6 @@ func SaveLockFile(path string, lf *LockFile) error {
 		path,
 		"lock file",
 		lf.SchemaVersion,
-		&lf.hasMigration,
-		&lf.migratedFrom,
 		obj,
 	)
 }
@@ -210,7 +199,7 @@ func LoadBackupEntry(path string) (*BackupEntry, error) {
 		return nil, err
 	}
 
-	version, err := checkSchemaVersion(path, obj)
+	_, err = checkSchemaVersion(path, obj)
 	if err != nil {
 		return nil, err
 	}
@@ -218,11 +207,6 @@ func LoadBackupEntry(path string) (*BackupEntry, error) {
 	be := &BackupEntry{
 		SchemaVersion: CurrentSchemaVersion,
 		extra:         map[string]jsontext.Value{},
-	}
-
-	if version < CurrentSchemaVersion {
-		be.hasMigration = true
-		be.migratedFrom = version
 	}
 
 	for key, raw := range obj {
@@ -314,7 +298,7 @@ func SaveBackupEntry(path string, be *BackupEntry) error {
 		return fmt.Errorf("create directory for backup entry %s: %w", path, err)
 	}
 
-	if oldVer, needBackup := migrationSourceVersion(be.hasMigration, be.migratedFrom, onDiskVersion, exists); needBackup {
+	if oldVer, needBackup := migrationSourceVersion(onDiskVersion, exists); needBackup {
 		if _, err := BackupBeforeMigration(
 			backupEntryHomeDir(path),
 			path,
@@ -329,9 +313,6 @@ func SaveBackupEntry(path string, be *BackupEntry) error {
 	if err := fsx.WriteFileAtomic(path, data, libraryFileMode, false); err != nil {
 		return fmt.Errorf("write backup entry %s: %w", path, err)
 	}
-
-	be.hasMigration = false
-	be.migratedFrom = 0
 
 	return nil
 }

@@ -359,3 +359,42 @@ func TestSaveConfigDirectOverwriteOfV0CreatesMigrationBackup(t *testing.T) {
 		t.Fatalf("expected direct overwrite migration backup, got %v (err=%v)", entries, err)
 	}
 }
+
+func TestSaveConfigLoadedV0ToNewPathOrAlreadyMigratedSkipsBogusBackup(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+
+	origPath := filepath.Join(home, "config.json")
+	if err := os.WriteFile(origPath, []byte(`{"schemaVersion": 0, "editor": "vim"}`), 0o600); err != nil {
+		t.Fatalf("write v0 config: %v", err)
+	}
+
+	cfg, err := LoadConfig(origPath)
+	if err != nil {
+		t.Fatalf("LoadConfig(v0) error = %v", err)
+	}
+
+	// Repro A: saving a v0-loaded config to a brand-new path must not fail with ENOENT.
+	newHome := t.TempDir()
+
+	newPath := filepath.Join(newHome, "config.json")
+	if err := SaveConfig(newPath, cfg); err != nil {
+		t.Fatalf("SaveConfig(newPath) error = %v", err)
+	}
+
+	// Repro B: if another process already migrated origPath to v1, saving must not
+	// create a mislabeled v0 backup of the v1 file.
+	if err := os.WriteFile(origPath, []byte(`{"schemaVersion": 1, "editor": "nano"}`), 0o600); err != nil {
+		t.Fatalf("write v1 config: %v", err)
+	}
+
+	if err := SaveConfig(origPath, cfg); err != nil {
+		t.Fatalf("SaveConfig(already-v1) error = %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(home, "backups"))
+	if err == nil && len(entries) > 0 {
+		t.Errorf("expected no pre-migration backup when disk is already v1, got %d entries", len(entries))
+	}
+}

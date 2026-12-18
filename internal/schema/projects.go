@@ -21,9 +21,7 @@ type ProjectsFile struct {
 	SchemaVersion int
 	Projects      map[string]ProjectEntry
 
-	extra        map[string]jsontext.Value
-	hasMigration bool
-	migratedFrom int
+	extra map[string]jsontext.Value
 }
 
 // NewProjectsFile returns an empty v1 ProjectsFile.
@@ -38,7 +36,7 @@ func NewProjectsFile() *ProjectsFile {
 // LoadProjectsFile reads ~/.ars/projects.json. A missing file returns an empty
 // v1 ProjectsFile without creating any file on disk.
 func LoadProjectsFile(path string) (*ProjectsFile, error) {
-	obj, version, exists, err := loadOptionalJSONDocument(path, "projects file")
+	obj, _, exists, err := loadOptionalJSONDocument(path, "projects file")
 	if err != nil {
 		return nil, err
 	}
@@ -46,11 +44,6 @@ func LoadProjectsFile(path string) (*ProjectsFile, error) {
 	pf := NewProjectsFile()
 	if !exists {
 		return pf, nil
-	}
-
-	if version < CurrentSchemaVersion {
-		pf.hasMigration = true
-		pf.migratedFrom = version
 	}
 
 	for key, raw := range obj {
@@ -100,8 +93,6 @@ func SaveProjectsFile(path string, pf *ProjectsFile) error {
 		path,
 		"projects file",
 		pf.SchemaVersion,
-		&pf.hasMigration,
-		&pf.migratedFrom,
 		obj,
 	)
 }

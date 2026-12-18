@@ -7,6 +7,7 @@
 package schema
 
 import (
+	"ars/internal/naming"
 	"encoding/json/jsontext"
 	"fmt"
 	"math"
@@ -72,9 +73,7 @@ type Config struct {
 	// extra preserves unknown top-level keys; hasMigration/migratedFrom record
 	// a load-time schemaVersion < CurrentSchemaVersion so SaveConfig backs up
 	// the pre-migration file before rewriting.
-	extra        map[string]jsontext.Value
-	hasMigration bool
-	migratedFrom int
+	extra map[string]jsontext.Value
 }
 
 // NewConfig returns an empty v1 Config with no overrides materialized.
@@ -88,7 +87,7 @@ func NewConfig() *Config {
 // LoadConfig reads and parses ~/.ars/config.json. A missing file is not an
 // error and returns an empty default Config without creating any file.
 func LoadConfig(path string) (*Config, error) {
-	obj, version, exists, err := loadOptionalJSONDocument(path, "config")
+	obj, _, exists, err := loadOptionalJSONDocument(path, "config")
 	if err != nil {
 		return nil, err
 	}
@@ -96,11 +95,6 @@ func LoadConfig(path string) (*Config, error) {
 	cfg := NewConfig()
 	if !exists {
 		return cfg, nil
-	}
-
-	if version < CurrentSchemaVersion {
-		cfg.hasMigration = true
-		cfg.migratedFrom = version
 	}
 
 	if err := decodeConfigFields(path, obj, cfg); err != nil {
@@ -340,8 +334,6 @@ func SaveConfig(path string, cfg *Config) error {
 		path,
 		"config",
 		cfg.SchemaVersion,
-		&cfg.hasMigration,
-		&cfg.migratedFrom,
 		obj,
 	)
 }
@@ -384,9 +376,9 @@ func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
 	}
 
 	if cfg.Profiles != nil {
-		profiles := make(map[string][]string, len(cfg.Profiles))
-		for name, skills := range cfg.Profiles {
-			profiles[name] = normalizeSortedUnique(skills)
+		profiles, err := validateProfileMap(cfg.Profiles)
+		if err != nil {
+			return nil, err
 		}
 
 		if err := setRawField(obj, profilesFieldKey, profiles); err != nil {
@@ -397,15 +389,25 @@ func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
 	return obj, nil
 }
 
-// encodeConfigScalars encodes non-nil top-level scalar/array overrides into obj.
+// encodeConfigScalars validates and encodes non-nil top-level scalar/array
+// overrides into obj.
 func encodeConfigScalars(obj map[string]jsontext.Value, cfg *Config) error {
 	if cfg.DefaultTargets != nil {
-		if err := setRawField(obj, KeyDefaultTargets, normalizeSortedUnique(*cfg.DefaultTargets)); err != nil {
+		normTargets, err := validateConfigTargetPaths(*cfg.DefaultTargets)
+		if err != nil {
+			return err
+		}
+
+		if err := setRawField(obj, KeyDefaultTargets, normTargets); err != nil {
 			return err
 		}
 	}
 
 	if cfg.IgnoreMode != nil {
+		if !IsValidIgnoreMode(*cfg.IgnoreMode) {
+			return fmt.Errorf("%w: invalid %s %q", ErrInvalidConfigVal, KeyIgnoreMode, *cfg.IgnoreMode)
+		}
+
 		if err := setRawField(obj, KeyIgnoreMode, *cfg.IgnoreMode); err != nil {
 			return err
 		}
@@ -420,11 +422,48 @@ func encodeConfigScalars(obj map[string]jsontext.Value, cfg *Config) error {
 	return nil
 }
 
-// encodeTokenBudgetMap serializes tb while preserving its unknown sibling keys.
+// validateConfigTargetPaths ensures defaultTargets is non-empty and every
+// entry is a valid normalized relative target path.
+func validateConfigTargetPaths(targets []string) ([]string, error) {
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("%w: %s must contain at least one target path", ErrInvalidConfigVal, KeyDefaultTargets)
+	}
+
+	return validateTargetPaths(targets)
+}
+
+// validateProfileMap validates profile names and their member skill names,
+// returning a normalized sorted/deduplicated copy.
+func validateProfileMap(src map[string][]string) (map[string][]string, error) {
+	out := make(map[string][]string, len(src))
+	for _, name := range sortedMapKeys(src) {
+		if err := naming.ValidateProfileName(name); err != nil {
+			return nil, fmt.Errorf("%w: invalid profile name %q: %w", ErrInvalidConfigVal, name, err)
+		}
+
+		skills := src[name]
+		for _, skill := range skills {
+			if err := naming.ValidateSkillName(skill); err != nil {
+				return nil, fmt.Errorf("%w: invalid skill name %q in profile %q: %w", ErrInvalidConfigVal, skill, name, err)
+			}
+		}
+
+		out[name] = normalizeSortedUnique(skills)
+	}
+
+	return out, nil
+}
+
+// encodeTokenBudgetMap validates and serializes tb while preserving its
+// unknown sibling keys.
 func encodeTokenBudgetMap(tb *TokenBudgetConfig) (map[string]jsontext.Value, error) {
 	obj := cloneExtraMap(tb.extra)
 
 	if tb.MaxMetadataTokens != nil {
+		if *tb.MaxMetadataTokens <= 0 {
+			return nil, fmt.Errorf("%w: %s must be a positive integer", ErrInvalidConfigVal, KeyMaxMetadataTokens)
+		}
+
 		if err := setRawField(obj, "maxMetadataTokens", *tb.MaxMetadataTokens); err != nil {
 			return nil, err
 		}
@@ -433,34 +472,53 @@ func encodeTokenBudgetMap(tb *TokenBudgetConfig) (map[string]jsontext.Value, err
 	return obj, nil
 }
 
-// encodeLintMap serializes lc while preserving its unknown sibling keys and
-// sorting/deduplicating ignoreRules.
+// encodeLintMap validates and serializes lc while preserving its unknown
+// sibling keys and sorting/deduplicating ignoreRules.
 func encodeLintMap(lc *LintConfig) (map[string]jsontext.Value, error) {
 	obj := cloneExtraMap(lc.extra)
 
-	if lc.MaxDescriptionChars != nil {
-		if err := setRawField(obj, "maxDescriptionChars", *lc.MaxDescriptionChars); err != nil {
-			return nil, err
-		}
+	if err := encodeLintPositiveInt(obj, "maxDescriptionChars", KeyMaxDescriptionChars, lc.MaxDescriptionChars); err != nil {
+		return nil, err
 	}
 
-	if lc.MaxBodyLines != nil {
-		if err := setRawField(obj, "maxBodyLines", *lc.MaxBodyLines); err != nil {
-			return nil, err
-		}
+	if err := encodeLintPositiveInt(obj, "maxBodyLines", KeyMaxBodyLines, lc.MaxBodyLines); err != nil {
+		return nil, err
 	}
 
 	if lc.OverlapThreshold != nil {
-		if err := setRawField(obj, "overlapThreshold", *lc.OverlapThreshold); err != nil {
+		f := *lc.OverlapThreshold
+		if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > 1 {
+			return nil, fmt.Errorf("%w: %s must be in (0, 1]", ErrInvalidConfigVal, KeyOverlapThreshold)
+		}
+
+		if err := setRawField(obj, "overlapThreshold", f); err != nil {
 			return nil, err
 		}
 	}
 
 	if lc.IgnoreRules != nil {
+		for _, rule := range *lc.IgnoreRules {
+			if !naming.IsValidLintRuleID(rule) {
+				return nil, fmt.Errorf("%w: unknown lint rule %q", ErrInvalidConfigVal, rule)
+			}
+		}
+
 		if err := setRawField(obj, "ignoreRules", normalizeSortedUnique(*lc.IgnoreRules)); err != nil {
 			return nil, err
 		}
 	}
 
 	return obj, nil
+}
+
+func encodeLintPositiveInt(obj map[string]jsontext.Value, field, key string, val *int) error {
+	if val == nil {
+		return nil
+	}
+
+	if *val <= 0 {
+		return fmt.Errorf("%w: %s must be a positive integer", ErrInvalidConfigVal, key)
+	}
+
+	return setRawField(obj, field, *val)
 }

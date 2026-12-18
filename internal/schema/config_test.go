@@ -240,3 +240,56 @@ func TestLoadConfigNormalizesAndRoundTripsAllFields(t *testing.T) {
 		t.Fatalf("SaveConfig full: %v", err)
 	}
 }
+
+func TestSaveConfigRejectsInvalidTypedFields(t *testing.T) {
+	t.Parallel()
+
+	badConfigs := []struct {
+		name string
+		cfg  *Config
+	}{
+		{
+			name: "empty defaultTargets",
+			cfg:  &Config{SchemaVersion: CurrentSchemaVersion, DefaultTargets: &[]string{}},
+		},
+		{
+			name: "escaping defaultTargets",
+			cfg:  &Config{SchemaVersion: CurrentSchemaVersion, DefaultTargets: &[]string{"../bad-target"}},
+		},
+		{
+			name: "invalid ignoreMode",
+			cfg:  &Config{SchemaVersion: CurrentSchemaVersion, IgnoreMode: new("bogus")},
+		},
+		{
+			name: "non-positive maxMetadataTokens",
+			cfg:  &Config{SchemaVersion: CurrentSchemaVersion, TokenBudget: &TokenBudgetConfig{MaxMetadataTokens: new(0)}},
+		},
+		{
+			name: "invalid overlapThreshold",
+			cfg:  &Config{SchemaVersion: CurrentSchemaVersion, Lint: &LintConfig{OverlapThreshold: new(2.0)}},
+		},
+		{
+			name: "unknown ignoreRules entry",
+			cfg:  &Config{SchemaVersion: CurrentSchemaVersion, Lint: &LintConfig{IgnoreRules: &[]string{"not-a-rule"}}},
+		},
+		{
+			name: "invalid profile name",
+			cfg:  &Config{SchemaVersion: CurrentSchemaVersion, Profiles: map[string][]string{"Bad_Name": {"valid"}}},
+		},
+		{
+			name: "invalid skill name in profile",
+			cfg:  &Config{SchemaVersion: CurrentSchemaVersion, Profiles: map[string][]string{"core": {"../evil"}}},
+		},
+	}
+
+	for _, tc := range badConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := SaveConfig(path, tc.cfg); !errors.Is(err, ErrInvalidConfigVal) {
+				t.Errorf("SaveConfig(%s) err = %v, want ErrInvalidConfigVal", tc.name, err)
+			}
+		})
+	}
+}

@@ -55,9 +55,7 @@ type Manifest struct {
 	Sources          map[string]SourceEntry
 	ProfileSnapshots map[string][]string
 
-	extra        map[string]jsontext.Value
-	hasMigration bool
-	migratedFrom int
+	extra map[string]jsontext.Value
 }
 
 // NewManifest returns an empty v1 Manifest with non-nil deterministic
@@ -88,17 +86,12 @@ func LoadManifest(path string) (*Manifest, error) {
 		return nil, err
 	}
 
-	version, err := checkSchemaVersion(path, obj)
+	_, err = checkSchemaVersion(path, obj)
 	if err != nil {
 		return nil, err
 	}
 
 	m := NewManifest()
-	if version < CurrentSchemaVersion {
-		m.hasMigration = true
-		m.migratedFrom = version
-	}
-
 	for key, raw := range obj {
 		if err := decodeManifestField(path, key, raw, m); err != nil {
 			return nil, err
@@ -715,7 +708,7 @@ func SaveManifest(path, homeDir string, m *Manifest) error {
 		return err
 	}
 
-	if oldVer, needBackup := migrationSourceVersion(m.hasMigration, m.migratedFrom, onDiskVersion, exists); needBackup {
+	if oldVer, needBackup := migrationSourceVersion(onDiskVersion, exists); needBackup {
 		projectRoot := filepath.Dir(path)
 		if _, err := BackupBeforeMigration(homeDir, path, oldVer, projectRoot, time.Now()); err != nil {
 			return err
@@ -727,9 +720,6 @@ func SaveManifest(path, homeDir string, m *Manifest) error {
 	if err := fsx.WriteFileAtomic(path, data, manifestFileMode, true); err != nil {
 		return fmt.Errorf("write manifest %s: %w", path, err)
 	}
-
-	m.hasMigration = false
-	m.migratedFrom = 0
 
 	return nil
 }
@@ -753,25 +743,8 @@ func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 		}
 	}
 
-	normTargets, err := validateTargetPaths(m.Targets)
-	if err != nil {
-		return nil, fmt.Errorf("encode targets: %w", err)
-	}
-
-	sliceFields := []struct {
-		key string
-		val []string
-	}{
-		{key: "targets", val: normTargets},
-		{key: profilesFieldKey, val: normalizeSortedUnique(m.Profiles)},
-		{key: "enabled", val: normalizeSortedUnique(m.Enabled)},
-		{key: "disabled", val: normalizeSortedUnique(m.Disabled)},
-	}
-
-	for _, f := range sliceFields {
-		if err := setRawField(obj, f.key, f.val); err != nil {
-			return nil, err
-		}
+	if err := encodeManifestSlices(obj, m); err != nil {
+		return nil, err
 	}
 
 	sourcesMap, err := encodeManifestSources(m.Sources)
@@ -783,9 +756,9 @@ func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 		return nil, err
 	}
 
-	snapshots := make(map[string][]string, len(m.ProfileSnapshots))
-	for name, skills := range m.ProfileSnapshots {
-		snapshots[name] = normalizeSortedUnique(skills)
+	snapshots, err := validateProfileMap(m.ProfileSnapshots)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := setRawField(obj, "profileSnapshots", snapshots); err != nil {
@@ -797,9 +770,63 @@ func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 
 // encodeManifestSources normalizes and encodes every entry in sources in sorted
 // skill-name order.
+func encodeManifestSlices(obj map[string]jsontext.Value, m *Manifest) error {
+	normTargets, err := validateTargetPaths(m.Targets)
+	if err != nil {
+		return fmt.Errorf("encode targets: %w", err)
+	}
+
+	profiles, err := validateIdentifierSlice(profilesFieldKey, m.Profiles, naming.ValidateProfileName)
+	if err != nil {
+		return err
+	}
+
+	enabled, err := validateIdentifierSlice("enabled", m.Enabled, naming.ValidateSkillName)
+	if err != nil {
+		return err
+	}
+
+	disabled, err := validateIdentifierSlice("disabled", m.Disabled, naming.ValidateSkillName)
+	if err != nil {
+		return err
+	}
+
+	sliceFields := []struct {
+		key string
+		val []string
+	}{
+		{key: "targets", val: normTargets},
+		{key: profilesFieldKey, val: profiles},
+		{key: "enabled", val: enabled},
+		{key: "disabled", val: disabled},
+	}
+
+	for _, f := range sliceFields {
+		if err := setRawField(obj, f.key, f.val); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateIdentifierSlice(field string, items []string, validate func(string) error) ([]string, error) {
+	for _, item := range items {
+		if err := validate(item); err != nil {
+			return nil, fmt.Errorf("%w: invalid %s identifier %q: %w", ErrInvalidConfigVal, field, item, err)
+		}
+	}
+
+	return normalizeSortedUnique(items), nil
+}
+
 func encodeManifestSources(sources map[string]SourceEntry) (map[string]map[string]jsontext.Value, error) {
 	sourcesMap := make(map[string]map[string]jsontext.Value, len(sources))
 	for _, skill := range sortedMapKeys(sources) {
+		if err := naming.ValidateSkillName(skill); err != nil {
+			return nil, fmt.Errorf("%w: invalid sources key %q: %w", ErrInvalidConfigVal, skill, err)
+		}
+
 		norm, err := NormalizeSourceEntry(sources[skill])
 		if err != nil {
 			return nil, fmt.Errorf("encode sources.%s: %w", skill, err)

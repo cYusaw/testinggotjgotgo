@@ -283,3 +283,52 @@ func TestManifestHardenedURLAndIdentifierValidation(t *testing.T) {
 		t.Fatal("expected SaveManifest with invalid ignoreMode to fail")
 	}
 }
+
+func TestSaveManifestRejectsInvalidIdentifiers(t *testing.T) {
+	t.Parallel()
+
+	badManifests := []struct {
+		name string
+		m    *Manifest
+	}{
+		{
+			name: "invalid profile",
+			m:    &Manifest{SchemaVersion: CurrentSchemaVersion, Targets: []string{DefaultTarget}, Profiles: []string{"INVALID"}},
+		},
+		{
+			name: "invalid enabled skill",
+			m:    &Manifest{SchemaVersion: CurrentSchemaVersion, Targets: []string{DefaultTarget}, Enabled: []string{"../bad-skill"}},
+		},
+		{
+			name: "invalid disabled skill",
+			m:    &Manifest{SchemaVersion: CurrentSchemaVersion, Targets: []string{DefaultTarget}, Disabled: []string{"BAD"}},
+		},
+		{
+			name: "invalid sources key",
+			m: &Manifest{
+				SchemaVersion: CurrentSchemaVersion,
+				Targets:       []string{DefaultTarget},
+				Sources:       map[string]SourceEntry{"BAD_KEY": {Source: "https://github.com/acme/repo.git"}},
+			},
+		},
+		{
+			name: "invalid profileSnapshots skill",
+			m: &Manifest{
+				SchemaVersion:    CurrentSchemaVersion,
+				Targets:          []string{DefaultTarget},
+				ProfileSnapshots: map[string][]string{"core": {"../evil"}},
+			},
+		},
+	}
+
+	for _, tc := range badManifests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			if err := SaveManifest(filepath.Join(dir, "ars.json"), dir, tc.m); !errors.Is(err, ErrInvalidConfigVal) {
+				t.Errorf("SaveManifest(%s) err = %v, want ErrInvalidConfigVal", tc.name, err)
+			}
+		})
+	}
+}

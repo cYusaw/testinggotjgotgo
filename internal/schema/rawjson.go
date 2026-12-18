@@ -227,13 +227,11 @@ func loadOptionalJSONDocument(path, label string) (map[string]jsontext.Value, in
 
 // saveLibraryJSONDocument validates version guards, encodes obj canonically,
 // creates a migration backup when upgrading an older schemaVersion, atomically
-// writes path with mode 0600, and clears the in-memory migration flags.
+// writes path with mode 0600.
 func saveLibraryJSONDocument(
 	path string,
 	label string,
 	schemaVersion int,
-	hasMigration *bool,
-	migratedFrom *int,
 	obj map[string]jsontext.Value,
 ) error {
 	onDiskVersion, exists, err := guardWriteVersion(path, schemaVersion)
@@ -250,7 +248,7 @@ func saveLibraryJSONDocument(
 		return fmt.Errorf("create directory for %s %s: %w", label, path, err)
 	}
 
-	if oldVer, needBackup := migrationSourceVersion(*hasMigration, *migratedFrom, onDiskVersion, exists); needBackup {
+	if oldVer, needBackup := migrationSourceVersion(onDiskVersion, exists); needBackup {
 		if _, err := BackupBeforeMigration(filepath.Dir(path), path, oldVer, "", time.Now()); err != nil {
 			return err
 		}
@@ -259,9 +257,6 @@ func saveLibraryJSONDocument(
 	if err := fsx.WriteFileAtomic(path, data, libraryFileMode, false); err != nil {
 		return fmt.Errorf("write %s %s: %w", label, path, err)
 	}
-
-	*hasMigration = false
-	*migratedFrom = 0
 
 	return nil
 }
@@ -549,15 +544,11 @@ func guardWriteVersion(path string, version int) (int, bool, error) {
 }
 
 // migrationSourceVersion determines whether a pre-migration backup is required
-// before writing, checking both the on-disk version (covering direct overwrites
-// without a prior Load) and the in-memory migration flag recorded during Load.
-func migrationSourceVersion(hasMigration bool, migratedFrom, onDiskVersion int, exists bool) (int, bool) {
+// before writing by checking whether the target file exists on disk at an
+// older schema version.
+func migrationSourceVersion(onDiskVersion int, exists bool) (int, bool) {
 	if exists && onDiskVersion < CurrentSchemaVersion {
 		return onDiskVersion, true
-	}
-
-	if hasMigration && migratedFrom < CurrentSchemaVersion {
-		return migratedFrom, true
 	}
 
 	return 0, false

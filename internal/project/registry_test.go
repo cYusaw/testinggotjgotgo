@@ -1,0 +1,119 @@
+package project
+
+import (
+	"ars/internal/schema"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestRegistryLifecycleAndResilience(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	base := t.TempDir()
+
+	projA := filepath.Join(base, "proj-a")
+	projB := filepath.Join(base, "proj-b")
+	projCorrupt := filepath.Join(base, "proj-corrupt")
+	projDeleted := filepath.Join(base, "proj-deleted")
+
+	for _, dir := range []string{projA, projB, projCorrupt, projDeleted} {
+		mustMkdirAll(t, dir)
+	}
+
+	mA := schema.NewManifest()
+	mA.Profiles = []string{testProfileCore}
+	mA.Enabled = []string{"extra"}
+	mustSaveManifest(t, projA, homeDir, mA)
+
+	mB := schema.NewManifest()
+	mB.Enabled = []string{"solo"}
+	mustSaveManifest(t, projB, homeDir, mB)
+
+	mustWriteFile(t, filepath.Join(projCorrupt, ManifestFilename), "{bad json")
+
+	aliasA := filepath.Join(base, "alias-a")
+	mustSymlink(t, projA, aliasA)
+
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+
+	for _, p := range []string{projA, aliasA, projB, projCorrupt, projDeleted} {
+		if err := RegisterProject(homeDir, p, now); err != nil {
+			t.Fatalf("RegisterProject(%s): %v", p, err)
+		}
+	}
+
+	if err := os.RemoveAll(projDeleted); err != nil {
+		t.Fatalf("remove projDeleted: %v", err)
+	}
+
+	canonA := mustCanonicalRoot(t, projA)
+	canonB := mustCanonicalRoot(t, projB)
+
+	assertRegistryQueries(t, homeDir, canonA, canonB)
+}
+
+func mustSaveManifest(t *testing.T, projDir, homeDir string, m *schema.Manifest) {
+	t.Helper()
+
+	if err := schema.SaveManifest(filepath.Join(projDir, ManifestFilename), homeDir, m); err != nil {
+		t.Fatalf("save manifest in %s: %v", projDir, err)
+	}
+}
+
+func mustCanonicalRoot(t *testing.T, dir string) string {
+	t.Helper()
+
+	canon, err := CanonicalRoot(dir)
+	if err != nil {
+		t.Fatalf("CanonicalRoot(%s): %v", dir, err)
+	}
+
+	return canon
+}
+
+func assertRegistryQueries(t *testing.T, homeDir, canonA, canonB string) {
+	t.Helper()
+
+	all, err := AllProjects(homeDir)
+	if err != nil {
+		t.Fatalf("AllProjects: %v", err)
+	}
+
+	gotRoots := make([]string, 0, len(all))
+	for _, p := range all {
+		gotRoots = append(gotRoots, p.Root)
+	}
+
+	wantRoots := []string{canonA, canonB}
+	slices.Sort(wantRoots)
+
+	if !slices.Equal(gotRoots, wantRoots) {
+		t.Fatalf("AllProjects roots = %v, want %v", gotRoots, wantRoots)
+	}
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{}
+	cfg.Profiles[testProfileCore] = []string{"shared-skill"}
+
+	refs, err := ReferencingProjects(homeDir, "shared-skill", cfg)
+	if err != nil {
+		t.Fatalf("ReferencingProjects: %v", err)
+	}
+
+	if !slices.Equal(refs, []string{canonA}) {
+		t.Fatalf("ReferencingProjects = %v, want [%s]", refs, canonA)
+	}
+
+	usingCore, err := ProjectsUsingProfile(homeDir, testProfileCore)
+	if err != nil {
+		t.Fatalf("ProjectsUsingProfile: %v", err)
+	}
+
+	if !slices.Equal(usingCore, []string{canonA}) {
+		t.Fatalf("ProjectsUsingProfile = %v, want [%s]", usingCore, canonA)
+	}
+}

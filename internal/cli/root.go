@@ -175,17 +175,12 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 	// --help short-circuits before spec.run and still rejects --json for
 	// consistency with "ars help --json".
 	if global.Help && spec.name != cmdHelpName {
-		if global.JSON {
-			return handleCommandError(
-				ctx,
-				env,
-				&UsageError{Message: "command \"help\" does not support --json"},
-				true,
-			)
-		}
+		return dispatchCommandHelp(ctx, env, spec, global.JSON)
+	}
 
-		if err := printCommandHelp(env.stdout, spec); err != nil {
-			return handleCommandError(ctx, env, err, false)
+	if global.Version {
+		if err := writeVersionOutput(env); err != nil {
+			return handleCommandError(ctx, env, err, global.JSON)
 		}
 
 		return ExitOK
@@ -193,6 +188,24 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 
 	if err := spec.run(ctx, env, parsed); err != nil {
 		return handleCommandError(ctx, env, err, global.JSON)
+	}
+
+	return ExitOK
+}
+
+// dispatchCommandHelp prints per-command help or rejects --help --json.
+func dispatchCommandHelp(ctx context.Context, env *runEnv, spec commandSpec, jsonMode bool) int {
+	if jsonMode {
+		return handleCommandError(
+			ctx,
+			env,
+			&UsageError{Message: "command \"help\" does not support --json"},
+			true,
+		)
+	}
+
+	if err := printCommandHelp(env.stdout, spec); err != nil {
+		return handleCommandError(ctx, env, err, false)
 	}
 
 	return ExitOK
@@ -438,6 +451,11 @@ func runVersion(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 		}
 	}
 
+	return writeVersionOutput(env)
+}
+
+// writeVersionOutput emits the CLI version in JSON or plain-text format.
+func writeVersionOutput(env *runEnv) error {
 	if env.global.JSON {
 		return WriteJSON(env.stdout, VersionOutput{Version: Version}, env.stdoutIsTTY)
 	}

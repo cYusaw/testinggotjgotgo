@@ -115,7 +115,7 @@ func TestRun_HelpAndVersion(t *testing.T) {
 		},
 		{
 			name:       "version flag prints version",
-			args:       []string{"--version"},
+			args:       []string{testFlagVersion},
 			wantCode:   ExitOK,
 			wantStdout: "ars " + Version,
 		},
@@ -409,7 +409,7 @@ func TestSubcommandHelpPrintsFlags(t *testing.T) {
 
 	var lintOut, lintErr bytes.Buffer
 
-	code := runWithOptions(t.Context(), []string{"lint", testHelpArg}, runOptions{
+	code := runWithOptions(t.Context(), []string{testCmdLint, testHelpArg}, runOptions{
 		stdin:  strings.NewReader(""),
 		stdout: &lintOut,
 		stderr: &lintErr,
@@ -447,7 +447,7 @@ func TestSubcommandFlagValueJSONDoesNotEnableJSONEnvelope(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := runWithOptions(t.Context(), []string{"lint", testRuleArg, testFlagJSON, "--unknown-flag"}, runOptions{
+	code := runWithOptions(t.Context(), []string{testCmdLint, testRuleArg, testFlagJSON, "--unknown-flag"}, runOptions{
 		stdin:  strings.NewReader(""),
 		stdout: &stdout,
 		stderr: &stderr,
@@ -458,5 +458,44 @@ func TestSubcommandFlagValueJSONDoesNotEnableJSONEnvelope(t *testing.T) {
 
 	if stdout.Len() != 0 {
 		t.Errorf("expected no JSON error envelope on stdout when --json is a value to --rule, got %q", stdout.String())
+	}
+}
+
+const testFlagVersion = "--version"
+
+func TestGlobalVersionFlagWithSubcommands(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		args       []string
+		wantSubstr string
+	}{
+		{name: "lint --version", args: []string{testCmdLint, testFlagVersion}, wantSubstr: "ars " + Version},
+		{name: "--version lint", args: []string{testFlagVersion, testCmdLint}, wantSubstr: "ars " + Version},
+		{name: "lint --all --version", args: []string{testCmdLint, "--all", testFlagVersion}, wantSubstr: "ars " + Version},
+		{name: "budget --all -V", args: []string{"budget", "--all", "-V"}, wantSubstr: "ars " + Version},
+		{name: "lint --version --json", args: []string{testCmdLint, testFlagVersion, testFlagJSON}, wantSubstr: `"version":"` + Version + `"`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout, stderr bytes.Buffer
+
+			code := runWithOptions(t.Context(), tc.args, runOptions{
+				stdin:  strings.NewReader(""),
+				stdout: &stdout,
+				stderr: &stderr,
+			})
+			if code != ExitOK {
+				t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+
+			if !strings.Contains(stdout.String(), tc.wantSubstr) {
+				t.Errorf("stdout = %q, want substring %q", stdout.String(), tc.wantSubstr)
+			}
+		})
 	}
 }

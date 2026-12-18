@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -101,6 +102,10 @@ func AllocateBackupDir(homeDir, skill string, now time.Time) (string, string, er
 	backupsDir := SkillBackupsDir(homeDir)
 	if err := os.MkdirAll(backupsDir, libraryDirPerm); err != nil {
 		return "", "", fmt.Errorf("create skill backups directory %q: %w", backupsDir, err)
+	}
+
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 
 	baseTS := now.UTC().Format(backupTimeLayout)
@@ -196,7 +201,6 @@ func SkillsWithBackups(homeDir string) ([]string, error) {
 	}
 
 	seen := make(map[string]struct{})
-	skills := make([]string, 0, len(entries))
 
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -208,15 +212,13 @@ func SkillsWithBackups(homeDir string) ([]string, error) {
 			continue
 		}
 
-		if _, dup := seen[skill]; dup {
-			continue
-		}
-
 		seen[skill] = struct{}{}
-		skills = append(skills, skill)
 	}
 
-	slices.Sort(skills)
+	skills := slices.Sorted(maps.Keys(seen))
+	if skills == nil {
+		return []string{}, nil
+	}
 
 	return skills, nil
 }
@@ -297,6 +299,10 @@ func matchBackupSelector(skill, selector string, records []BackupRecord) (Backup
 // PruneBackups deletes excess skill backups beyond the configured retention
 // count. It never touches <homeDir>/backups/migrations/.
 func PruneBackups(ctx context.Context, opts PruneOptions) (PruneResult, error) {
+	if err := ctx.Err(); err != nil {
+		return PruneResult{}, err
+	}
+
 	keep, err := resolveKeepCount(opts)
 	if err != nil {
 		return PruneResult{}, err
@@ -317,7 +323,7 @@ func PruneBackups(ctx context.Context, opts PruneOptions) (PruneResult, error) {
 		return PruneResult{}, err
 	}
 
-	res, execErr := executePruneBackupsLocked(opts.HomeDir, opts.Skill, keep)
+	res, execErr := executePruneBackupsLocked(ctx, opts.HomeDir, opts.Skill, keep)
 	unlockErr := lock.Unlock()
 
 	if execErr != nil {
@@ -431,7 +437,7 @@ func planPruneBackups(homeDir, skillFilter string, keep int) (PruneResult, error
 }
 
 // executePruneBackupsLocked deletes targeted backups while holding the library lock.
-func executePruneBackupsLocked(homeDir, skillFilter string, keep int) (PruneResult, error) {
+func executePruneBackupsLocked(ctx context.Context, homeDir, skillFilter string, keep int) (PruneResult, error) {
 	victims, err := selectPruneVictims(homeDir, skillFilter, keep)
 	if err != nil {
 		return PruneResult{}, err
@@ -445,6 +451,10 @@ func executePruneBackupsLocked(homeDir, skillFilter string, keep int) (PruneResu
 	}
 
 	for _, rec := range victims {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+
 		if err := os.RemoveAll(rec.DirPath); err != nil {
 			return res, fmt.Errorf("remove backup %q: %w", rec.DirPath, err)
 		}
@@ -470,21 +480,14 @@ func selectPruneVictims(homeDir, skillFilter string, keep int) ([]BackupRecord, 
 	}
 
 	bySkill := make(map[string][]BackupRecord)
-	skillOrder := make([]string, 0)
 
 	for _, rec := range records {
-		if _, exists := bySkill[rec.Skill]; !exists {
-			skillOrder = append(skillOrder, rec.Skill)
-		}
-
 		bySkill[rec.Skill] = append(bySkill[rec.Skill], rec)
 	}
 
-	slices.Sort(skillOrder)
-
 	victims := make([]BackupRecord, 0)
 
-	for _, skill := range skillOrder {
+	for _, skill := range slices.Sorted(maps.Keys(bySkill)) {
 		group := bySkill[skill]
 		if keep >= len(group) {
 			continue
@@ -527,6 +530,15 @@ func validateBackupSelector(skill, selector string) error {
 func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) {
 	entryPath := filepath.Join(dirPath, lockEntryName)
 
+	metaInfo, statErr := os.Lstat(entryPath)
+	if statErr != nil {
+		return BackupRecord{}, fmt.Errorf("stat backup metadata %q: %w", entryPath, statErr)
+	}
+
+	if !metaInfo.Mode().IsRegular() {
+		return BackupRecord{}, fmt.Errorf("backup metadata %q must be a regular file", entryPath)
+	}
+
 	be, err := schema.LoadBackupEntry(entryPath)
 	if err != nil {
 		return BackupRecord{}, fmt.Errorf("load backup metadata %q: %w", entryPath, err)
@@ -541,10 +553,7 @@ func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) 
 		return BackupRecord{}, err
 	}
 
-	metaSize := int64(0)
-	if info, statErr := os.Lstat(entryPath); statErr == nil && info.Mode().IsRegular() {
-		metaSize = info.Size()
-	}
+	metaSize := metaInfo.Size()
 
 	return BackupRecord{
 		Skill:      skill,

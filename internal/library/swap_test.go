@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -201,7 +202,7 @@ func TestSwapStoreEntry_RollbackOnInstallFailure(t *testing.T) {
 		t.Fatalf("original store dir was not rolled back: %v", readErr)
 	}
 
-	if string(data) == "" || filepath.Base(storePath) != skill {
+	if !strings.Contains(string(data), "original-body") {
 		t.Fatalf("unexpected rolled-back content: %q", string(data))
 	}
 
@@ -276,7 +277,7 @@ func TestSwapStoreEntry_LinkedStoreNeverTouchesExternalTarget(t *testing.T) {
 		t.Fatalf("external target was damaged: %v", err)
 	}
 
-	if len(extData) == 0 {
+	if !strings.Contains(string(extData), "precious-external-content") {
 		t.Fatalf("external SKILL.md unexpectedly empty")
 	}
 
@@ -485,4 +486,106 @@ func TestSwapStoreEntry_ReconcilesDriftedSymlinkBackupEntry(t *testing.T) {
 	if rec.Kind != schema.KindLinked || rec.Entry.Path != externalDir {
 		t.Fatalf("expected reconciled linked backup pointing to %q, got kind=%q path=%q", externalDir, rec.Kind, rec.Entry.Path)
 	}
+}
+
+func TestSwapStoreEntry_RollbackOnSaveLockFailure(t *testing.T) {
+	t.Parallel()
+
+	t.Run("existing regular dir restored and lockfile map reverted", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		skill := testLibSkillAlpha
+		storePath := SkillStorePath(homeDir, skill)
+		writeTestSkillDir(t, storePath, skill, "original-regular")
+
+		// Place a directory at lock.json so schema.SaveLockFile fails after step 2.
+		if err := os.MkdirAll(LockFilePath(homeDir), 0o700); err != nil {
+			t.Fatalf("mkdir lock.json blocker: %v", err)
+		}
+
+		stage, err := NewStageDir(homeDir)
+		if err != nil {
+			t.Fatalf("NewStageDir: %v", err)
+		}
+
+		defer func() { _ = stage.Cleanup() }()
+
+		stagedSkill := filepath.Join(stage.Path, "skill")
+		writeTestSkillDir(t, stagedSkill, skill, "replacement-body")
+
+		origEntry := schema.LockEntry{
+			Kind:        schema.KindAuthored,
+			ContentHash: testLibHashABC,
+			InstalledAt: testLibTimeStr,
+			UpdatedAt:   testLibTimeStr,
+		}
+		lf := schema.NewLockFile()
+		lf.Skills[skill] = origEntry
+
+		_, err = SwapStoreEntry(SwapRequest{
+			HomeDir:       homeDir,
+			Skill:         skill,
+			StagedDir:     stagedSkill,
+			TargetKind:    schema.KindAuthored,
+			BackupReason:  schema.ReasonPreRestore,
+			ExistingEntry: &origEntry,
+			NewEntry: schema.LockEntry{
+				Kind:        schema.KindAuthored,
+				ContentHash: "sha256:new",
+				InstalledAt: testLibTimeStr,
+				UpdatedAt:   testLibTimeStr,
+			},
+		}, lf)
+		if err == nil {
+			t.Fatalf("expected SaveLockFile failure")
+		}
+
+		data, readErr := fsx.ReadFileContained(storePath, "SKILL.md")
+		if readErr != nil || !strings.Contains(string(data), "original-regular") {
+			t.Fatalf("original store dir not restored on SaveLockFile rollback: err=%v data=%q", readErr, string(data))
+		}
+
+		if lf.Skills[skill].ContentHash != testLibHashABC {
+			t.Fatalf("in-memory lockfile entry not reverted: %+v", lf.Skills[skill])
+		}
+	})
+
+	t.Run("new linked install removed when store was absent", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		skill := testLibSkillAlpha
+		extDir := filepath.Join(t.TempDir(), "ext-skill")
+		writeTestSkillDir(t, extDir, skill, "ext-body")
+
+		if err := os.MkdirAll(LockFilePath(homeDir), 0o700); err != nil {
+			t.Fatalf("mkdir lock.json blocker: %v", err)
+		}
+
+		lf := schema.NewLockFile()
+
+		_, err := SwapStoreEntry(SwapRequest{
+			HomeDir:    homeDir,
+			Skill:      skill,
+			LinkTarget: extDir,
+			TargetKind: schema.KindLinked,
+			NewEntry: schema.LockEntry{
+				Kind:        schema.KindLinked,
+				Path:        extDir,
+				InstalledAt: testLibTimeStr,
+			},
+		}, lf)
+		if err == nil {
+			t.Fatalf("expected SaveLockFile failure")
+		}
+
+		if _, statErr := os.Lstat(SkillStorePath(homeDir, skill)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected installed symlink removed on rollback, got err=%v", statErr)
+		}
+
+		if _, exists := lf.Skills[skill]; exists {
+			t.Fatalf("expected in-memory lockfile entry deleted on rollback")
+		}
+	})
 }

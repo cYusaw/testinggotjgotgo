@@ -118,7 +118,14 @@ func runRestore(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	selector := parsed.Strings[flagBackup]
+	selector, backupSet := parsed.Strings[flagBackup]
+	if backupSet && strings.TrimSpace(selector) == "" {
+		return &UsageError{
+			Message: "--backup cannot be empty",
+			Hint:    "omit --backup, pass 'latest', or pass a backup timestamp or prefix",
+		}
+	}
+
 	diffOnly := parsed.Bools[flagDiff]
 	force := parsed.Bools[flagForce]
 
@@ -182,15 +189,22 @@ func resolveRestoreSkill(env *runEnv, homeDir string, positionals []string) (str
 }
 
 // buildRestorePickerItems populates PickerItems with backup counts and newest
-// timestamps for each skill with saved backups.
+// timestamps for each skill with saved backups using a single backup scan.
 func buildRestorePickerItems(homeDir string, skills []string) ([]PickerItem, error) {
+	allRecs, _, err := library.ListBackups(homeDir, "")
+	if err != nil {
+		return nil, mapLibraryError(err)
+	}
+
+	bySkill := make(map[string][]library.BackupRecord, len(skills))
+	for _, rec := range allRecs {
+		bySkill[rec.Skill] = append(bySkill[rec.Skill], rec)
+	}
+
 	items := make([]PickerItem, 0, len(skills))
 
 	for _, name := range skills {
-		recs, _, err := library.ListBackups(homeDir, name)
-		if err != nil {
-			return nil, mapLibraryError(err)
-		}
+		recs := bySkill[name]
 
 		meta := ""
 		if len(recs) > 0 {
@@ -241,6 +255,10 @@ func confirmRestoreOverwrite(
 
 // writeRestoreOutput formats the restore result as JSON or human-readable text.
 func writeRestoreOutput(env *runEnv, res library.RestoreResult) error {
+	if !res.DiffOnly {
+		emitVerboseLibraryActions(env, res.Actions, res.DryRun)
+	}
+
 	if env.global.JSON {
 		envelope := NewMutatingEnvelope("restore", res.DryRun || res.DiffOnly)
 		envelope.Actions = toLibraryActionItems(res.Actions)
@@ -250,19 +268,7 @@ func writeRestoreOutput(env *runEnv, res library.RestoreResult) error {
 	}
 
 	if res.DiffOnly {
-		if res.DiffText == "" {
-			if !env.global.Quiet {
-				_, _ = fmt.Fprintf(env.stdout, "No differences between current %s and backup %s.\n", res.Skill, res.BackupTimestamp)
-			}
-
-			return nil
-		}
-
-		if _, err := fmt.Fprint(env.stdout, res.DiffText); err != nil {
-			return fmt.Errorf("write diff output: %w", err)
-		}
-
-		return nil
+		return writeRestoreDiffOutput(env, res)
 	}
 
 	for _, w := range res.Warnings {
@@ -276,25 +282,67 @@ func writeRestoreOutput(env *runEnv, res library.RestoreResult) error {
 	}
 
 	if res.DryRun {
-		for _, a := range res.Actions {
-			_, _ = fmt.Fprintf(env.stdout, "%s%s\n", dryRunPrefix, a.Detail)
-		}
-
-		return nil
+		return writeRestoreDryRunOutput(env, res.Actions)
 	}
 
 	if res.PreRestoreBackup != "" {
-		_, _ = fmt.Fprintf(env.stdout, "Saved pre-restore backup %s for %s.\n", res.PreRestoreBackup, res.Skill)
+		if _, err := fmt.Fprintf(
+			env.stdout,
+			"Saved pre-restore backup %s for %s.\n",
+			res.PreRestoreBackup,
+			res.Skill,
+		); err != nil {
+			return fmt.Errorf("write restore output: %w", err)
+		}
 	}
 
-	_, _ = fmt.Fprintf(
+	if _, err := fmt.Fprintf(
 		env.stdout,
 		"Restored %s from backup %s (%s). Affected registered projects: %d.\n",
 		res.Skill,
 		res.BackupTimestamp,
 		res.BackupKind,
 		len(res.AffectedProjects),
-	)
+	); err != nil {
+		return fmt.Errorf("write restore output: %w", err)
+	}
+
+	return nil
+}
+
+// writeRestoreDryRunOutput prints planned restore actions in --dry-run mode.
+func writeRestoreDryRunOutput(env *runEnv, actions []library.Action) error {
+	for _, a := range actions {
+		if _, err := fmt.Fprintf(env.stdout, "%s%s\n", dryRunPrefix, a.Detail); err != nil {
+			return fmt.Errorf("write dry-run output: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// writeRestoreDiffOutput renders human-readable output for "ars restore --diff".
+func writeRestoreDiffOutput(env *runEnv, res library.RestoreResult) error {
+	if res.DiffText != "" {
+		if _, err := fmt.Fprint(env.stdout, res.DiffText); err != nil {
+			return fmt.Errorf("write diff output: %w", err)
+		}
+
+		return nil
+	}
+
+	if env.global.Quiet {
+		return nil
+	}
+
+	if _, err := fmt.Fprintf(
+		env.stdout,
+		"No differences between current %s and backup %s.\n",
+		res.Skill,
+		res.BackupTimestamp,
+	); err != nil {
+		return fmt.Errorf("write diff output: %w", err)
+	}
 
 	return nil
 }
@@ -306,7 +354,7 @@ func runBackups(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	sub, args := parseBackupsSubcommand(parsed.Positionals)
+	sub, args := parseBackupsSubcommand(parsed.Positionals, parsed)
 
 	switch sub {
 	case backupsSubList:
@@ -323,8 +371,9 @@ func runBackups(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 }
 
 // parseBackupsSubcommand resolves the subcommand for "ars backups", treating
-// bare "ars backups" and "ars backups <skill>" as "list".
-func parseBackupsSubcommand(positionals []string) (string, []string) {
+// bare "ars backups" and valid single-skill "ars backups <skill>" (without
+// prune-only flags) as "list".
+func parseBackupsSubcommand(positionals []string, parsed *ParsedFlags) (string, []string) {
 	if len(positionals) == 0 {
 		return backupsSubList, nil
 	}
@@ -333,7 +382,10 @@ func parseBackupsSubcommand(positionals []string) (string, []string) {
 	case backupsSubList, backupsSubPrune:
 		return positionals[0], positionals[1:]
 	default:
-		if len(positionals) == 1 {
+		_, keepSet := parsed.Ints[flagKeep]
+		hasPruneFlags := keepSet || parsed.Bools[flagAll] || parsed.Bools[flagForce]
+
+		if len(positionals) == 1 && !hasPruneFlags && naming.ValidateSkillName(positionals[0]) == nil {
 			return backupsSubList, positionals
 		}
 
@@ -406,22 +458,7 @@ func writeBackupsListHuman(
 	totalSize int64,
 ) error {
 	if len(records) == 0 {
-		if skillFilter == "" {
-			_, _ = fmt.Fprintln(env.stdout, "No skill backups found.")
-
-			return nil
-		}
-
-		_, _ = fmt.Fprintf(env.stdout, "No backups found for skill %q.\n", skillFilter)
-
-		allSkills, err := library.SkillsWithBackups(homeDir)
-		if err == nil {
-			if suggestions := naming.Suggest(skillFilter, allSkills, 3); len(suggestions) > 0 {
-				_, _ = fmt.Fprintf(env.stderr, "Did you mean: %s?\n", strings.Join(suggestions, ", "))
-			}
-		}
-
-		return nil
+		return writeBackupsListEmpty(env, homeDir, skillFilter)
 	}
 
 	for _, rec := range records {
@@ -430,7 +467,7 @@ func writeBackupsListHuman(
 			kindInfo += "@" + rec.Ref
 		}
 
-		_, _ = fmt.Fprintf(
+		if _, err := fmt.Fprintf(
 			env.stdout,
 			"%s  %s  %-14s  %-14s  %d files  %d bytes\n",
 			rec.Skill,
@@ -439,10 +476,41 @@ func writeBackupsListHuman(
 			kindInfo,
 			rec.FileCount,
 			rec.SizeBytes,
-		)
+		); err != nil {
+			return fmt.Errorf("write backups list: %w", err)
+		}
 	}
 
-	_, _ = fmt.Fprintf(env.stdout, "Total: %d backup(s), %d bytes\n", len(records), totalSize)
+	if _, err := fmt.Fprintf(env.stdout, "Total: %d backup(s), %d bytes\n", len(records), totalSize); err != nil {
+		return fmt.Errorf("write backups list: %w", err)
+	}
+
+	return nil
+}
+
+// writeBackupsListEmpty prints the empty-state message and optional fuzzy skill
+// suggestions for "ars backups list".
+func writeBackupsListEmpty(env *runEnv, homeDir, skillFilter string) error {
+	if skillFilter == "" {
+		if _, err := fmt.Fprintln(env.stdout, "No skill backups found."); err != nil {
+			return fmt.Errorf("write backups list: %w", err)
+		}
+
+		return nil
+	}
+
+	if _, err := fmt.Fprintf(env.stdout, "No backups found for skill %q.\n", skillFilter); err != nil {
+		return fmt.Errorf("write backups list: %w", err)
+	}
+
+	allSkills, err := library.SkillsWithBackups(homeDir)
+	if err != nil {
+		return mapLibraryError(err)
+	}
+
+	if suggestions := naming.Suggest(skillFilter, allSkills, 3); len(suggestions) > 0 {
+		_, _ = fmt.Fprintf(env.stderr, "Did you mean: %s?\n", strings.Join(suggestions, ", "))
+	}
 
 	return nil
 }
@@ -543,6 +611,12 @@ func confirmPruneAll(env *runEnv, skillFilter string, all, keepSet bool, keepVal
 
 // writePruneOutput formats PruneResult as JSON or human-readable text.
 func writePruneOutput(env *runEnv, res library.PruneResult) error {
+	if len(res.Actions) == 0 && env.global.Verbose {
+		_, _ = fmt.Fprintln(env.stderr, "verbose: no backups exceeded retention; nothing to prune")
+	} else {
+		emitVerboseLibraryActions(env, res.Actions, res.DryRun)
+	}
+
 	if env.global.JSON {
 		envelope := NewMutatingEnvelope("backups prune", res.DryRun)
 		envelope.Actions = toLibraryActionItems(res.Actions)
@@ -556,25 +630,46 @@ func writePruneOutput(env *runEnv, res library.PruneResult) error {
 	}
 
 	if res.DryRun {
-		_, _ = fmt.Fprintf(
+		if _, err := fmt.Fprintf(
 			env.stdout,
 			"%sWould remove %d backup(s), freeing %d bytes.\n",
 			dryRunPrefix,
 			res.DeletedCount,
 			res.FreedBytes,
-		)
+		); err != nil {
+			return fmt.Errorf("write prune output: %w", err)
+		}
 
 		return nil
 	}
 
-	_, _ = fmt.Fprintf(
+	if _, err := fmt.Fprintf(
 		env.stdout,
 		"Removed %d backup(s), freed %d bytes.\n",
 		res.DeletedCount,
 		res.FreedBytes,
-	)
+	); err != nil {
+		return fmt.Errorf("write prune output: %w", err)
+	}
 
 	return nil
+}
+
+// emitVerboseLibraryActions logs each planned or applied library mutation to
+// stderr when --verbose is active.
+func emitVerboseLibraryActions(env *runEnv, actions []library.Action, dryRun bool) {
+	if !env.global.Verbose {
+		return
+	}
+
+	prefix := "verbose: "
+	if dryRun {
+		prefix = "verbose: [dry-run] "
+	}
+
+	for _, a := range actions {
+		_, _ = fmt.Fprintf(env.stderr, "%s%s\n", prefix, a.Detail)
+	}
 }
 
 // confirmPrompt writes a y/N confirmation prompt to stderr and reads a single

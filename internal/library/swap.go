@@ -7,6 +7,7 @@ import (
 	"ars/internal/fsx"
 	"ars/internal/naming"
 	"ars/internal/schema"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -138,10 +139,20 @@ func prepareSwap(req SwapRequest, lf *schema.LockFile) error {
 		return fmt.Errorf("create store directory: %w", err)
 	}
 
+	if !schema.IsValidSkillKind(req.NewEntry.Kind) {
+		return fmt.Errorf("invalid target skill kind %q for %q", req.NewEntry.Kind, req.Skill)
+	}
+
 	if req.TargetKind == schema.KindLinked {
+		if req.LinkTarget == "" || !filepath.IsAbs(req.LinkTarget) {
+			return fmt.Errorf("linked target path %q for %q must be an absolute path", req.LinkTarget, req.Skill)
+		}
+
 		if err := fsx.CheckSymlinkCapability(StoreDir(req.HomeDir)); err != nil {
 			return err
 		}
+	} else if req.StagedDir == "" {
+		return fmt.Errorf("staged directory for %q must not be empty", req.Skill)
 	}
 
 	return nil
@@ -162,6 +173,14 @@ func vacateExistingStore(req SwapRequest, storePath string, now time.Time) (vaca
 	state := vacatedStore{
 		existed:    true,
 		wasSymlink: info.Mode()&os.ModeSymlink != 0,
+	}
+
+	if !state.wasSymlink && !info.IsDir() {
+		return vacatedStore{}, fmt.Errorf(
+			"store entry %q is neither a directory nor a symlink (mode %v); run 'ars doctor' to inspect",
+			storePath,
+			info.Mode(),
+		)
 	}
 
 	if state.wasSymlink {
@@ -261,23 +280,24 @@ func resolveBackupLockEntry(req SwapRequest, storePath string, state vacatedStor
 	ts := now.UTC().Format(time.RFC3339)
 
 	if state.wasSymlink {
-		installedAt := ts
-		originalName := ""
-
+		var entry schema.LockEntry
 		if req.ExistingEntry != nil {
-			if req.ExistingEntry.InstalledAt != "" {
-				installedAt = req.ExistingEntry.InstalledAt
-			}
-
-			originalName = req.ExistingEntry.OriginalName
+			entry = *req.ExistingEntry
 		}
 
-		return schema.LockEntry{
-			Kind:         schema.KindLinked,
-			Path:         state.oldLinkTarget,
-			OriginalName: originalName,
-			InstalledAt:  installedAt,
-		}
+		entry.Kind = schema.KindLinked
+		entry.Path = state.oldLinkTarget
+		entry.InstalledAt = cmp.Or(entry.InstalledAt, ts)
+		entry.Source = ""
+		entry.Subpath = ""
+		entry.Ref = ""
+		entry.Pinned = false
+		entry.Commit = ""
+		entry.SourcePath = ""
+		entry.ContentHash = ""
+		entry.UpdatedAt = ""
+
+		return entry
 	}
 
 	if req.ExistingEntry != nil && schema.IsValidSkillKind(req.ExistingEntry.Kind) && req.ExistingEntry.Kind != schema.KindLinked {
@@ -365,8 +385,10 @@ func rollbackInstalledAndVacated(req SwapRequest, storePath string, state vacate
 		}
 	}
 
-	if rbErr := rollbackVacated(storePath, state); rbErr != nil {
-		errs = append(errs, rbErr)
+	if len(errs) == 0 {
+		if rbErr := rollbackVacated(storePath, state); rbErr != nil {
+			errs = append(errs, rbErr)
+		}
 	}
 
 	return errors.Join(errs...)

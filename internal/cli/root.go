@@ -66,7 +66,12 @@ type runEnv struct {
 // buffered input lines.
 func (e *runEnv) scanner() *bufio.Scanner {
 	if e.stdinScanner == nil {
-		e.stdinScanner = bufio.NewScanner(e.stdin)
+		r := e.stdin
+		if r == nil {
+			r = strings.NewReader("")
+		}
+
+		e.stdinScanner = bufio.NewScanner(r)
 	}
 
 	return e.stdinScanner

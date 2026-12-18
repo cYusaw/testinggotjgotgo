@@ -7,14 +7,15 @@ package library
 import (
 	"ars/internal/fsx"
 	"ars/internal/lint"
-	"ars/internal/naming"
 	"ars/internal/project"
 	"ars/internal/schema"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -53,38 +54,27 @@ type RestoreResult struct {
 	Actions          []Action
 }
 
-// StoreEntryExists reports whether <homeDir>/store/<skill> currently exists on
-// disk (as a directory, symlink, or file). Used before interactive prompts so
-// confirmation happens outside the library lock.
-func StoreEntryExists(homeDir, skill string) (bool, error) {
-	if err := naming.ValidateSkillName(skill); err != nil {
-		return false, &InvalidSkillNameError{Name: skill, Err: err}
-	}
-
-	storePath := SkillStorePath(homeDir, skill)
-	if _, err := os.Lstat(storePath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-
-		return false, fmt.Errorf("stat store entry %q: %w", storePath, err)
-	}
-
-	return true, nil
-}
-
 // Restore previews (--diff / --dry-run) or applies a skill backup restoration.
 //
 // For --diff, it computes a read-only unified diff (or symlink target summary
 // when either side is linked) without prompting or writing to disk. For normal
-// restores, it stages backup content under <homeDir>/.staging/<tmp> outside
-// the library lock, acquires <homeDir>/.lock, re-verifies preconditions against
-// concurrent drift, creates a pre-restore backup when the store entry exists,
-// swaps the restored entry into place, commits lock.json, reports affected
-// registered projects, and emits a non-blocking lint warning on lint errors.
+// restores, it validates config/registry metadata, stages backup content under
+// <homeDir>/.staging/<tmp> outside the library lock, acquires <homeDir>/.lock,
+// re-verifies preconditions against concurrent drift, creates a pre-restore
+// backup when the store entry exists, swaps the restored entry into place,
+// commits lock.json, reports affected registered projects, and emits a
+// non-blocking lint warning on lint errors.
 func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
+	if err := ctx.Err(); err != nil {
+		return RestoreResult{}, err
+	}
+
 	selected, err := SelectBackup(opts.HomeDir, opts.Skill, opts.BackupSelector)
 	if err != nil {
+		return RestoreResult{}, err
+	}
+
+	if err := validateRestoreTarget(selected); err != nil {
 		return RestoreResult{}, err
 	}
 
@@ -102,8 +92,20 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 		return buildRestoreDiff(opts.HomeDir, selected, preSnap)
 	}
 
+	// Validate global config and project registry before dry-run reporting or
+	// mutating the store so corrupt JSON or unsupported newer schemaVersion
+	// fails fast with exit 1.
+	cfg, err := schema.LoadConfig(ConfigFilePath(opts.HomeDir))
+	if err != nil {
+		return RestoreResult{}, fmt.Errorf("load config.json: %w", err)
+	}
+
 	if opts.DryRun {
-		return buildRestoreDryRun(opts.HomeDir, selected, preSnap)
+		return buildRestoreDryRun(opts.HomeDir, selected, preSnap, cfg)
+	}
+
+	if err := project.PreflightRegistry(opts.HomeDir); err != nil {
+		return RestoreResult{}, fmt.Errorf("validate projects.json: %w", err)
 	}
 
 	if opts.ConfirmOverwrite != nil {
@@ -112,7 +114,39 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 		}
 	}
 
-	return executeRestore(ctx, opts, selected, preSnap)
+	return executeRestore(ctx, opts, selected, preSnap, cfg)
+}
+
+// validateRestoreTarget verifies that a linked backup specifies a valid
+// absolute target path before previewing or mutating the store.
+func validateRestoreTarget(selected BackupRecord) error {
+	if selected.Kind == schema.KindLinked {
+		if selected.Entry.Path == "" || !filepath.IsAbs(selected.Entry.Path) {
+			return fmt.Errorf(
+				"linked backup %s for %q has invalid target path %q",
+				selected.Timestamp,
+				selected.Skill,
+				selected.Entry.Path,
+			)
+		}
+	}
+
+	return nil
+}
+
+// verifyBackupDirContained checks via Lstat that dir is a real directory (not
+// a symlink) so backup reads cannot follow symlinks outside ~/.ars/backups/.
+func verifyBackupDirContained(dir, label string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("%s %q: %w", label, dir, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s %q must be a real directory (not a symlink)", label, dir)
+	}
+
+	return nil
 }
 
 // buildRestoreDiff computes a read-only diff between the current store state
@@ -154,11 +188,18 @@ func computeRestoreDiffText(homeDir string, selected BackupRecord, cur StoreSnap
 	}
 
 	backupContentDir := filepath.Join(selected.DirPath, backupContent)
-	if _, err := os.Stat(backupContentDir); err != nil {
-		return "", fmt.Errorf("backup content directory %q: %w", backupContentDir, err)
+	if err := verifyBackupDirContained(backupContentDir, "backup content directory"); err != nil {
+		return "", err
 	}
 
 	oldDir := SkillStorePath(homeDir, selected.Skill)
+
+	if cur.OnDisk && !cur.IsDir {
+		return "", fmt.Errorf(
+			"store entry %q is not a directory; run 'ars doctor' to inspect",
+			oldDir,
+		)
+	}
 
 	if !cur.OnDisk {
 		// Use OS temp dir (never ~/.ars/) so --diff leaves the library untouched.
@@ -194,11 +235,7 @@ func formatLinkedDiffSummary(
 
 	if cur.OnDisk {
 		if curIsLinked {
-			target := cur.LinkTarget
-			if target == "" {
-				target = cur.LockEntry.Path
-			}
-
+			target := cmp.Or(cur.LinkTarget, cur.LockEntry.Path)
 			curDesc = "symlink -> " + target
 		} else {
 			curDesc = "directory (store copy)"
@@ -215,7 +252,17 @@ func formatLinkedDiffSummary(
 
 // buildRestoreDryRun produces a read-only preview of restore actions without
 // prompting, locking, or writing to disk.
-func buildRestoreDryRun(homeDir string, selected BackupRecord, cur StoreSnapshot) (RestoreResult, error) {
+func buildRestoreDryRun(
+	homeDir string,
+	selected BackupRecord,
+	cur StoreSnapshot,
+	cfg *schema.Config,
+) (RestoreResult, error) {
+	affected, err := affectedProjectsStrict(homeDir, selected.Skill, cfg)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+
 	actions := make([]Action, 0, 2)
 	warnings := []string{}
 
@@ -230,7 +277,13 @@ func buildRestoreDryRun(homeDir string, selected BackupRecord, cur StoreSnapshot
 	actions = append(actions, Action{
 		Kind:   "restore",
 		Target: selected.Skill,
-		Detail: fmt.Sprintf("would restore %s from backup %s (%s)", selected.Skill, selected.Timestamp, selected.Kind),
+		Detail: fmt.Sprintf(
+			"would restore %s from backup %s (%s); affected projects: %d",
+			selected.Skill,
+			selected.Timestamp,
+			selected.Kind,
+			len(affected),
+		),
 	})
 
 	if selected.Kind == schema.KindLinked {
@@ -238,8 +291,6 @@ func buildRestoreDryRun(homeDir string, selected BackupRecord, cur StoreSnapshot
 			warnings = append(warnings, missingLinkedTargetWarning(selected.Skill, selected.Entry.Path))
 		}
 	}
-
-	affected := affectedProjectsBestEffort(homeDir, selected.Skill)
 
 	return RestoreResult{
 		Skill:            selected.Skill,
@@ -259,13 +310,18 @@ func executeRestore(
 	opts RestoreOptions,
 	selected BackupRecord,
 	preSnap StoreSnapshot,
+	cfg *schema.Config,
 ) (RestoreResult, error) {
-	stagedSkillDir, cleanupStage, err := stageRestoreContent(opts.HomeDir, selected)
+	stagedSkillDir, cleanupStage, err := stageRestoreContent(ctx, opts.HomeDir, selected)
 	if err != nil {
 		return RestoreResult{}, err
 	}
 
 	defer cleanupStage()
+
+	if err := ctx.Err(); err != nil {
+		return RestoreResult{}, err
+	}
 
 	if opts.BeforeLockHook != nil {
 		if err := opts.BeforeLockHook(); err != nil {
@@ -278,7 +334,7 @@ func executeRestore(
 		return RestoreResult{}, err
 	}
 
-	swapRes, lf, warnings, err := commitRestoreLocked(opts, selected, preSnap, stagedSkillDir)
+	swapRes, lf, warnings, err := commitRestoreLocked(ctx, opts, selected, preSnap, stagedSkillDir)
 	unlockErr := lock.Unlock()
 
 	if err != nil {
@@ -289,12 +345,17 @@ func executeRestore(
 		return RestoreResult{}, fmt.Errorf("release library lock: %w", unlockErr)
 	}
 
-	if lintWarn := postRestoreLintWarning(ctx, opts.HomeDir, selected.Skill, lf); lintWarn != "" {
+	if lintWarn := postRestoreLintWarning(ctx, opts.HomeDir, selected.Skill, cfg, lf); lintWarn != "" {
 		warnings = append(warnings, lintWarn)
 	}
 
-	affected := affectedProjectsBestEffort(opts.HomeDir, selected.Skill)
-	actions := buildAppliedRestoreActions(selected, swapRes)
+	affected, projErr := affectedProjectsStrict(opts.HomeDir, selected.Skill, cfg)
+	if projErr != nil {
+		warnings = append(warnings, fmt.Sprintf("could not inspect registered projects: %v", projErr))
+		affected = []string{}
+	}
+
+	actions := buildAppliedRestoreActions(selected, swapRes, len(affected))
 
 	return RestoreResult{
 		Skill:            selected.Skill,
@@ -309,19 +370,29 @@ func executeRestore(
 
 // stageRestoreContent copies non-linked backup content into a locked staging
 // directory under <homeDir>/.staging/. For linked backups, no staging is needed.
-func stageRestoreContent(homeDir string, selected BackupRecord) (string, func(), error) {
+func stageRestoreContent(ctx context.Context, homeDir string, selected BackupRecord) (string, func(), error) {
 	noop := func() {}
 	if selected.Kind == schema.KindLinked {
 		return "", noop, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", noop, err
+	}
+
 	backupContentDir := filepath.Join(selected.DirPath, backupContent)
-	if _, err := os.Stat(backupContentDir); err != nil {
-		return "", noop, fmt.Errorf("backup content directory %q: %w", backupContentDir, err)
+	if err := verifyBackupDirContained(backupContentDir, "backup content directory"); err != nil {
+		return "", noop, err
 	}
 
 	stage, err := NewStageDir(homeDir)
 	if err != nil {
+		return "", noop, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		_ = stage.Cleanup()
+
 		return "", noop, err
 	}
 
@@ -338,6 +409,7 @@ func stageRestoreContent(homeDir string, selected BackupRecord) (string, func(),
 // commitRestoreLocked re-verifies preconditions under lock and performs the
 // two-step store swap and lock.json commit.
 func commitRestoreLocked(
+	ctx context.Context,
 	opts RestoreOptions,
 	selected BackupRecord,
 	preSnap StoreSnapshot,
@@ -352,11 +424,19 @@ func commitRestoreLocked(
 		return SwapResult{}, nil, nil, err
 	}
 
-	if _, err := os.Stat(selected.DirPath); err != nil {
-		return SwapResult{}, nil, nil, &LockDriftError{
-			Skill:  selected.Skill,
-			Detail: fmt.Sprintf("backup %s disappeared while waiting for lock", selected.Timestamp),
+	if err := verifyBackupDirContained(selected.DirPath, "backup directory"); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return SwapResult{}, nil, nil, &LockDriftError{
+				Skill:  selected.Skill,
+				Detail: fmt.Sprintf("backup %s disappeared while waiting for lock", selected.Timestamp),
+			}
 		}
+
+		return SwapResult{}, nil, nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return SwapResult{}, nil, nil, err
 	}
 
 	now := time.Now().UTC()
@@ -388,7 +468,10 @@ func commitRestoreLocked(
 		return SwapResult{}, nil, nil, err
 	}
 
-	warnings := append([]string{}, swapRes.Warnings...)
+	warnings := slices.Clone(swapRes.Warnings)
+	if warnings == nil {
+		warnings = []string{}
+	}
 
 	if selected.Kind == schema.KindLinked {
 		if _, statErr := os.Stat(selected.Entry.Path); statErr != nil {
@@ -400,7 +483,7 @@ func commitRestoreLocked(
 }
 
 // buildAppliedRestoreActions constructs the Action list for a completed restore.
-func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult) []Action {
+func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult, affectedCount int) []Action {
 	actions := make([]Action, 0, 2)
 
 	if swapRes.BackupTimestamp != "" {
@@ -414,40 +497,41 @@ func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult) []Act
 	actions = append(actions, Action{
 		Kind:   "restore",
 		Target: selected.Skill,
-		Detail: fmt.Sprintf("restored %s from backup %s (%s)", selected.Skill, selected.Timestamp, selected.Kind),
+		Detail: fmt.Sprintf(
+			"restored %s from backup %s (%s); affected projects: %d",
+			selected.Skill,
+			selected.Timestamp,
+			selected.Kind,
+			affectedCount,
+		),
 	})
 
 	return actions
 }
 
-// affectedProjectsBestEffort returns registered projects referencing skill,
-// gracefully falling back to an empty slice if config/projects cannot be read.
-func affectedProjectsBestEffort(homeDir, skill string) []string {
-	cfg, err := schema.LoadConfig(ConfigFilePath(homeDir))
-	if err != nil {
-		cfg = schema.NewConfig()
-	}
-
+// affectedProjectsStrict returns registered projects referencing skill,
+// propagating corrupt or unsupported-version projects.json errors.
+func affectedProjectsStrict(homeDir, skill string, cfg *schema.Config) ([]string, error) {
 	roots, err := project.ReferencingProjects(homeDir, skill, cfg)
 	if err != nil {
-		return []string{}
+		return nil, fmt.Errorf("read registered projects: %w", err)
 	}
 
 	if roots == nil {
-		return []string{}
+		return []string{}, nil
 	}
 
-	return roots
+	return roots, nil
 }
 
 // postRestoreLintWarning runs single-skill lint on the restored skill and
 // returns a non-blocking one-line warning when lint errors are found.
-func postRestoreLintWarning(ctx context.Context, homeDir, skill string, lf *schema.LockFile) string {
-	cfg, err := schema.LoadConfig(ConfigFilePath(homeDir))
-	if err != nil {
-		cfg = schema.NewConfig()
-	}
-
+func postRestoreLintWarning(
+	ctx context.Context,
+	homeDir, skill string,
+	cfg *schema.Config,
+	lf *schema.LockFile,
+) string {
 	res, err := lint.Run(ctx, lint.Options{
 		HomeDir:         homeDir,
 		Skills:          []string{skill},

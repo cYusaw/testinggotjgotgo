@@ -6,6 +6,7 @@ package library
 
 import (
 	"ars/internal/fsx"
+	"ars/internal/naming"
 	"ars/internal/schema"
 	"context"
 	"errors"
@@ -112,6 +113,10 @@ func (s *StageDir) Cleanup() error {
 // AcquireLibraryLock acquires the global library advisory lock (<homeDir>/.lock)
 // with the default 5-second timeout and records cmd in .lock.meta.
 func AcquireLibraryLock(ctx context.Context, homeDir, cmd string) (*fsx.Lock, error) {
+	if err := os.MkdirAll(homeDir, libraryDirPerm); err != nil {
+		return nil, fmt.Errorf("create library home %q: %w", homeDir, err)
+	}
+
 	lock, err := fsx.AcquireLock(ctx, LockPath(homeDir), cmd, fsx.DefaultLockTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("acquire library lock: %w", err)
@@ -137,6 +142,10 @@ type StoreSnapshot struct {
 // CaptureStoreSnapshot inspects lock.json and <homeDir>/store/<skill> outside
 // the library lock to build a baseline for post-lock drift verification.
 func CaptureStoreSnapshot(homeDir, skill string, lf *schema.LockFile, hashDisk bool) (StoreSnapshot, error) {
+	if err := naming.ValidateSkillName(skill); err != nil {
+		return StoreSnapshot{}, &InvalidSkillNameError{Name: skill, Err: err}
+	}
+
 	snap := StoreSnapshot{
 		Skill:         skill,
 		CheckDiskHash: hashDisk,

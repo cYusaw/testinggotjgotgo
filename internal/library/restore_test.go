@@ -4,9 +4,11 @@ import (
 	"ars/internal/fsx"
 	"ars/internal/project"
 	"ars/internal/schema"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -238,14 +240,9 @@ func TestRestore_LinkedBackupMissingTargetWarnsDoctor(t *testing.T) {
 		t.Fatalf("symlink target = %q, want %q", target, missingTarget)
 	}
 
-	hasDoctorWarn := false
-
-	for _, w := range res.Warnings {
-		if strings.Contains(w, "ars doctor") {
-			hasDoctorWarn = true
-		}
-	}
-
+	hasDoctorWarn := slices.ContainsFunc(res.Warnings, func(w string) bool {
+		return strings.Contains(w, "ars doctor")
+	})
 	if !hasDoctorWarn {
 		t.Fatalf("expected warning pointing to 'ars doctor', got %v", res.Warnings)
 	}
@@ -370,14 +367,9 @@ func TestRestore_AffectedProjectsAndLintWarning(t *testing.T) {
 		t.Fatalf("expected 1 affected project, got %v", res.AffectedProjects)
 	}
 
-	hasLintWarn := false
-
-	for _, w := range res.Warnings {
-		if strings.Contains(w, "lint error") {
-			hasLintWarn = true
-		}
-	}
-
+	hasLintWarn := slices.ContainsFunc(res.Warnings, func(w string) bool {
+		return strings.Contains(w, "lint error")
+	})
 	if !hasLintWarn {
 		t.Fatalf("expected non-blocking lint warning, got %v", res.Warnings)
 	}
@@ -473,5 +465,80 @@ func TestRestore_PromptWindowDriftAborts(t *testing.T) {
 	data, readErr := fsx.ReadFileContained(SkillStorePath(homeDir, skill), "SKILL.md")
 	if readErr != nil || !strings.Contains(string(data), "concurrently-installed") {
 		t.Fatalf("concurrently installed store entry was overwritten: err=%v data=%q", readErr, string(data))
+	}
+}
+
+func TestRestore_RejectsSymlinkedBackupContent(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	outsideDir := filepath.Join(t.TempDir(), "outside-secrets")
+	writeTestSkillDir(t, outsideDir, skill, "outside-secret-data")
+
+	dirPath, _, err := AllocateBackupDir(homeDir, skill, t1)
+	if err != nil {
+		t.Fatalf("AllocateBackupDir: %v", err)
+	}
+
+	if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), &schema.BackupEntry{
+		SchemaVersion: schema.CurrentSchemaVersion,
+		Skill:         skill,
+		Reason:        schema.ReasonUpdate,
+		BackedUpAt:    t1.Format(time.RFC3339),
+		Entry: schema.LockEntry{
+			Kind:        schema.KindAuthored,
+			ContentHash: testLibHashABC,
+			InstalledAt: t1.Format(time.RFC3339),
+			UpdatedAt:   t1.Format(time.RFC3339),
+		},
+	}); err != nil {
+		t.Fatalf("SaveBackupEntry: %v", err)
+	}
+
+	if err := os.Symlink(outsideDir, filepath.Join(dirPath, backupContent)); err != nil {
+		t.Fatalf("symlink content: %v", err)
+	}
+
+	if _, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill}); err == nil {
+		t.Fatalf("expected error rejecting symlinked backup content/ directory")
+	}
+
+	if _, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true}); err == nil {
+		t.Fatalf("expected --diff error rejecting symlinked backup content/ directory")
+	}
+}
+
+func TestRestore_FailsFastOnCorruptConfigAndCanceledContext(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "v1")
+
+	// Canceled context aborts immediately.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := Restore(canceledCtx, RestoreOptions{HomeDir: homeDir, Skill: skill}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Unsupported schemaVersion in config.json fails fast before mutating store.
+	if err := os.WriteFile(ConfigFilePath(homeDir), []byte(`{"schemaVersion":99}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write bad config.json: %v", err)
+	}
+
+	if _, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill}); !errors.Is(err, schema.ErrUnsupportedSchemaVersion) {
+		t.Fatalf("expected ErrUnsupportedSchemaVersion, got %v", err)
 	}
 }

@@ -2,6 +2,7 @@ package library
 
 import (
 	"ars/internal/schema"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -287,5 +288,17 @@ func TestPruneBackups_DryRunKeepAndValidation(t *testing.T) {
 
 	if len(afterDry) != 4 {
 		t.Fatalf("dry-run mutated backups: expected 4, got %d", len(afterDry))
+	}
+}
+
+func TestPruneBackups_CanceledContext(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := PruneBackups(canceledCtx, PruneOptions{HomeDir: homeDir, DryRun: true}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on dry-run prune, got %v", err)
 	}
 }

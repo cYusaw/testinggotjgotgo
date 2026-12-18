@@ -80,6 +80,10 @@ func RunPicker(
 	items []PickerItem,
 	opts PickerOptions,
 ) ([]PickerSelection, error) {
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+
 	return runPickerWithScanner(bufio.NewScanner(stdin), stderr, items, opts)
 }
 
@@ -94,6 +98,10 @@ func runPickerWithScanner(
 ) ([]PickerSelection, error) {
 	if len(items) == 0 {
 		return nil, nil
+	}
+
+	if scanner == nil {
+		scanner = bufio.NewScanner(strings.NewReader(""))
 	}
 
 	pageSize := opts.PageSize

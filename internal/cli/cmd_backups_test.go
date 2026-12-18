@@ -466,3 +466,88 @@ func TestCLI_BackupsList_CorruptMetadataExitsRuntime(t *testing.T) {
 		t.Fatalf("unexpected error envelope: %+v", errEnv)
 	}
 }
+
+func TestCLI_Restore_EmptyBackupFlagAndVerboseJSON(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	seedCLIBackup(t, homeDir, testSkillAlpha, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "v1")
+
+	// Explicitly empty --backup "" must exit 2 instead of silently picking latest.
+	code, _, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, testSkillAlpha, "--backup", ""}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "--backup cannot be empty") {
+		t.Fatalf("expected exit %d for empty --backup, got code=%d stderr=%q", ExitUsage, code, stderr)
+	}
+
+	// --verbose emits verbose stderr logs and --json includes affected projects count.
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, testSkillAlpha, testFlagForce, testVerboseFlag, testJSONArg}, "")
+	if code != ExitOK {
+		t.Fatalf("restore --verbose --json exit=%d stderr=%q", code, stderr)
+	}
+
+	if !strings.Contains(stderr, "verbose: restored") {
+		t.Fatalf("expected verbose stderr log, got %q", stderr)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal restore json: %v", err)
+	}
+
+	if len(env.Actions) != 1 || !strings.Contains(env.Actions[0].Detail, "affected projects: 0") {
+		t.Fatalf("expected affected projects count in JSON action detail, got %+v", env.Actions)
+	}
+}
+
+func TestCLI_Backups_SubcommandTyposVerboseAndNilStdin(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	// Typo with prune flags routes to unknown subcommand with suggestion.
+	code, _, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, "prun", testAllArg}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "unknown backups subcommand") || !strings.Contains(stderr, "prune") {
+		t.Fatalf("expected unknown subcommand suggestion for 'prun --all', got code=%d stderr=%q", code, stderr)
+	}
+
+	// Invalid skill token routes to unknown subcommand with suggestion.
+	code, _, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, "PRUNE"}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "unknown backups subcommand") {
+		t.Fatalf("expected unknown subcommand for 'PRUNE', got code=%d stderr=%q", code, stderr)
+	}
+
+	// Verbose no-op prune logs to stderr.
+	code, _, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testVerboseFlag}, "")
+	if code != ExitOK || !strings.Contains(stderr, "verbose: no backups exceeded retention") {
+		t.Fatalf("expected verbose no-op stderr log, got code=%d stderr=%q", code, stderr)
+	}
+
+	// Nil stdin in TTY picker must cleanly abort (exit 3) rather than panic.
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	seedCLIBackup(t, homeDir, testSkillAlpha, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "v1")
+
+	var outBuf, errBuf bytes.Buffer
+
+	code = runWithOptions(t.Context(), []string{testFlagHome, homeDir, testCmdRestore}, runOptions{
+		stdin:       nil,
+		stdout:      &outBuf,
+		stderr:      &errBuf,
+		stdinIsTTY:  new(true),
+		stdoutIsTTY: new(false),
+	})
+	if code != ExitFindings || !strings.Contains(errBuf.String(), "Aborted.") {
+		t.Fatalf("expected clean abort on nil stdin, got code=%d stderr=%q", code, errBuf.String())
+	}
+}

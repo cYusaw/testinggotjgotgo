@@ -3,6 +3,7 @@ package project
 import (
 	"ars/internal/schema"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,15 +12,26 @@ import (
 	"time"
 )
 
-const testPinnedRef = "v2.0.0"
+const (
+	testPinnedRef     = "v2.0.0"
+	testSkillAuthored = "authored-one"
+	testSkillLinked   = "linked-one"
+)
 
-func assertSkillLinkedInTargets(t *testing.T, projDir, skill, wantDest string, targets []string) {
+type targetExpectation struct {
+	projDir  string
+	skill    string
+	wantDest string
+	targets  []string
+}
+
+func assertSkillLinkedInTargets(t *testing.T, exp targetExpectation) {
 	t.Helper()
 
-	for _, target := range targets {
-		link := filepath.Join(projDir, target, skill)
-		if got := mustReadlink(t, link); got != wantDest {
-			t.Fatalf("symlink %s = %q, want %q", link, got, wantDest)
+	for _, target := range exp.targets {
+		link := filepath.Join(exp.projDir, target, exp.skill)
+		if got := mustReadlink(t, link); got != exp.wantDest {
+			t.Fatalf("symlink %s = %q, want %q", link, got, exp.wantDest)
 		}
 	}
 }
@@ -29,8 +41,22 @@ func assertSkillUnlinkedInTargets(t *testing.T, projDir, skill string, targets [
 
 	for _, target := range targets {
 		link := filepath.Join(projDir, target, skill)
-		if _, statErr := os.Lstat(link); !errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr := os.Lstat(link); !errors.Is(statErr, fs.ErrNotExist) {
 			t.Fatalf("expected %s to be unlinked, stat err=%v", link, statErr)
+		}
+	}
+}
+
+func assertExcludeEntries(t *testing.T, projDir string, entries []string, wantPresent bool) {
+	t.Helper()
+
+	excludePath := filepath.Join(projDir, ".git", "info", "exclude")
+	content := mustReadFile(t, excludePath)
+
+	for _, entry := range entries {
+		has := strings.Contains(content, entry)
+		if has != wantPresent {
+			t.Fatalf(".git/info/exclude entry %q present=%v, want %v:\n%s", entry, has, wantPresent, content)
 		}
 	}
 }
@@ -123,11 +149,11 @@ func TestEnableTwoTargetsAndDisableRestore(t *testing.T) {
 		Now:         time.Date(2026, 12, 18, 13, 0, 0, 0, time.UTC),
 	})
 
-	if len(enRes.Conflicts) != 0 || len(enRes.MissingStore) != 0 || len(enRes.UnknownItems) != 0 {
+	hasIssues := len(enRes.Conflicts) != 0 || len(enRes.MissingStore) != 0 || len(enRes.UnknownItems) != 0
+	if hasIssues {
 		t.Fatalf("unexpected issues: %+v", enRes)
 	}
 
-	// Both targets must have managed symlinks to canonical store/alpha.
 	canonStore, err := CanonicalStoreDir(homeDir)
 	if err != nil {
 		t.Fatalf("CanonicalStoreDir: %v", err)
@@ -135,35 +161,40 @@ func TestEnableTwoTargetsAndDisableRestore(t *testing.T) {
 
 	wantDest := filepath.Join(canonStore, testSkillAlpha)
 	targets := []string{testTargetAgents, testTargetClaude}
-	assertSkillLinkedInTargets(t, projDir, testSkillAlpha, wantDest, targets)
+	excludeEntries := []string{".agents/skills/alpha", ".claude/skills/alpha"}
 
-	// Manifest must record enabled skill and pinned git source.
+	assertSkillLinkedInTargets(t, targetExpectation{
+		projDir:  projDir,
+		skill:    testSkillAlpha,
+		wantDest: wantDest,
+		targets:  targets,
+	})
+	assertExcludeEntries(t, projDir, excludeEntries, true)
+
 	m := mustLoadManifestForTest(t, projDir)
-
 	if !slices.Equal(m.Enabled, []string{testSkillAlpha}) {
 		t.Fatalf("m.Enabled = %v, want [%s]", m.Enabled, testSkillAlpha)
 	}
 
 	src, ok := m.Sources[testSkillAlpha]
 	if !ok || src.Source != testRepoURL || src.Ref != testPinnedRef {
-		t.Fatalf("m.Sources[alpha] = %+v (ok=%v), want source=%q ref=v2.0.0", src, ok, testRepoURL)
+		t.Fatalf("m.Sources[alpha] = %+v (ok=%v), want source=%q ref=%q", src, ok, testRepoURL, testPinnedRef)
 	}
 
-	// Disable removes managed symlinks from all targets while preserving store.
+	// Disable removes managed symlinks and .git/info/exclude entries while preserving store.
 	disRes := mustDisable(t, ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha},
 		Now:         time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC),
 	})
-
 	if disRes.BudgetDelta.Delta >= 0 {
 		t.Fatalf("expected negative budget delta on disable, got %+v", disRes.BudgetDelta)
 	}
 
 	assertSkillUnlinkedInTargets(t, projDir, testSkillAlpha, targets)
+	assertExcludeEntries(t, projDir, excludeEntries, false)
 
-	// Store copy remains intact.
 	if _, statErr := os.Stat(filepath.Join(homeDir, StoreDirName, testSkillAlpha, "SKILL.md")); statErr != nil {
 		t.Fatalf("expected store copy intact: %v", statErr)
 	}
@@ -175,7 +206,12 @@ func TestEnableTwoTargetsAndDisableRestore(t *testing.T) {
 		Skills:      []string{testSkillAlpha},
 	})
 
-	assertSkillLinkedInTargets(t, projDir, testSkillAlpha, wantDest, targets)
+	assertSkillLinkedInTargets(t, targetExpectation{
+		projDir:  projDir,
+		skill:    testSkillAlpha,
+		wantDest: wantDest,
+		targets:  targets,
+	})
 }
 
 func TestEnableDisableProfileMuteCleanUnmuteAndDetach(t *testing.T) {
@@ -246,13 +282,47 @@ func TestEnableDisableProfileMuteCleanUnmuteAndDetach(t *testing.T) {
 
 	m = mustLoadManifestForTest(t, projDir)
 
-	if len(m.Profiles) != 0 || len(m.ProfileSnapshots) != 0 || len(m.Disabled) != 0 {
-		t.Fatalf("expected profiles/snapshots/disabled empty, got profiles=%v snaps=%v disabled=%v",
-			m.Profiles, m.ProfileSnapshots, m.Disabled)
+	if len(m.Profiles) != 0 || len(m.ProfileSnapshots) != 0 {
+		t.Fatalf("expected profiles/snapshots empty, got profiles=%v snaps=%v", m.Profiles, m.ProfileSnapshots)
+	}
+
+	if len(m.Disabled) != 0 {
+		t.Fatalf("expected disabled empty after detaching profile, got %v", m.Disabled)
 	}
 
 	if !slices.Equal(m.Enabled, []string{testSkillBeta}) {
 		t.Fatalf("expected explicit beta preserved in m.Enabled, got %v", m.Enabled)
+	}
+}
+
+func TestDisablePreservesUnrelatedDisabledWhenNoProfileDetached(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateProject(t)
+
+	mPath := filepath.Join(projDir, ManifestFilename)
+	m := mustLoadManifestForTest(t, projDir)
+	m.Disabled = []string{testSkillPRReview}
+
+	if err := schema.SaveManifest(mPath, homeDir, m); err != nil {
+		t.Fatalf("SaveManifest: %v", err)
+	}
+
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+
+	mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+
+	m = mustLoadManifestForTest(t, projDir)
+	if !slices.Equal(m.Disabled, []string{testSkillPRReview}) {
+		t.Fatalf("expected unrelated m.Disabled preserved, got %v", m.Disabled)
 	}
 }
 
@@ -270,7 +340,6 @@ func TestEnableProfilePreservesExistingDisabledMutes(t *testing.T) {
 		t.Fatalf("SaveConfig: %v", err)
 	}
 
-	// Pre-populate disabled with pr-review in manifest.
 	mPath := filepath.Join(projDir, ManifestFilename)
 
 	m, err := schema.LoadManifest(mPath)
@@ -296,18 +365,17 @@ func TestEnableProfilePreservesExistingDisabledMutes(t *testing.T) {
 		t.Fatalf("MutedFromAttached = %v, want [pr-review]", res.MutedFromAttached)
 	}
 
-	// pr-review must stay unlinked because disabled persists.
-	if _, statErr := os.Lstat(filepath.Join(projDir, testTargetAgents, testSkillPRReview)); !errors.Is(statErr, os.ErrNotExist) {
+	prLink := filepath.Join(projDir, testTargetAgents, testSkillPRReview)
+	if _, statErr := os.Lstat(prLink); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("expected muted pr-review not linked, stat err=%v", statErr)
 	}
 }
 
-func TestEnableConflictLeavesUnmanagedUntouched(t *testing.T) {
+func TestEnableAndDisableLeaveUnmanagedUntouched(t *testing.T) {
 	t.Parallel()
 
 	homeDir, projDir := setupActivateProject(t)
 
-	// Place unmanaged directory at .agents/skills/alpha.
 	unmanagedDir := filepath.Join(projDir, testTargetAgents, testSkillAlpha)
 	mustMkdirAll(t, unmanagedDir)
 	mustWriteFile(t, filepath.Join(unmanagedDir, "custom.txt"), "keep me")
@@ -329,14 +397,28 @@ func TestEnableConflictLeavesUnmanagedUntouched(t *testing.T) {
 		t.Fatalf("unexpected conflict hint: %q", res.Conflicts[0].Hint)
 	}
 
-	// Unmanaged file must be untouched.
 	if got := mustReadFile(t, filepath.Join(unmanagedDir, "custom.txt")); got != "keep me" {
-		t.Fatalf("unmanaged file modified: %q", got)
+		t.Fatalf("unmanaged file modified on enable: %q", got)
 	}
 
-	// Second target (.claude/skills) must still be linked.
 	if _, err := os.Readlink(filepath.Join(projDir, testTargetClaude, testSkillAlpha)); err != nil {
 		t.Fatalf("expected second target still linked: %v", err)
+	}
+
+	// Disable must unlink managed .claude/skills/alpha while leaving unmanaged .agents/skills/alpha intact.
+	mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+
+	if got := mustReadFile(t, filepath.Join(unmanagedDir, "custom.txt")); got != "keep me" {
+		t.Fatalf("unmanaged file modified on disable: %q", got)
+	}
+
+	claudeLink := filepath.Join(projDir, testTargetClaude, testSkillAlpha)
+	if _, statErr := os.Lstat(claudeLink); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("expected managed symlink removed on disable, stat err=%v", statErr)
 	}
 }
 
@@ -345,11 +427,11 @@ func TestEnableDisablePartialFailuresAndAllUnknown(t *testing.T) {
 
 	homeDir, projDir := setupActivateProject(t)
 
-	// All unknown -> AllUnknownActivateError with fuzzy suggestions, no manifest mutation.
+	// Multiple all-unknown -> AllUnknownActivateError lists all names and provides fuzzy suggestions.
 	_, err := Enable(t.Context(), ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
-		Skills:      []string{"alpa"},
+		Skills:      []string{"alpa", "bta"},
 	})
 	if err == nil {
 		t.Fatal("expected error for all-unknown skills")
@@ -360,8 +442,17 @@ func TestEnableDisablePartialFailuresAndAllUnknown(t *testing.T) {
 		t.Fatalf("expected *AllUnknownActivateError, got %T: %v", err, err)
 	}
 
-	if len(unkErr.Items) != 1 || !slices.Contains(unkErr.Items[0].Suggestions, testSkillAlpha) {
-		t.Fatalf("expected suggestion 'alpha', got %+v", unkErr.Items)
+	if len(unkErr.Items) != 2 {
+		t.Fatalf("expected 2 unknown items, got %+v", unkErr.Items)
+	}
+
+	if !slices.Contains(unkErr.Items[0].Suggestions, testSkillAlpha) {
+		t.Fatalf("expected suggestion 'alpha' for first item, got %+v", unkErr.Items[0])
+	}
+
+	errMsg := unkErr.Error()
+	if !strings.Contains(errMsg, "alpa") || !strings.Contains(errMsg, "bta") {
+		t.Fatalf("expected Error() to list all unknown names, got %q", errMsg)
 	}
 
 	// Partial failure: valid + unknown -> valid succeeds, unknown reported.
@@ -398,10 +489,29 @@ func TestEnableBudgetDeltaAndPortabilityNotes(t *testing.T) {
 
 	homeDir, projDir := setupActivateProject(t)
 
-	// Set a very low token budget threshold to trigger exceeded warning.
+	createTestStoreSkill(t, homeDir, testSkillAuthored)
+	createTestStoreSkill(t, homeDir, testSkillLinked)
+
+	lfPath := filepath.Join(homeDir, "lock.json")
+
+	lf, err := schema.LoadLockFile(lfPath)
+	if err != nil {
+		t.Fatalf("LoadLockFile: %v", err)
+	}
+
+	lf.Skills[testSkillAuthored] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills[testSkillLinked] = schema.LockEntry{Kind: schema.KindLinked}
+
+	if err := schema.SaveLockFile(lfPath, lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
 	cfg := schema.NewConfig()
 	cfg.TokenBudget = &schema.TokenBudgetConfig{
 		MaxMetadataTokens: new(1),
+	}
+	cfg.Profiles = map[string][]string{
+		testProfileCore: {testSkillAuthored, testSkillLinked},
 	}
 
 	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
@@ -412,6 +522,7 @@ func TestEnableBudgetDeltaAndPortabilityNotes(t *testing.T) {
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha, testSkillBeta},
+		Profiles:    []string{testProfileCore},
 	})
 	if err != nil {
 		t.Fatalf("Enable failed: %v", err)
@@ -426,57 +537,117 @@ func TestEnableBudgetDeltaAndPortabilityNotes(t *testing.T) {
 		t.Fatalf("unexpected FormatBudgetDelta: %q", formatted)
 	}
 
-	// beta is local (non-portable), alpha is git (portable).
-	if len(res.PortabilityNotes) != 1 || res.PortabilityNotes[0].Skill != testSkillBeta || res.PortabilityNotes[0].Kind != schema.KindLocal {
-		t.Fatalf("PortabilityNotes = %+v, want [{beta local}]", res.PortabilityNotes)
+	wantNotes := []PortabilityNote{
+		{Skill: testSkillAuthored, Kind: schema.KindAuthored},
+		{Skill: testSkillBeta, Kind: schema.KindLocal},
+		{Skill: testSkillLinked, Kind: schema.KindLinked},
+	}
+	if !slices.Equal(res.PortabilityNotes, wantNotes) {
+		t.Fatalf("PortabilityNotes = %+v, want %+v", res.PortabilityNotes, wantNotes)
 	}
 }
 
-func TestEnableDisableIdempotentAndDryRun(t *testing.T) {
+func TestEnableIdempotentAndDryRun(t *testing.T) {
 	t.Parallel()
 
 	homeDir, projDir := setupActivateProject(t)
 
-	// Dry-run enable computes delta and planned actions with zero disk writes.
-	dryRes, err := Enable(t.Context(), ActivateOptions{
+	manifestPath := filepath.Join(projDir, ManifestFilename)
+	registryPath := filepath.Join(homeDir, ProjectsFilename)
+	manifestBefore := mustReadFile(t, manifestPath)
+	registryBefore := mustReadFile(t, registryPath)
+
+	dryRes := mustEnable(t, ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha},
 		DryRun:      true,
 	})
-	if err != nil {
-		t.Fatalf("dry-run Enable failed: %v", err)
-	}
-
 	if dryRes.BudgetDelta.Delta <= 0 || len(dryRes.Actions) == 0 {
 		t.Fatalf("expected positive delta and planned actions on dry-run, got %+v", dryRes)
 	}
 
-	if _, statErr := os.Lstat(filepath.Join(projDir, testTargetAgents, testSkillAlpha)); !errors.Is(statErr, os.ErrNotExist) {
+	alphaLink := filepath.Join(projDir, testTargetAgents, testSkillAlpha)
+	if _, statErr := os.Lstat(alphaLink); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("dry-run must not create symlink, stat err=%v", statErr)
 	}
 
-	// Real enable twice -> second call is idempotent with zero symlink actions.
-	if _, err := Enable(t.Context(), ActivateOptions{
-		HomeDir:     homeDir,
-		ProjectRoot: projDir,
-		Skills:      []string{testSkillAlpha},
-	}); err != nil {
-		t.Fatalf("first Enable failed: %v", err)
+	if mustReadFile(t, manifestPath) != manifestBefore || mustReadFile(t, registryPath) != registryBefore {
+		t.Fatal("dry-run enable modified ars.json or projects.json")
 	}
 
-	secondRes, err := Enable(t.Context(), ActivateOptions{
+	mustEnable(t, ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha},
 	})
-	if err != nil {
-		t.Fatalf("second Enable failed: %v", err)
-	}
 
+	secondRes := mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
 	if len(secondRes.Actions) != 0 || secondRes.BudgetDelta.Delta != 0 {
 		t.Fatalf("expected idempotent no-op on second Enable, got actions=%+v delta=%+v",
 			secondRes.Actions, secondRes.BudgetDelta)
+	}
+}
+
+func TestDisableIdempotentAndDryRun(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateProject(t)
+
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+
+	manifestPath := filepath.Join(projDir, ManifestFilename)
+	registryPath := filepath.Join(homeDir, ProjectsFilename)
+	excludePath := filepath.Join(projDir, ".git", "info", "exclude")
+	manifestEnabled := mustReadFile(t, manifestPath)
+	registryEnabled := mustReadFile(t, registryPath)
+	excludeEnabled := mustReadFile(t, excludePath)
+
+	dryDisRes := mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+		DryRun:      true,
+	})
+	if dryDisRes.BudgetDelta.Delta >= 0 || len(dryDisRes.Actions) == 0 {
+		t.Fatalf("expected negative delta and planned actions on dry-run disable, got %+v", dryDisRes)
+	}
+
+	if mustReadFile(t, manifestPath) != manifestEnabled || mustReadFile(t, registryPath) != registryEnabled {
+		t.Fatal("dry-run disable modified ars.json or projects.json")
+	}
+
+	if mustReadFile(t, excludePath) != excludeEnabled {
+		t.Fatal("dry-run disable modified .git/info/exclude")
+	}
+
+	alphaLink := filepath.Join(projDir, testTargetAgents, testSkillAlpha)
+	if _, err := os.Readlink(alphaLink); err != nil {
+		t.Fatalf("dry-run disable removed symlink: %v", err)
+	}
+
+	mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+
+	secondDisRes := mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+	if len(secondDisRes.Actions) != 0 || secondDisRes.BudgetDelta.Delta != 0 {
+		t.Fatalf("expected idempotent no-op on second Disable, got actions=%+v delta=%+v",
+			secondDisRes.Actions, secondDisRes.BudgetDelta)
 	}
 }
 

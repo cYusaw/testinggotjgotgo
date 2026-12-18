@@ -5,11 +5,16 @@ import (
 	"ars/internal/schema"
 	"bytes"
 	json "encoding/json/v2"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+const testSkillBeta = "beta"
 
 func setupActivateCLITest(t *testing.T) (string, string) {
 	t.Helper()
@@ -19,15 +24,25 @@ func setupActivateCLITest(t *testing.T) (string, string) {
 	initCLIGitRepo(t, projDir)
 
 	storeDir := filepath.Join(homeDir, project.StoreDirName)
-	writeCLISkill(t, storeDir, testSkillAlpha, "---\nname: alpha\ndescription: Alpha skill description\n---\n\nBody.\n")
-	writeCLISkill(t, storeDir, "beta", "---\nname: beta\ndescription: Beta skill description\n---\n\nBody.\n")
+	writeCLISkill(
+		t,
+		storeDir,
+		testSkillAlpha,
+		"---\nname: alpha\ndescription: Alpha skill description\n---\n\nBody.\n",
+	)
+	writeCLISkill(
+		t,
+		storeDir,
+		testSkillBeta,
+		"---\nname: beta\ndescription: Beta skill description\n---\n\nBody.\n",
+	)
 
 	lf := schema.NewLockFile()
 	lf.Skills[testSkillAlpha] = schema.LockEntry{
 		Kind:   schema.KindGit,
 		Source: "https://github.com/acme/skills.git",
 	}
-	lf.Skills["beta"] = schema.LockEntry{
+	lf.Skills[testSkillBeta] = schema.LockEntry{
 		Kind: schema.KindLocal,
 	}
 
@@ -54,13 +69,40 @@ func mustRunCLIExit(t *testing.T, args []string, wantCode int) (string, string) 
 	return stdout, stderr
 }
 
-func TestEnableDisableCLIDryRunAndQuiet(t *testing.T) {
+func runCLIWithTTY(t *testing.T, args []string, stdin string, isTTY bool) (int, string, string) {
+	t.Helper()
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+
+	code := runWithOptions(t.Context(), args, runOptions{
+		stdin:       strings.NewReader(stdin),
+		stdout:      &stdoutBuf,
+		stderr:      &stderrBuf,
+		stdinIsTTY:  new(isTTY),
+		stdoutIsTTY: new(isTTY),
+	})
+
+	return code, stdoutBuf.String(), stderrBuf.String()
+}
+
+func mustUnmarshalMutatingEnvelope(t *testing.T, raw string) MutatingEnvelope {
+	t.Helper()
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		t.Fatalf("unmarshal MutatingEnvelope: %v\nraw: %s", err, raw)
+	}
+
+	return env
+}
+
+func TestEnableDisableCLIDryRunQuietAndVerbose(t *testing.T) {
 	t.Parallel()
 
 	homeDir, projDir := setupActivateCLITest(t)
 
 	stdout, stderr := mustRunCLIExit(t, []string{
-		testFlagHome, homeDir, "-C", projDir, testFlagDryRun, cmdEnableName, "beta",
+		testFlagHome, homeDir, "-C", projDir, testFlagDryRun, cmdEnableName, testSkillBeta,
 	}, ExitOK)
 
 	if !strings.Contains(stdout, "[dry-run] Metadata budget:") {
@@ -72,144 +114,277 @@ func TestEnableDisableCLIDryRunAndQuiet(t *testing.T) {
 		t.Fatalf("expected portability note on stderr, got:\n%s", stderr)
 	}
 
-	if _, err := os.Lstat(filepath.Join(projDir, ".agents", "skills", "beta")); !os.IsNotExist(err) {
+	betaLink := filepath.Join(projDir, ".agents", "skills", testSkillBeta)
+	if _, err := os.Lstat(betaLink); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("dry-run must not create symlink, err=%v", err)
 	}
 
+	_, verboseErr := mustRunCLIExit(t, []string{
+		testFlagHome, homeDir, "-C", projDir, "--verbose", cmdEnableName, testSkillAlpha,
+	}, ExitOK)
+	if !strings.Contains(verboseErr, "verbose: linked ") {
+		t.Fatalf("expected verbose action details on stderr, got:\n%s", verboseErr)
+	}
+
 	stdout, stderr = mustRunCLIExit(t, []string{
-		testFlagHome, homeDir, "-C", projDir, "--quiet", cmdEnableName, "beta",
+		testFlagHome, homeDir, "-C", projDir, "--quiet", cmdEnableName, testSkillBeta,
 	}, ExitOK)
 	if stdout != "" || stderr != "" {
 		t.Fatalf("expected empty stdout/stderr under --quiet, got stdout=%q stderr=%q", stdout, stderr)
 	}
 }
 
-func TestEnableDisableCLIJSONEnvelope(t *testing.T) {
+func TestEnableDisableCLIJSONEnvelopes(t *testing.T) {
 	t.Parallel()
 
 	homeDir, projDir := setupActivateCLITest(t)
 
-	stdout, _ := mustRunCLIExit(t, []string{
-		testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdEnableName, testSkillAlpha,
+	// --json suppresses portability note on stderr and emits valid MutatingEnvelope.
+	stdout, stderr := mustRunCLIExit(t, []string{
+		testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdEnableName, testSkillBeta,
 	}, ExitOK)
-
-	var env MutatingEnvelope
-	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
-		t.Fatalf("unmarshal MutatingEnvelope: %v\nraw: %s", err, stdout)
+	if stderr != "" {
+		t.Fatalf("expected empty stderr under --json, got %q", stderr)
 	}
 
+	env := mustUnmarshalMutatingEnvelope(t, stdout)
 	if env.Command != cmdEnableName || env.DryRun || len(env.Actions) == 0 || len(env.Errors) != 0 {
-		t.Fatalf("unexpected envelope: %+v", env)
+		t.Fatalf("unexpected enable envelope: %+v", env)
 	}
 
 	stdout, _ = mustRunCLIExit(t, []string{
-		testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdDisableName, testSkillAlpha,
+		testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdDisableName, testSkillBeta,
 	}, ExitOK)
 
-	var disEnv MutatingEnvelope
-	if err := json.Unmarshal([]byte(stdout), &disEnv); err != nil {
-		t.Fatalf("unmarshal disable envelope: %v", err)
-	}
-
+	disEnv := mustUnmarshalMutatingEnvelope(t, stdout)
 	if disEnv.Command != cmdDisableName || len(disEnv.Actions) == 0 {
 		t.Fatalf("unexpected disable envelope: %+v", disEnv)
 	}
 }
 
-func TestEnableDisableCLINonTTYAndStdinAndTTYPicker(t *testing.T) {
+func TestEnableCLIJSONPartialAndAllUnknownErrors(t *testing.T) {
 	t.Parallel()
 
 	homeDir, projDir := setupActivateCLITest(t)
+
+	// Partial failure under --json exits 3 with MutatingEnvelope containing both actions and errors.
+	stdout, _ := mustRunCLIExit(t, []string{
+		testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdEnableName, testSkillAlpha, "missing-xyz",
+	}, ExitFindings)
+
+	partEnv := mustUnmarshalMutatingEnvelope(t, stdout)
+	if len(partEnv.Actions) == 0 || len(partEnv.Errors) == 0 {
+		t.Fatalf("expected both actions and errors in partial envelope, got %+v", partEnv)
+	}
+
+	// All-unknown under --json exits 2 with ErrorEnvelope and merged suggestions.
+	stdout, _ = mustRunCLIExit(t, []string{
+		testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdEnableName, "alpa", "bta",
+	}, ExitUsage)
+
+	var errEnv ErrorEnvelope
+	if err := json.Unmarshal([]byte(stdout), &errEnv); err != nil {
+		t.Fatalf("unmarshal ErrorEnvelope: %v\nraw: %s", err, stdout)
+	}
+
+	if errEnv.Error.Code != ExitUsage {
+		t.Fatalf("expected error code 2, got %+v", errEnv)
+	}
+
+	hasAlpha := slices.Contains(errEnv.Error.Suggestions, testSkillAlpha)
+	hasBeta := slices.Contains(errEnv.Error.Suggestions, testSkillBeta)
+
+	if !hasAlpha || !hasBeta {
+		t.Fatalf("expected merged suggestions [alpha, beta], got %+v", errEnv.Error.Suggestions)
+	}
+}
+
+func TestEnableDisableCLIStdinEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateCLITest(t)
+
+	mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, flagProfile, profileSubCreate, testProfileCore, testSkillAlpha},
+		ExitOK,
+	)
 
 	// Non-TTY with no args exits 2.
 	mustRunCLIExit(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName}, ExitUsage)
 
-	// --json with no args exits 2 even on TTY.
-	var stdoutBuf, stderrBuf bytes.Buffer
-
-	code := runWithOptions(t.Context(), []string{testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdEnableName}, runOptions{
-		stdin:       strings.NewReader("1\n"),
-		stdout:      &stdoutBuf,
-		stderr:      &stderrBuf,
-		stdinIsTTY:  new(true),
-		stdoutIsTTY: new(false),
-	})
+	// "-" on TTY exits 2.
+	code, _, _ := runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-"}, "alpha\n", true)
 	if code != ExitUsage {
-		t.Fatalf("expected ExitUsage (2) for --json enable without args, got %d", code)
+		t.Fatalf("expected ExitUsage for '-' on TTY, got %d", code)
 	}
 
-	// Empty stdin with "-" is a clean no-op exit 0.
-	stdoutBuf.Reset()
-	stderrBuf.Reset()
+	// "-" combined with explicit args exits 2.
+	code, _, _ = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-", testSkillAlpha},
+		"beta\n",
+		false,
+	)
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage for '-' + explicit args, got %d", code)
+	}
 
-	code = runWithOptions(t.Context(), []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-"}, runOptions{
-		stdin:       strings.NewReader("\n   \n"),
-		stdout:      &stdoutBuf,
-		stderr:      &stderrBuf,
-		stdinIsTTY:  new(false),
-		stdoutIsTTY: new(false),
-	})
+	// Empty stdin "-" with --json is a clean no-op exit 0 with valid JSON.
+	code, stdout, stderr := runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdEnableName, "-"},
+		"\n   \n",
+		false,
+	)
 	if code != ExitOK {
-		t.Fatalf("expected ExitOK (0) for empty stdin '-', got %d (stderr=%s)", code, stderrBuf.String())
+		t.Fatalf("expected ExitOK for empty stdin '-' --json, got %d (stderr=%s)", code, stderr)
 	}
 
-	// Piped stdin "-" enables alpha.
-	stdoutBuf.Reset()
-	stderrBuf.Reset()
+	_ = mustUnmarshalMutatingEnvelope(t, stdout)
 
-	code = runWithOptions(t.Context(), []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-"}, runOptions{
-		stdin:       strings.NewReader("alpha\r\n"),
-		stdout:      &stdoutBuf,
-		stderr:      &stderrBuf,
-		stdinIsTTY:  new(false),
-		stdoutIsTTY: new(false),
-	})
+	// Empty stdin "-" with -p core still attaches core and exits 0.
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-p", testProfileCore, "-"},
+		"",
+		false,
+	)
 	if code != ExitOK {
-		t.Fatalf("piped enable '-' failed (%d): %s", code, stderrBuf.String())
+		t.Fatalf("expected ExitOK for empty stdin '-' with -p core, got %d (stderr=%s)", code, stderr)
 	}
 
-	// Interactive TTY picker on disable selects item 1 (alpha).
-	stdoutBuf.Reset()
-	stderrBuf.Reset()
+	// Empty stdin "-" with unknown -p exits 2.
+	code, _, _ = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-p", "nope", "-"},
+		"",
+		false,
+	)
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage for empty stdin '-' with unknown -p, got %d", code)
+	}
 
-	code = runWithOptions(t.Context(), []string{testFlagHome, homeDir, "-C", projDir, cmdDisableName}, runOptions{
-		stdin:       strings.NewReader("1\n"),
-		stdout:      &stdoutBuf,
-		stderr:      &stderrBuf,
-		stdinIsTTY:  new(true),
-		stdoutIsTTY: new(true),
-	})
+	// Piped enable and disable "-".
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-"},
+		"beta\r\n",
+		false,
+	)
 	if code != ExitOK {
-		t.Fatalf("TTY picker disable failed (%d): %s", code, stderrBuf.String())
+		t.Fatalf("piped enable '-' failed (%d): %s", code, stderr)
 	}
 
-	if !strings.Contains(stderrBuf.String(), "Select skills to disable:") {
-		t.Fatalf("expected picker title on stderr, got:\n%s", stderrBuf.String())
-	}
-
-	m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
-	if err != nil {
-		t.Fatalf("LoadManifest: %v", err)
-	}
-
-	if len(m.Enabled) != 0 {
-		t.Fatalf("expected alpha disabled via picker, got m.Enabled=%v", m.Enabled)
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdDisableName, "-"},
+		"beta\n",
+		false,
+	)
+	if code != ExitOK {
+		t.Fatalf("piped disable '-' failed (%d): %s", code, stderr)
 	}
 }
 
-func TestEnableCLIPartialFailureExitCodes(t *testing.T) {
+func TestEnableDisableCLITTYPickersAndAbort(t *testing.T) {
 	t.Parallel()
 
 	homeDir, projDir := setupActivateCLITest(t)
 
-	_, stderr := mustRunCLIExit(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "alpa"}, ExitUsage)
+	// --json with no args exits 2 even on TTY.
+	code, _, _ := runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, testJSONArg, cmdEnableName}, "1\n", true)
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage for --json enable without args on TTY, got %d", code)
+	}
+
+	mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, flagProfile, profileSubCreate, testProfileCore, testSkillAlpha},
+		ExitOK,
+	)
+	mustRunCLIExit(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "-p", testProfileCore}, ExitOK)
+
+	// Mute alpha so enable picker shows muted (profile:core) provenance alongside inactive beta.
+	mustRunCLIExit(t, []string{testFlagHome, homeDir, "-C", projDir, cmdDisableName, testSkillAlpha}, ExitOK)
+
+	// Enable TTY picker abort with "q" exits 3 with "Aborted." and shows profile:core provenance.
+	code, _, stderr := runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName}, "q\n", true)
+	if code != ExitFindings {
+		t.Fatalf("expected ExitFindings (3) on picker abort, got %d (stderr=%s)", code, stderr)
+	}
+
+	if !strings.Contains(stderr, "Aborted.") || !strings.Contains(stderr, "profile:core") {
+		t.Fatalf("expected Aborted. and profile:core in picker stderr, got:\n%s", stderr)
+	}
+
+	// Enable TTY picker selects items 1,2 (unmutes alpha and enables beta), then disable picker selects item 2 (beta).
+	code, _, stderr = runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName}, "1,2\n", true)
+	if code != ExitOK {
+		t.Fatalf("TTY picker enable failed (%d): %s", code, stderr)
+	}
+
+	code, _, stderr = runCLIWithTTY(t, []string{testFlagHome, homeDir, "-C", projDir, cmdDisableName}, "2\n", true)
+	if code != ExitOK {
+		t.Fatalf("TTY picker disable failed (%d): %s", code, stderr)
+	}
+
+	if !strings.Contains(stderr, "Select skills to disable:") {
+		t.Fatalf("expected picker title on stderr, got:\n%s", stderr)
+	}
+
+	// Empty store TTY enable picker prints quick-start message and exits 0.
+	emptyHome := t.TempDir()
+	emptyProj := t.TempDir()
+	mustRunCLIExit(t, []string{testFlagHome, emptyHome, "-C", emptyProj, "init"}, ExitOK)
+
+	code, _, stderr = runCLIWithTTY(t, []string{testFlagHome, emptyHome, "-C", emptyProj, cmdEnableName}, "", true)
+	if code != ExitOK {
+		t.Fatalf("expected ExitOK for empty-store TTY enable, got %d (stderr=%s)", code, stderr)
+	}
+
+	if !strings.Contains(stderr, "No skills in library store yet.") {
+		t.Fatalf("expected empty-store quick-start message, got:\n%s", stderr)
+	}
+}
+
+func TestEnableCLIErrorsAndNoSideEffectsOnPreflightOrDryRun(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateCLITest(t)
+
+	outsideDir := t.TempDir()
+	_, stderr := mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, "-C", outsideDir, cmdEnableName, testSkillAlpha},
+		ExitUsage,
+	)
+
+	if !strings.Contains(stderr, "Run 'ars init'") {
+		t.Fatalf("expected Run 'ars init' hint, got:\n%s", stderr)
+	}
+
+	_, stderr = mustRunCLIExit(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, "alpa"}, ExitUsage)
 	if !strings.Contains(stderr, "Did you mean: alpha?") {
 		t.Fatalf("expected fuzzy suggestion on stderr, got:\n%s", stderr)
 	}
 
-	mustRunCLIExit(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, testSkillAlpha, "missing-xyz"}, ExitFindings)
+	// Preflight failure with non-existent homeDir must NOT create homeDir or .lock.
+	missingHome := filepath.Join(t.TempDir(), "never-created")
+	mustRunCLIExit(t, []string{testFlagHome, missingHome, "-C", projDir, cmdEnableName, "unknown"}, ExitUsage)
 
-	if _, err := os.Readlink(filepath.Join(projDir, ".agents", "skills", testSkillAlpha)); err != nil {
-		t.Fatalf("expected valid skill alpha still linked on partial failure: %v", err)
+	if _, err := os.Stat(missingHome); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("preflight failure must not create homeDir %s, err=%v", missingHome, err)
+	}
+
+	// Dry-run disable with non-existent homeDir must NOT create homeDir or .lock.
+	mustRunCLIExit(
+		t,
+		[]string{testFlagHome, missingHome, "-C", projDir, testFlagDryRun, cmdDisableName, testSkillAlpha},
+		ExitUsage,
+	)
+
+	if _, err := os.Stat(missingHome); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("dry-run preflight must not create homeDir %s, err=%v", missingHome, err)
 	}
 }

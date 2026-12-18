@@ -208,12 +208,23 @@ func splitCommaFlags(values []string) []string {
 }
 
 // mapAllUnknownActivateError translates AllUnknownActivateError into a
-// UsageError with the first available fuzzy suggestions and recovery hint.
+// UsageError with deduplicated fuzzy suggestions (up to 3) and a recovery hint.
 func mapAllUnknownActivateError(allUnk *project.AllUnknownActivateError) *UsageError {
 	usage := &UsageError{Message: allUnk.Error()}
+	seen := make(map[string]struct{}, 3)
+
 	for _, item := range allUnk.Items {
-		if len(usage.Suggestions) == 0 && len(item.Suggestions) > 0 {
-			usage.Suggestions = item.Suggestions
+		for _, sug := range item.Suggestions {
+			if len(usage.Suggestions) >= 3 {
+				break
+			}
+
+			if _, dup := seen[sug]; dup {
+				continue
+			}
+
+			seen[sug] = struct{}{}
+			usage.Suggestions = append(usage.Suggestions, sug)
 		}
 
 		if usage.Hint == "" && item.Hint != "" {

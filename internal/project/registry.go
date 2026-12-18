@@ -154,7 +154,8 @@ func ProjectsUsingProfile(homeDir, profile string) ([]string, error) {
 
 // ProjectsUsingProfileWithStale returns the sorted canonical roots of existing
 // registered projects whose manifest attaches profile, along with the sorted
-// roots of stale registry entries whose directories no longer exist on disk.
+// roots of stale registry entries whose directories or ars.json manifests no
+// longer exist on disk.
 func ProjectsUsingProfileWithStale(homeDir, profile string) ([]string, []string, error) {
 	projectsPath := filepath.Join(homeDir, ProjectsFilename)
 
@@ -168,9 +169,14 @@ func ProjectsUsingProfileWithStale(homeDir, profile string) ([]string, []string,
 	stale := make([]string, 0)
 
 	for _, root := range roots {
-		if _, statErr := os.Stat(root); errors.Is(statErr, fs.ErrNotExist) {
+		info, statErr := os.Stat(root)
+		if errors.Is(statErr, fs.ErrNotExist) || (statErr == nil && !info.IsDir()) {
 			stale = append(stale, root)
 
+			continue
+		}
+
+		if statErr != nil {
 			continue
 		}
 
@@ -178,6 +184,10 @@ func ProjectsUsingProfileWithStale(homeDir, profile string) ([]string, []string,
 
 		m, loadErr := schema.LoadManifest(manifestPath)
 		if loadErr != nil {
+			if errors.Is(loadErr, fs.ErrNotExist) {
+				stale = append(stale, root)
+			}
+
 			continue
 		}
 

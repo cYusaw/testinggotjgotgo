@@ -115,6 +115,30 @@ func PreflightProfileExists(homeDir, name string) error {
 	return requireExistingProfile(cfg, name)
 }
 
+// PreflightCreateProfile validates create arguments, config readability,
+// duplicate profile guard, and manifest readability (for --from-project)
+// without creating homeDir or acquiring locks.
+func PreflightCreateProfile(opts CreateProfileOptions) error {
+	if err := naming.ValidateProfileName(opts.Name); err != nil {
+		return &InvalidProfileNameError{Profile: opts.Name, Err: err}
+	}
+
+	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, "config.json"))
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	if cfg.Profiles != nil {
+		if _, exists := cfg.Profiles[opts.Name]; exists {
+			return &ProfileExistsError{Profile: opts.Name}
+		}
+	}
+
+	_, err = resolveCreateProfileSkills(opts, cfg)
+
+	return err
+}
+
 // ListProfiles returns all configured profiles sorted by name.
 func ListProfiles(homeDir string) ([]ProfileSummary, error) {
 	cfg, err := schema.LoadConfig(filepath.Join(homeDir, "config.json"))
@@ -301,13 +325,15 @@ func AddProfileSkills(opts ProfileSkillsOptions) (ProfileMutationResult, error) 
 
 	res.UninstalledNotes = uninstalled
 
-	if len(res.Added) > 0 {
-		cfg.Profiles[opts.Name] = slices.Sorted(maps.Keys(existingSet))
+	if len(res.Added) == 0 {
+		return res, nil
+	}
 
-		if !opts.DryRun {
-			if err := schema.SaveConfig(cfgPath, cfg); err != nil {
-				return ProfileMutationResult{}, fmt.Errorf("save config: %w", err)
-			}
+	cfg.Profiles[opts.Name] = slices.Sorted(maps.Keys(existingSet))
+
+	if !opts.DryRun {
+		if err := schema.SaveConfig(cfgPath, cfg); err != nil {
+			return ProfileMutationResult{}, fmt.Errorf("save config: %w", err)
 		}
 	}
 
@@ -366,18 +392,20 @@ func RemoveProfileSkills(opts ProfileSkillsOptions) (ProfileMutationResult, erro
 		})
 	}
 
-	if len(res.Removed) > 0 {
-		updated := slices.Sorted(maps.Keys(existingSet))
-		if updated == nil {
-			updated = []string{}
-		}
+	if len(res.Removed) == 0 {
+		return res, nil
+	}
 
-		cfg.Profiles[opts.Name] = updated
+	updated := slices.Sorted(maps.Keys(existingSet))
+	if updated == nil {
+		updated = []string{}
+	}
 
-		if !opts.DryRun {
-			if err := schema.SaveConfig(cfgPath, cfg); err != nil {
-				return ProfileMutationResult{}, fmt.Errorf("save config: %w", err)
-			}
+	cfg.Profiles[opts.Name] = updated
+
+	if !opts.DryRun {
+		if err := schema.SaveConfig(cfgPath, cfg); err != nil {
+			return ProfileMutationResult{}, fmt.Errorf("save config: %w", err)
 		}
 	}
 
@@ -393,8 +421,8 @@ func RemoveProfileSkills(opts ProfileSkillsOptions) (ProfileMutationResult, erro
 
 // DeleteProfile deletes a named profile from config.json, refusing with
 // *ProfileInUseError if any existing registered project references it unless
-// opts.Force is true. Stale registry entries whose directories no longer exist
-// do not block deletion and are reported in StaleProjects.
+// opts.Force is true. Stale registry entries whose directories or manifests no
+// longer exist do not block deletion and are reported in StaleProjects.
 // Callers must hold the library lock when opts.DryRun is false.
 func DeleteProfile(opts DeleteProfileOptions) (ProfileMutationResult, error) {
 	if err := naming.ValidateProfileName(opts.Name); err != nil {

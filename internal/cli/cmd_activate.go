@@ -23,6 +23,35 @@ const (
 	cmdDisableName = "disable"
 )
 
+// activateCommand pairs an activation command name with its preflight and
+// domain execution functions.
+type activateCommand struct {
+	name      string
+	preflight func(project.ActivateOptions) error
+	op        func(context.Context, project.ActivateOptions) (project.ActivateResult, error)
+}
+
+// activateResolveReq bundles inputs for resolveActivateSkills.
+type activateResolveReq struct {
+	env         *runEnv
+	positionals []string
+	profiles    []string
+	cmdName     string
+	projectRoot string
+	homeDir     string
+}
+
+// activatePickerReq bundles inputs for building enable/disable TTY picker rows.
+type activatePickerReq struct {
+	env      *runEnv
+	cmdName  string
+	homeDir  string
+	manifest *schema.Manifest
+	cfg      *schema.Config
+	lockFile *schema.LockFile
+	active   []string
+}
+
 // enableCommandSpec returns the commandSpec for "ars enable".
 func enableCommandSpec() commandSpec {
 	return commandSpec{
@@ -61,12 +90,20 @@ func disableCommandSpec() commandSpec {
 
 // runEnable handles "ars enable".
 func runEnable(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
-	return runActivate(ctx, env, parsed, cmdEnableName, project.Enable)
+	return runActivate(ctx, env, parsed, activateCommand{
+		name:      cmdEnableName,
+		preflight: project.PreflightEnable,
+		op:        project.Enable,
+	})
 }
 
 // runDisable handles "ars disable".
 func runDisable(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
-	return runActivate(ctx, env, parsed, cmdDisableName, project.Disable)
+	return runActivate(ctx, env, parsed, activateCommand{
+		name:      cmdDisableName,
+		preflight: project.PreflightDisable,
+		op:        project.Disable,
+	})
 }
 
 // runActivate executes shared preflight, stdin/picker resolution, locking,
@@ -75,8 +112,7 @@ func runActivate(
 	ctx context.Context,
 	env *runEnv,
 	parsed *ParsedFlags,
-	cmdName string,
-	op func(context.Context, project.ActivateOptions) (project.ActivateResult, error),
+	cmd activateCommand,
 ) error {
 	projectRoot, err := findProjectRootForCLI(env.global)
 	if err != nil {
@@ -93,27 +129,45 @@ func runActivate(
 		return mapProjectError(err)
 	}
 
-	skills, emptyNoOp, err := resolveActivateSkills(env, parsed.Positionals, profiles, cmdName, projectRoot, homeDir)
+	skills, emptyNoOp, err := resolveActivateSkills(activateResolveReq{
+		env:         env,
+		positionals: parsed.Positionals,
+		profiles:    profiles,
+		cmdName:     cmd.name,
+		projectRoot: projectRoot,
+		homeDir:     homeDir,
+	})
 	if err != nil {
 		return err
 	}
 
 	if emptyNoOp {
 		if env.global.JSON {
-			return WriteJSON(env.stdout, NewMutatingEnvelope(cmdName, env.global.DryRun), env.stdoutIsTTY)
+			return WriteJSON(
+				env.stdout,
+				NewMutatingEnvelope(cmd.name, env.global.DryRun),
+				env.stdoutIsTTY,
+			)
 		}
 
 		return nil
 	}
 
-	res, err := executeActivateLocked(ctx, env, cmdName, project.ActivateOptions{
+	opts := project.ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projectRoot,
 		Skills:      skills,
 		Profiles:    profiles,
 		DryRun:      env.global.DryRun,
 		Now:         time.Now().UTC(),
-	}, op)
+	}
+
+	// Preflight before creating homeDir or acquiring the library lock.
+	if err := cmd.preflight(opts); err != nil {
+		return mapProjectError(err)
+	}
+
+	res, err := executeActivateLocked(ctx, env, cmd, opts)
 	if err != nil {
 		return err
 	}
@@ -121,21 +175,17 @@ func runActivate(
 	emitVerboseSymlinkActions(env, res.Actions)
 	emitVerboseExcludeSkippedNoGit(env, res.ExcludeSkippedNoGit)
 
-	return writeActivateOutput(env, cmdName, res)
+	return writeActivateOutput(env, cmd.name, res)
 }
 
 // resolveActivateSkills resolves positional args, "-" stdin piping, or the
 // interactive TTY picker for enable/disable. It returns emptyNoOp=true when the
 // invocation is a clean no-op (empty stdin or empty picker candidate set).
-func resolveActivateSkills(
-	env *runEnv,
-	positionals, profiles []string,
-	cmdName, projectRoot, homeDir string,
-) ([]string, bool, error) {
-	skills, err := ReadSkillNamesFromStdin(env.stdin, env.stdinIsTTY, positionals)
+func resolveActivateSkills(req activateResolveReq) ([]string, bool, error) {
+	skills, err := ReadSkillNamesFromStdin(req.env.stdin, req.env.stdinIsTTY, req.positionals)
 	if err != nil {
 		if errors.Is(err, ErrEmptyStdinSelection) {
-			if len(profiles) == 0 {
+			if len(req.profiles) == 0 {
 				return nil, true, nil
 			}
 
@@ -149,54 +199,62 @@ func resolveActivateSkills(
 		return nil, false, mapProjectError(err)
 	}
 
-	if len(skills) > 0 || len(profiles) > 0 {
+	if len(skills) > 0 || len(req.profiles) > 0 {
 		return skills, false, nil
 	}
 
-	if !env.stdinIsTTY || env.global.JSON {
+	if !req.env.stdinIsTTY || req.env.global.JSON {
 		return nil, false, &UsageError{
-			Message: fmt.Sprintf("Non-interactive terminal: re-run 'ars %s <skill...>'", cmdName),
+			Message: fmt.Sprintf("Non-interactive terminal: re-run 'ars %s <skill...>'", req.cmdName),
 			Hint:    "pass skill names, '-p <profile>', or '-' from stdin",
 		}
 	}
 
-	picked, empty, err := pickActivateSkills(env, cmdName, projectRoot, homeDir)
-	if err != nil {
-		return nil, false, err
-	}
-
-	return picked, empty, nil
+	return pickActivateSkills(req)
 }
 
 // pickActivateSkills builds contextual candidate rows and runs the interactive
 // TTY multi-select picker for enable or disable.
-func pickActivateSkills(env *runEnv, cmdName, projectRoot, homeDir string) ([]string, bool, error) {
-	m, err := schema.LoadManifest(filepath.Join(projectRoot, project.ManifestFilename))
+func pickActivateSkills(req activateResolveReq) ([]string, bool, error) {
+	m, err := schema.LoadManifest(filepath.Join(req.projectRoot, project.ManifestFilename))
 	if err != nil {
 		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	cfg, err := schema.LoadConfig(filepath.Join(homeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(req.homeDir, "config.json"))
 	if err != nil {
 		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	lockFile, err := schema.LoadLockFile(filepath.Join(homeDir, "lock.json"))
+	lockFile, err := schema.LoadLockFile(filepath.Join(req.homeDir, "lock.json"))
 	if err != nil {
 		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
 	active := project.ResolveActive(m, cfg).Active
 
-	items, title, empty, err := loadActivatePickerItems(env, cmdName, homeDir, m, cfg, lockFile, active)
+	items, title, empty, err := loadActivatePickerItems(activatePickerReq{
+		env:      req.env,
+		cmdName:  req.cmdName,
+		homeDir:  req.homeDir,
+		manifest: m,
+		cfg:      cfg,
+		lockFile: lockFile,
+		active:   active,
+	})
 	if err != nil || empty {
 		return nil, empty, err
 	}
 
-	selections, err := RunPicker(env.stdin, env.stderr, items, PickerOptions{
-		Title:       title,
-		MultiSelect: true,
-	})
+	selections, err := RunPicker(
+		req.env.stdin,
+		req.env.stderr,
+		items,
+		PickerOptions{
+			Title:       title,
+			MultiSelect: true,
+		},
+	)
 	if err != nil {
 		return nil, false, err
 	}
@@ -210,51 +268,38 @@ func pickActivateSkills(env *runEnv, cmdName, projectRoot, homeDir string) ([]st
 }
 
 // loadActivatePickerItems builds picker candidates and title for enable or disable.
-func loadActivatePickerItems(
-	env *runEnv,
-	cmdName, homeDir string,
-	m *schema.Manifest,
-	cfg *schema.Config,
-	lockFile *schema.LockFile,
-	active []string,
-) ([]PickerItem, string, bool, error) {
-	if cmdName == cmdEnableName {
-		items, empty, err := buildEnablePickerItems(env, homeDir, m, cfg, lockFile, active)
+func loadActivatePickerItems(req activatePickerReq) ([]PickerItem, string, bool, error) {
+	if req.cmdName == cmdEnableName {
+		items, empty, err := buildEnablePickerItems(req)
 
 		return items, "Select skills to enable:", empty, err
 	}
 
-	if len(active) == 0 {
-		if !env.global.Quiet {
-			_, _ = fmt.Fprintln(env.stderr, "No active skills to disable.")
+	if len(req.active) == 0 {
+		if !req.env.global.Quiet {
+			_, _ = fmt.Fprintln(req.env.stderr, "No active skills to disable.")
 		}
 
 		return nil, "", true, nil
 	}
 
-	items, err := buildDisablePickerItems(homeDir, m, cfg, active)
+	items := buildDisablePickerItems(req)
 
-	return items, "Select skills to disable:", false, err
+	return items, "Select skills to disable:", false, nil
 }
 
-// buildEnablePickerItems constructs picker rows for inactive library skills.
-func buildEnablePickerItems(
-	env *runEnv,
-	homeDir string,
-	m *schema.Manifest,
-	cfg *schema.Config,
-	lockFile *schema.LockFile,
-	active []string,
-) ([]PickerItem, bool, error) {
-	storeSkills, err := project.ListStoreSkills(homeDir)
+// buildEnablePickerItems constructs picker rows for inactive library skills
+// including state, profile provenance (for muted skills), kind, and token cost.
+func buildEnablePickerItems(req activatePickerReq) ([]PickerItem, bool, error) {
+	storeSkills, err := project.ListStoreSkills(req.homeDir)
 	if err != nil {
 		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
 	if len(storeSkills) == 0 {
-		if !env.global.Quiet {
+		if !req.env.global.Quiet {
 			_, _ = fmt.Fprintln(
-				env.stderr,
+				req.env.stderr,
 				"No skills in library store yet. Run 'ars add <source>' or 'ars new <name>' to get started.",
 			)
 		}
@@ -264,62 +309,49 @@ func buildEnablePickerItems(
 
 	inactive := make([]string, 0, len(storeSkills))
 	for _, s := range storeSkills {
-		if !slices.Contains(active, s) {
+		if !slices.Contains(req.active, s) {
 			inactive = append(inactive, s)
 		}
 	}
 
 	if len(inactive) == 0 {
-		if !env.global.Quiet {
-			_, _ = fmt.Fprintln(env.stderr, "All installed skills are already enabled.")
+		if !req.env.global.Quiet {
+			_, _ = fmt.Fprintln(req.env.stderr, "All installed skills are already enabled.")
 		}
 
 		return nil, true, nil
 	}
 
-	tokens := skillMetadataTokens(homeDir, inactive, cfg)
+	tokens := skillMetadataTokens(req.homeDir, inactive, req.cfg)
+	provBySkill := skillProfileProvenance(req.manifest, req.cfg)
 	items := make([]PickerItem, 0, len(inactive))
 
 	for _, name := range inactive {
 		badge := "[inactive]"
-		if slices.Contains(m.Disabled, name) {
-			badge = "[muted]"
+		if slices.Contains(req.manifest.Disabled, name) {
+			badge = formatMutedBadge(provBySkill[name])
 		}
 
-		kind := "local"
-
-		if lockFile != nil {
-			if entry, ok := lockFile.Skills[name]; ok && entry.Kind != "" {
-				kind = string(entry.Kind)
-			}
-		}
-
+		meta := formatSkillKindTokensMeta(req.lockFile, name, tokens[name])
 		items = append(items, PickerItem{
 			Name:  name,
 			Badge: badge,
-			Meta:  fmt.Sprintf("%s, %d tokens", kind, tokens[name]),
+			Meta:  meta,
 		})
 	}
 
 	return items, false, nil
 }
 
-// buildDisablePickerItems constructs picker rows for currently active skills.
-func buildDisablePickerItems(
-	homeDir string,
-	m *schema.Manifest,
-	cfg *schema.Config,
-	active []string,
-) ([]PickerItem, error) {
-	tokens := skillMetadataTokens(homeDir, active, cfg)
-	items := make([]PickerItem, 0, len(active))
+// buildDisablePickerItems constructs picker rows for currently active skills
+// including explicit/profile provenance and metadata token cost.
+func buildDisablePickerItems(req activatePickerReq) []PickerItem {
+	tokens := skillMetadataTokens(req.homeDir, req.active, req.cfg)
+	provBySkill := skillProfileProvenance(req.manifest, req.cfg)
+	items := make([]PickerItem, 0, len(req.active))
 
-	for _, name := range active {
-		badge := "[enabled]"
-		if !slices.Contains(m.Enabled, name) {
-			badge = "[profile]"
-		}
-
+	for _, name := range req.active {
+		badge := formatActiveBadge(slices.Contains(req.manifest.Enabled, name), provBySkill[name])
 		items = append(items, PickerItem{
 			Name:  name,
 			Badge: badge,
@@ -327,7 +359,74 @@ func buildDisablePickerItems(
 		})
 	}
 
-	return items, nil
+	return items
+}
+
+// skillProfileProvenance maps each skill name to the sorted list of attached
+// profile names supplying it (resolving local config before snapshots).
+func skillProfileProvenance(m *schema.Manifest, cfg *schema.Config) map[string][]string {
+	out := make(map[string][]string)
+
+	for _, p := range m.Profiles {
+		var members []string
+
+		if cfg != nil && cfg.Profiles != nil {
+			if localMembers, ok := cfg.Profiles[p]; ok {
+				members = localMembers
+			}
+		}
+
+		if members == nil && m.ProfileSnapshots != nil {
+			members = m.ProfileSnapshots[p]
+		}
+
+		for _, s := range members {
+			if !slices.Contains(out[s], p) {
+				out[s] = append(out[s], p)
+			}
+		}
+	}
+
+	for s := range out {
+		slices.Sort(out[s])
+	}
+
+	return out
+}
+
+// formatMutedBadge formats a muted skill badge with attached profile provenance.
+func formatMutedBadge(profiles []string) string {
+	if len(profiles) == 0 {
+		return "[muted]"
+	}
+
+	return fmt.Sprintf("[muted, profile:%s]", strings.Join(profiles, ","))
+}
+
+// formatActiveBadge formats an active skill's provenance badge.
+func formatActiveBadge(explicit bool, profiles []string) string {
+	if len(profiles) == 0 {
+		return "[enabled]"
+	}
+
+	prov := "profile:" + strings.Join(profiles, ",")
+	if explicit {
+		return fmt.Sprintf("[enabled, %s]", prov)
+	}
+
+	return fmt.Sprintf("[%s]", prov)
+}
+
+// formatSkillKindTokensMeta formats optional lockfile provenance kind and
+// metadata token count for picker metadata columns.
+func formatSkillKindTokensMeta(lockFile *schema.LockFile, name string, tokens int) string {
+	if lockFile != nil {
+		if entry, ok := lockFile.Skills[name]; ok && entry.Kind != "" {
+			return fmt.Sprintf("%s, %d tokens", entry.Kind, tokens)
+		}
+	}
+
+	return fmt.Sprintf("%d tokens", tokens)
 }
 
 // skillMetadataTokens returns a map of skill name to metadata token count.
@@ -351,20 +450,19 @@ func skillMetadataTokens(homeDir string, skills []string, cfg *schema.Config) ma
 }
 
 // executeActivateLocked acquires the library lock (unless --dry-run), executes
-// op, and releases the lock cleanly.
+// cmd.op, and releases the lock cleanly.
 func executeActivateLocked(
 	ctx context.Context,
 	env *runEnv,
-	cmdName string,
+	cmd activateCommand,
 	opts project.ActivateOptions,
-	op func(context.Context, project.ActivateOptions) (project.ActivateResult, error),
 ) (res project.ActivateResult, retErr error) {
 	var lock *fsx.Lock
 
 	if !opts.DryRun {
 		var err error
 
-		lock, err = acquireConfigLock(ctx, opts.HomeDir, cmdName)
+		lock, err = acquireConfigLock(ctx, opts.HomeDir, cmd.name)
 		if err != nil {
 			return project.ActivateResult{}, err
 		}
@@ -376,7 +474,7 @@ func executeActivateLocked(
 		}()
 	}
 
-	res, err := op(ctx, opts)
+	res, err := cmd.op(ctx, opts)
 	if err != nil {
 		return project.ActivateResult{}, mapProjectError(err)
 	}
@@ -420,6 +518,10 @@ func writeActivateOutput(env *runEnv, cmdName string, res project.ActivateResult
 	if !env.global.Quiet {
 		emitPortabilityNotes(env, res.PortabilityNotes)
 
+		for _, w := range res.BudgetWarnings {
+			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
+		}
+
 		if err := writeActivateHumanSummary(env, cmdName, res); err != nil {
 			return err
 		}
@@ -445,6 +547,8 @@ func collectActivateDiagnostics(res project.ActivateResult) ([]string, []string)
 	if res.BudgetDelta.Exceeded {
 		warnings = append(warnings, project.FormatBudgetDelta(res.BudgetDelta))
 	}
+
+	warnings = append(warnings, res.BudgetWarnings...)
 
 	if len(res.MutedFromAttached) > 0 {
 		warnings = append(
@@ -530,7 +634,12 @@ func writeActivateHumanSummary(env *runEnv, cmdName string, res project.Activate
 
 	parts := formatActivateSummaryParts(cmdName, res)
 	if len(parts) > 0 {
-		if _, err := fmt.Fprintf(env.stdout, "%s%s\n", prefix, strings.Join(parts, "; ")); err != nil {
+		if _, err := fmt.Fprintf(
+			env.stdout,
+			"%s%s\n",
+			prefix,
+			strings.Join(parts, "; "),
+		); err != nil {
 			return fmt.Errorf("write activate summary: %w", err)
 		}
 	}

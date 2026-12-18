@@ -128,7 +128,12 @@ func (e *AllUnknownActivateError) Error() string {
 		return fmt.Sprintf("unknown %s %q", item.Kind, item.Name)
 	}
 
-	return fmt.Sprintf("all %d specified skills/profiles are unknown", len(e.Items))
+	names := make([]string, 0, len(e.Items))
+	for _, item := range e.Items {
+		names = append(names, fmt.Sprintf("%q", item.Name))
+	}
+
+	return "unknown skills/profiles: " + strings.Join(names, ", ")
 }
 
 // FormatBudgetDelta renders a human-readable metadata token budget delta line
@@ -177,6 +182,57 @@ func ValidateActivateArgs(skills, profiles []string) error {
 	return nil
 }
 
+// PreflightEnable validates arguments, manifest/config/lock readability, and
+// checks for all-unknown inputs without creating homeDir or acquiring locks.
+func PreflightEnable(opts ActivateOptions) error {
+	if err := ValidateActivateArgs(opts.Skills, opts.Profiles); err != nil {
+		return err
+	}
+
+	state, err := loadActivateState(opts)
+	if err != nil {
+		return err
+	}
+
+	validProfiles, unknownProfiles := partitionEnableProfiles(opts.Profiles, state.cfg)
+	combinedProfiles := slices.Concat(state.manifest.Profiles, validProfiles)
+	attachedSkills := profileSkillUnion(combinedProfiles, state.manifest, state.cfg)
+	validSkills, unknownSkills := partitionEnableSkills(opts.Skills, state, attachedSkills)
+	unknowns := slices.Concat(unknownProfiles, unknownSkills)
+
+	allUnknown := len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0
+	if allUnknown {
+		return &AllUnknownActivateError{Items: unknowns}
+	}
+
+	return nil
+}
+
+// PreflightDisable validates arguments, manifest/config/lock readability, and
+// checks for all-unknown inputs without creating homeDir or acquiring locks.
+func PreflightDisable(opts ActivateOptions) error {
+	if err := ValidateActivateArgs(opts.Skills, opts.Profiles); err != nil {
+		return err
+	}
+
+	state, err := loadActivateState(opts)
+	if err != nil {
+		return err
+	}
+
+	beforeRes := ResolveActive(state.manifest, state.cfg)
+	validProfiles, unknownProfiles := partitionDisableProfiles(opts.Profiles, state.manifest, state.cfg)
+	validSkills, unknownSkills := partitionDisableSkills(opts.Skills, state, beforeRes.Active)
+	unknowns := slices.Concat(unknownProfiles, unknownSkills)
+
+	allUnknown := len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0
+	if allUnknown {
+		return &AllUnknownActivateError{Items: unknowns}
+	}
+
+	return nil
+}
+
 // Enable activates skills and/or attaches profiles in an initialized project,
 // updates ars.json sources and profileSnapshots, links active skills into all
 // configured targets, refreshes Git hygiene, and updates projects.json.
@@ -192,37 +248,57 @@ func Enable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) {
 	}
 
 	validProfiles, unknownProfiles := partitionEnableProfiles(opts.Profiles, state.cfg)
-	attachedSkills := profileSkillUnion(append(slices.Clone(state.manifest.Profiles), validProfiles...), state.manifest, state.cfg)
+	combinedProfiles := slices.Concat(state.manifest.Profiles, validProfiles)
+	attachedSkills := profileSkillUnion(combinedProfiles, state.manifest, state.cfg)
 	validSkills, unknownSkills := partitionEnableSkills(opts.Skills, state, attachedSkills)
 	unknowns := slices.Concat(unknownProfiles, unknownSkills)
 
-	if len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0 {
+	allUnknown := len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0
+	if allUnknown {
 		return ActivateResult{}, &AllUnknownActivateError{Items: unknowns}
 	}
 
 	beforeRes := ResolveActive(state.manifest, state.cfg)
 
-	beforeBudget, err := calcProjectBudget(opts.HomeDir, beforeRes.Active, state.cfg, state.manifest.Sources)
+	beforeBudget, err := calcProjectBudget(
+		opts.HomeDir,
+		beforeRes.Active,
+		state.cfg,
+		state.manifest.Sources,
+	)
 	if err != nil {
 		return ActivateResult{}, err
 	}
 
 	res := newActivateResult(unknowns)
-	applyEnableMutations(state.manifest, state.cfg, validProfiles, validSkills, &res)
+	applyEnableMutations(state, activateMutationInput{
+		validProfiles: validProfiles,
+		validSkills:   validSkills,
+	}, &res)
 
 	afterRes := ResolveActive(state.manifest, state.cfg)
 	if err := SyncManifestSources(state.manifest, afterRes.Active, state.lockFile); err != nil {
 		return ActivateResult{}, err
 	}
 
-	afterBudget, err := calcProjectBudget(opts.HomeDir, afterRes.Active, state.cfg, state.manifest.Sources)
+	afterBudget, err := calcProjectBudget(
+		opts.HomeDir,
+		afterRes.Active,
+		state.cfg,
+		state.manifest.Sources,
+	)
 	if err != nil {
 		return ActivateResult{}, err
 	}
 
 	res.BudgetDelta = computeBudgetDelta(beforeBudget, afterBudget)
 	res.BudgetWarnings = afterBudget.Warnings
-	res.PortabilityNotes = collectPortabilityNotes(validSkills, validProfiles, state, afterRes.Active)
+	res.PortabilityNotes = collectPortabilityNotes(
+		validSkills,
+		validProfiles,
+		state,
+		afterRes.Active,
+	)
 
 	if err := preflightActivateMutation(ctx, activatePreflightReq{
 		opts:         opts,
@@ -234,7 +310,11 @@ func Enable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) {
 		return ActivateResult{}, err
 	}
 
-	if err := applyEnableDiskOps(ctx, opts, state, afterRes.Active, &res); err != nil {
+	if err := applyEnableDiskOps(ctx, activateDiskReq{
+		opts:   opts,
+		state:  state,
+		active: afterRes.Active,
+	}, &res); err != nil {
 		return ActivateResult{}, err
 	}
 
@@ -261,24 +341,38 @@ func Disable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) 
 	validSkills, unknownSkills := partitionDisableSkills(opts.Skills, state, beforeRes.Active)
 	unknowns := slices.Concat(unknownProfiles, unknownSkills)
 
-	if len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0 {
+	allUnknown := len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0
+	if allUnknown {
 		return ActivateResult{}, &AllUnknownActivateError{Items: unknowns}
 	}
 
-	beforeBudget, err := calcProjectBudget(opts.HomeDir, beforeRes.Active, state.cfg, state.manifest.Sources)
+	beforeBudget, err := calcProjectBudget(
+		opts.HomeDir,
+		beforeRes.Active,
+		state.cfg,
+		state.manifest.Sources,
+	)
 	if err != nil {
 		return ActivateResult{}, err
 	}
 
 	res := newActivateResult(unknowns)
-	applyDisableMutations(state.manifest, state.cfg, validProfiles, validSkills, &res)
+	applyDisableMutations(state, activateMutationInput{
+		validProfiles: validProfiles,
+		validSkills:   validSkills,
+	}, &res)
 
 	afterRes := ResolveActive(state.manifest, state.cfg)
 	if err := SyncManifestSources(state.manifest, afterRes.Active, state.lockFile); err != nil {
 		return ActivateResult{}, err
 	}
 
-	afterBudget, err := calcProjectBudget(opts.HomeDir, afterRes.Active, state.cfg, state.manifest.Sources)
+	afterBudget, err := calcProjectBudget(
+		opts.HomeDir,
+		afterRes.Active,
+		state.cfg,
+		state.manifest.Sources,
+	)
 	if err != nil {
 		return ActivateResult{}, err
 	}
@@ -302,20 +396,24 @@ func Disable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) 
 
 	toUnlink := deactivatedSkills(beforeRes.Active, afterRes.Active, validSkills)
 
-	unlinkActions, err := UnlinkSkillsFromTargets(
-		opts.ProjectRoot,
-		opts.HomeDir,
-		state.manifest.Targets,
-		toUnlink,
-		opts.DryRun,
-	)
+	unlinkActions, err := UnlinkSkillsFromTargets(UnlinkOptions{
+		ProjectRoot: opts.ProjectRoot,
+		HomeDir:     opts.HomeDir,
+		Targets:     state.manifest.Targets,
+		Skills:      toUnlink,
+		DryRun:      opts.DryRun,
+	})
 	if err != nil {
 		return ActivateResult{}, err
 	}
 
 	res.Actions = append(res.Actions, unlinkActions...)
 
-	if err := finalizeActivateMutation(ctx, opts, state.manifest, state.cfg, afterRes.Active, &res); err != nil {
+	if err := finalizeActivateMutation(ctx, activateDiskReq{
+		opts:   opts,
+		state:  state,
+		active: afterRes.Active,
+	}, &res); err != nil {
 		return ActivateResult{}, err
 	}
 
@@ -355,6 +453,20 @@ type activateState struct {
 	cfg         *schema.Config
 	lockFile    *schema.LockFile
 	storeSkills map[string]struct{}
+}
+
+// activateMutationInput bundles validated profile and skill lists for manifest
+// mutation helpers.
+type activateMutationInput struct {
+	validProfiles []string
+	validSkills   []string
+}
+
+// activateDiskReq bundles inputs for disk-side activation finalization helpers.
+type activateDiskReq struct {
+	opts   ActivateOptions
+	state  *activateState
+	active []string
 }
 
 // loadActivateState loads ars.json, config.json, lock.json, and store skill names.
@@ -414,11 +526,8 @@ func newActivateResult(unknowns []UnknownItem) ActivateResult {
 // partitionEnableProfiles splits requested profile names into those defined in
 // cfg.Profiles and those unknown.
 func partitionEnableProfiles(requested []string, cfg *schema.Config) ([]string, []UnknownItem) {
-	var (
-		valid   []string
-		unknown []UnknownItem
-	)
-
+	valid := make([]string, 0, len(requested))
+	unknown := make([]UnknownItem, 0)
 	candidates := profileNamesFromConfig(cfg)
 
 	for _, p := range sortedUniqueStrings(requested) {
@@ -448,11 +557,8 @@ func partitionEnableSkills(
 	state *activateState,
 	attachedSkills map[string]struct{},
 ) ([]string, []UnknownItem) {
-	var (
-		valid   []string
-		unknown []UnknownItem
-	)
-
+	valid := make([]string, 0, len(requested))
+	unknown := make([]UnknownItem, 0)
 	knownSet := collectKnownSkills(state, attachedSkills)
 	candidates := slices.Sorted(maps.Keys(knownSet))
 
@@ -477,10 +583,8 @@ func partitionEnableSkills(
 // partitionDisableProfiles splits requested profile names into known profiles
 // (attached, snapshotted, or defined in config) and unknown profiles.
 func partitionDisableProfiles(requested []string, m *schema.Manifest, cfg *schema.Config) ([]string, []UnknownItem) {
-	var (
-		valid   []string
-		unknown []UnknownItem
-	)
+	valid := make([]string, 0, len(requested))
+	unknown := make([]UnknownItem, 0)
 
 	knownSet := toStringSet(m.Profiles)
 	for p := range m.ProfileSnapshots {
@@ -520,11 +624,8 @@ func partitionDisableSkills(
 	state *activateState,
 	beforeActive []string,
 ) ([]string, []UnknownItem) {
-	var (
-		valid   []string
-		unknown []UnknownItem
-	)
-
+	valid := make([]string, 0, len(requested))
+	unknown := make([]UnknownItem, 0)
 	knownSet := collectKnownSkills(state, toStringSet(beforeActive))
 	candidates := slices.Sorted(maps.Keys(knownSet))
 
@@ -594,14 +695,16 @@ func profileSkillUnion(profiles []string, m *schema.Manifest, cfg *schema.Config
 	return out
 }
 
-// applyEnableMutations mutates m for valid profiles and skills according to
-// clean-unmute rules and records attached/enabled/muted items on res.
+// applyEnableMutations mutates state.manifest for valid profiles and skills
+// according to clean-unmute rules and records attached/enabled/muted items.
 func applyEnableMutations(
-	m *schema.Manifest,
-	cfg *schema.Config,
-	validProfiles, validSkills []string,
+	state *activateState,
+	input activateMutationInput,
 	res *ActivateResult,
 ) {
+	m := state.manifest
+	cfg := state.cfg
+
 	if m.ProfileSnapshots == nil {
 		m.ProfileSnapshots = make(map[string][]string)
 	}
@@ -609,7 +712,7 @@ func applyEnableMutations(
 	disabledSet := toStringSet(m.Disabled)
 	mutedSet := make(map[string]struct{})
 
-	for _, p := range validProfiles {
+	for _, p := range input.validProfiles {
 		if !slices.Contains(m.Profiles, p) {
 			m.Profiles = append(m.Profiles, p)
 			res.AttachedProfiles = append(res.AttachedProfiles, p)
@@ -631,7 +734,7 @@ func applyEnableMutations(
 	}
 
 	profileSkills := profileSkillUnion(m.Profiles, m, cfg)
-	validSkillSet := toStringSet(validSkills)
+	validSkillSet := toStringSet(input.validSkills)
 
 	// Explicitly enabled skills override any persisting mute from an attached profile.
 	for s := range validSkillSet {
@@ -642,7 +745,7 @@ func applyEnableMutations(
 		res.MutedFromAttached = slices.Sorted(maps.Keys(mutedSet))
 	}
 
-	for _, s := range validSkills {
+	for _, s := range input.validSkills {
 		delete(disabledSet, s)
 
 		_, fromProfile := profileSkills[s]
@@ -662,15 +765,18 @@ func applyEnableMutations(
 	}
 }
 
-// applyDisableMutations mutates m for valid profiles and skills, pruning
-// orphaned disabled entries and preserving explicit enabled entries.
+// applyDisableMutations mutates state.manifest for valid profiles and skills,
+// pruning orphaned disabled entries only when a profile is detached and
+// preserving explicit enabled entries.
 func applyDisableMutations(
-	m *schema.Manifest,
-	cfg *schema.Config,
-	validProfiles, validSkills []string,
+	state *activateState,
+	input activateMutationInput,
 	res *ActivateResult,
 ) {
-	detachSet := toStringSet(validProfiles)
+	m := state.manifest
+	cfg := state.cfg
+
+	detachSet := toStringSet(input.validProfiles)
 	remainingProfiles := make([]string, 0, len(m.Profiles))
 
 	for _, p := range m.Profiles {
@@ -693,17 +799,22 @@ func applyDisableMutations(
 	m.Profiles = sortedUniqueStrings(remainingProfiles)
 	remainingProfileSkills := profileSkillUnion(m.Profiles, m, cfg)
 
-	// Prune disabled entries no longer provided by any remaining attached profile.
-	disabledSet := make(map[string]struct{})
+	disabledSet := toStringSet(m.Disabled)
+	if len(res.DetachedProfiles) > 0 {
+		// Prune disabled entries no longer provided by any remaining attached profile.
+		pruned := make(map[string]struct{}, len(disabledSet))
 
-	for _, s := range m.Disabled {
-		if _, stillProvided := remainingProfileSkills[s]; stillProvided {
-			disabledSet[s] = struct{}{}
+		for s := range disabledSet {
+			if _, stillProvided := remainingProfileSkills[s]; stillProvided {
+				pruned[s] = struct{}{}
+			}
 		}
+
+		disabledSet = pruned
 	}
 
 	enabledSet := toStringSet(m.Enabled)
-	for _, s := range validSkills {
+	for _, s := range input.validSkills {
 		delete(enabledSet, s)
 
 		if _, fromProfile := remainingProfileSkills[s]; fromProfile {
@@ -896,21 +1007,19 @@ func persistActivateManifest(opts ActivateOptions, m *schema.Manifest) error {
 // refreshes Git hygiene, and updates projects.json.
 func applyEnableDiskOps(
 	ctx context.Context,
-	opts ActivateOptions,
-	state *activateState,
-	active []string,
+	req activateDiskReq,
 	res *ActivateResult,
 ) error {
-	if err := persistActivateManifest(opts, state.manifest); err != nil {
+	if err := persistActivateManifest(req.opts, req.state.manifest); err != nil {
 		return err
 	}
 
 	linkRes, err := LinkSkillsToTargets(
-		opts.ProjectRoot,
-		opts.HomeDir,
-		state.manifest.Targets,
-		active,
-		opts.DryRun,
+		req.opts.ProjectRoot,
+		req.opts.HomeDir,
+		req.state.manifest.Targets,
+		req.active,
+		req.opts.DryRun,
 	)
 	if err != nil {
 		return err
@@ -921,32 +1030,29 @@ func applyEnableDiskOps(
 	res.MissingStore = linkRes.MissingStore
 
 	for _, skill := range linkRes.MissingStore {
-		if entry, ok := state.manifest.Sources[skill]; ok && entry.Source != "" {
+		if entry, ok := req.state.manifest.Sources[skill]; ok && entry.Source != "" {
 			res.MissingStoreSources[skill] = entry.Source
 		}
 	}
 
-	return finalizeActivateMutation(ctx, opts, state.manifest, state.cfg, active, res)
+	return finalizeActivateMutation(ctx, req, res)
 }
 
 // finalizeActivateMutation refreshes Git hygiene and updates projects.json.
 func finalizeActivateMutation(
 	ctx context.Context,
-	opts ActivateOptions,
-	m *schema.Manifest,
-	cfg *schema.Config,
-	active []string,
+	req activateDiskReq,
 	res *ActivateResult,
 ) error {
-	mode, _ := ResolveIgnoreMode(m, cfg)
+	mode, _ := ResolveIgnoreMode(req.state.manifest, req.state.cfg)
 
 	hygiene, err := RefreshGitHygiene(
 		ctx,
-		opts.ProjectRoot,
-		m.Targets,
-		active,
+		req.opts.ProjectRoot,
+		req.state.manifest.Targets,
+		req.active,
 		mode,
-		opts.DryRun,
+		req.opts.DryRun,
 	)
 	if err != nil {
 		return err
@@ -954,11 +1060,11 @@ func finalizeActivateMutation(
 
 	applyHygieneToActivateResult(hygiene, res)
 
-	if opts.DryRun {
+	if req.opts.DryRun {
 		return nil
 	}
 
-	return RegisterProject(opts.HomeDir, opts.ProjectRoot, opts.Now)
+	return RegisterProject(req.opts.HomeDir, req.opts.ProjectRoot, req.opts.Now)
 }
 
 // applyHygieneToActivateResult copies Git hygiene outputs onto res.

@@ -607,48 +607,70 @@ func hasSkillMD(dir string) bool {
 	return err == nil && !info.IsDir()
 }
 
+// UnlinkOptions configures UnlinkSkillsFromTargets.
+type UnlinkOptions struct {
+	ProjectRoot string
+	HomeDir     string
+	Targets     []string
+	Skills      []string
+	DryRun      bool
+}
+
+// unlinkSkillReq bundles inputs for unlinkSingleSkill.
+type unlinkSkillReq struct {
+	normTarget string
+	targetDir  string
+	skill      string
+	storeDir   string
+	dryRun     bool
+}
+
 // UnlinkSkillsFromTargets removes managed symlinks for the given skills across
 // every configured target directory. Unmanaged entries and missing target
 // directories are left untouched.
-func UnlinkSkillsFromTargets(
-	projectRoot, homeDir string,
-	targets, skills []string,
-	dryRun bool,
-) ([]SymlinkAction, error) {
+func UnlinkSkillsFromTargets(opts UnlinkOptions) ([]SymlinkAction, error) {
 	actions := make([]SymlinkAction, 0)
-	if len(targets) == 0 || len(skills) == 0 {
+	if len(opts.Targets) == 0 || len(opts.Skills) == 0 {
 		return actions, nil
 	}
 
-	sortedSkills := sortedUniqueStrings(skills)
+	sortedSkills := sortedUniqueStrings(opts.Skills)
 	for _, skill := range sortedSkills {
 		if err := naming.ValidateSkillName(skill); err != nil {
-			return nil, fmt.Errorf("%w: invalid skill name %q: %w", fsx.ErrInvalidPath, skill, err)
+			return nil, fmt.Errorf(
+				"%w: invalid skill name %q: %w",
+				fsx.ErrInvalidPath,
+				skill,
+				err,
+			)
 		}
 	}
 
-	storeDir := filepath.Join(homeDir, StoreDirName)
+	storeDir := filepath.Join(opts.HomeDir, StoreDirName)
 
-	for _, target := range sortedUniqueStrings(targets) {
-		normTarget, targetDir, err := resolveContainedTargetDir(projectRoot, target)
+	for _, target := range sortedUniqueStrings(opts.Targets) {
+		normTarget, targetDir, err := resolveContainedTargetDir(opts.ProjectRoot, target)
 		if err != nil {
 			return nil, err
 		}
 
-		if _, statErr := os.Lstat(targetDir); errors.Is(statErr, fs.ErrNotExist) {
+		_, statErr := os.Lstat(targetDir)
+		if errors.Is(statErr, fs.ErrNotExist) {
 			continue
-		} else if statErr != nil {
+		}
+
+		if statErr != nil {
 			return nil, fmt.Errorf("lstat target directory %s: %w", targetDir, statErr)
 		}
 
 		for _, skill := range sortedSkills {
-			action, ok, err := unlinkSingleSkill(
-				normTarget,
-				targetDir,
-				skill,
-				storeDir,
-				dryRun,
-			)
+			action, ok, err := unlinkSingleSkill(unlinkSkillReq{
+				normTarget: normTarget,
+				targetDir:  targetDir,
+				skill:      skill,
+				storeDir:   storeDir,
+				dryRun:     opts.DryRun,
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -664,13 +686,10 @@ func UnlinkSkillsFromTargets(
 
 // unlinkSingleSkill removes a single managed skill symlink if present, leaving
 // unmanaged entries untouched.
-func unlinkSingleSkill(
-	normTarget, targetDir, skill, storeDir string,
-	dryRun bool,
-) (SymlinkAction, bool, error) {
-	linkPath := filepath.Join(targetDir, skill)
+func unlinkSingleSkill(req unlinkSkillReq) (SymlinkAction, bool, error) {
+	linkPath := filepath.Join(req.targetDir, req.skill)
 
-	kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
+	kind, _, err := fsx.ClassifyTargetEntry(linkPath, req.storeDir)
 	if err != nil {
 		return SymlinkAction{}, false, fmt.Errorf("classify %s: %w", linkPath, err)
 	}
@@ -679,7 +698,7 @@ func unlinkSingleSkill(
 		return SymlinkAction{}, false, nil
 	}
 
-	if !dryRun {
+	if !req.dryRun {
 		if err := fsx.UnlinkOnly(linkPath); err != nil {
 			return SymlinkAction{}, false, fmt.Errorf("unlink %s: %w", linkPath, err)
 		}
@@ -687,9 +706,9 @@ func unlinkSingleSkill(
 
 	return SymlinkAction{
 		Kind:     "unlink",
-		Target:   normTarget + "/" + skill,
-		Skill:    skill,
+		Target:   req.normTarget + "/" + req.skill,
+		Skill:    req.skill,
 		LinkPath: linkPath,
-		Detail:   fmt.Sprintf("unlinked %s/%s", normTarget, skill),
+		Detail:   fmt.Sprintf("unlinked %s/%s", req.normTarget, req.skill),
 	}, true, nil
 }

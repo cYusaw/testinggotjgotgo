@@ -11,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -44,13 +46,36 @@ type ProfileListOutput struct {
 	Profiles []project.ProfileSummary `json:"profiles"`
 }
 
+// profileEditMode selects between "profile add" and "profile rm".
+type profileEditMode struct {
+	cmdName string
+	isAdd   bool
+}
+
+// profileEditReq bundles inputs for resolveProfileEditSkills and pickProfileSkills.
+type profileEditReq struct {
+	env         *runEnv
+	homeDir     string
+	profileName string
+	rawSkills   []string
+	mode        profileEditMode
+}
+
+// profileMutationExec bundles inputs for executeProfileMutationLocked.
+type profileMutationExec struct {
+	homeDir string
+	cmdName string
+	fn      func() (project.ProfileMutationResult, error)
+}
+
 // profileCommandSpec returns the commandSpec for "ars profile".
 func profileCommandSpec() commandSpec {
 	return commandSpec{
 		name:    "profile",
 		aliases: []string{"profiles"},
 		summary: "Manage named skill profiles",
-		usage:   "ars profile [list|show <p>|create <p> [skill...] [--from-project]|add <p> [skill...]|rm <p> [skill...]|delete <p> [--force]]",
+		usage: "ars profile [list|show <p>|create <p> [skill...] [--from-project]|" +
+			"add <p> [skill...]|rm <p> [skill...]|delete <p> [--force]]",
 		flags: []FlagDef{
 			{
 				Long:  flagFromProject,
@@ -88,13 +113,23 @@ func runProfile(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	case profileSubShow:
 		return runProfileShow(env, args)
 	case profileSubCreate:
-		return runProfileCreate(ctx, env, parsed, args)
+		return runProfileCreate(
+			ctx,
+			env,
+			parsed,
+			args,
+		)
 	case profileSubAdd:
 		return runProfileAdd(ctx, env, args)
 	case profileSubRm, profileSubRemove:
 		return runProfileRm(ctx, env, args)
 	case profileSubDelete:
-		return runProfileDelete(ctx, env, parsed, args)
+		return runProfileDelete(
+			ctx,
+			env,
+			parsed,
+			args,
+		)
 	default:
 		return &UsageError{
 			Message:     fmt.Sprintf("unknown profile subcommand %q", sub),
@@ -162,7 +197,14 @@ func writeProfileListHuman(env *runEnv, items []project.ProfileSummary) error {
 		return nil
 	}
 
-	tw := tabwriter.NewWriter(env.stdout, 0, 0, 2, ' ', 0)
+	tw := tabwriter.NewWriter(
+		env.stdout,
+		0,
+		0,
+		2,
+		' ',
+		0,
+	)
 	if _, err := fmt.Fprintln(tw, "PROFILE\tCOUNT\tSKILLS"); err != nil {
 		return fmt.Errorf("write profile header: %w", err)
 	}
@@ -173,7 +215,13 @@ func writeProfileListHuman(env *runEnv, items []project.ProfileSummary) error {
 			skillsStr = strings.Join(item.Skills, ", ")
 		}
 
-		if _, err := fmt.Fprintf(tw, "%s\t%d\t%s\n", item.Name, len(item.Skills), skillsStr); err != nil {
+		if _, err := fmt.Fprintf(
+			tw,
+			"%s\t%d\t%s\n",
+			item.Name,
+			len(item.Skills),
+			skillsStr,
+		); err != nil {
 			return fmt.Errorf("write profile row: %w", err)
 		}
 	}
@@ -234,7 +282,13 @@ func writeProfileShowHuman(env *runEnv, res project.ProfileShowResult) error {
 			status = "not installed"
 		}
 
-		if _, err := fmt.Fprintf(env.stdout, "  %-24s %-14s %d tokens\n", s.Name, status, s.MetadataTokens); err != nil {
+		if _, err := fmt.Fprintf(
+			env.stdout,
+			"  %-24s %-14s %d tokens\n",
+			s.Name,
+			status,
+			s.MetadataTokens,
+		); err != nil {
 			return fmt.Errorf("write profile skill row: %w", err)
 		}
 	}
@@ -261,7 +315,12 @@ func writeProfileShowHuman(env *runEnv, res project.ProfileShowResult) error {
 }
 
 // runProfileCreate handles "ars profile create <profile> [skill...] [--from-project]".
-func runProfileCreate(ctx context.Context, env *runEnv, parsed *ParsedFlags, args []string) error {
+func runProfileCreate(
+	ctx context.Context,
+	env *runEnv,
+	parsed *ParsedFlags,
+	args []string,
+) error {
 	if len(args) == 0 {
 		return &UsageError{
 			Message: "profile create requires a profile name",
@@ -300,19 +359,44 @@ func runProfileCreate(ctx context.Context, env *runEnv, parsed *ParsedFlags, arg
 		return err
 	}
 
-	res, err := executeProfileMutationLocked(ctx, env, homeDir, "profile create", func() (project.ProfileMutationResult, error) {
-		return project.CreateProfile(project.CreateProfileOptions{
-			HomeDir:     homeDir,
-			Name:        name,
-			Skills:      skills,
-			FromProject: fromProject,
-			ProjectRoot: projectRoot,
-			DryRun:      env.global.DryRun,
-		})
+	createOpts := project.CreateProfileOptions{
+		HomeDir:     homeDir,
+		Name:        name,
+		Skills:      skills,
+		FromProject: fromProject,
+		ProjectRoot: projectRoot,
+		DryRun:      env.global.DryRun,
+	}
+
+	// Preflight before creating homeDir or acquiring the library lock.
+	if err := project.PreflightCreateProfile(createOpts); err != nil {
+		if existsErr, ok := errors.AsType[*project.ProfileExistsError](err); ok {
+			return emitProfileFindingsError(
+				env,
+				"profile create",
+				[]string{existsErr.Error()},
+				nil,
+			)
+		}
+
+		return mapProjectError(err)
+	}
+
+	res, err := executeProfileMutationLocked(ctx, env, profileMutationExec{
+		homeDir: homeDir,
+		cmdName: "profile create",
+		fn: func() (project.ProfileMutationResult, error) {
+			return project.CreateProfile(createOpts)
+		},
 	})
 	if err != nil {
 		if existsErr, ok := errors.AsType[*project.ProfileExistsError](err); ok {
-			return emitProfileFindingsError(env, "profile create", []string{existsErr.Error()}, nil)
+			return emitProfileFindingsError(
+				env,
+				"profile create",
+				[]string{existsErr.Error()},
+				nil,
+			)
 		}
 
 		return mapProjectError(err)
@@ -323,12 +407,22 @@ func runProfileCreate(ctx context.Context, env *runEnv, parsed *ParsedFlags, arg
 
 // runProfileAdd handles "ars profile add <profile> [skill...]".
 func runProfileAdd(ctx context.Context, env *runEnv, args []string) error {
-	return runProfileSkillsEdit(ctx, env, args, "profile add", true)
+	return runProfileSkillsEdit(
+		ctx,
+		env,
+		args,
+		profileEditMode{cmdName: "profile add", isAdd: true},
+	)
 }
 
 // runProfileRm handles "ars profile rm|remove <profile> [skill...]".
 func runProfileRm(ctx context.Context, env *runEnv, args []string) error {
-	return runProfileSkillsEdit(ctx, env, args, "profile rm", false)
+	return runProfileSkillsEdit(
+		ctx,
+		env,
+		args,
+		profileEditMode{cmdName: "profile rm", isAdd: false},
+	)
 }
 
 // runProfileSkillsEdit implements shared preflight, stdin/picker resolution,
@@ -337,13 +431,12 @@ func runProfileSkillsEdit(
 	ctx context.Context,
 	env *runEnv,
 	args []string,
-	cmdName string,
-	isAdd bool,
+	mode profileEditMode,
 ) error {
 	if len(args) == 0 {
 		return &UsageError{
-			Message: cmdName + " requires a profile name",
-			Hint:    fmt.Sprintf("usage: ars %s <profile> [skill...]", cmdName),
+			Message: mode.cmdName + " requires a profile name",
+			Hint:    fmt.Sprintf("usage: ars %s <profile> [skill...]", mode.cmdName),
 		}
 	}
 
@@ -360,49 +453,57 @@ func runProfileSkillsEdit(
 		return mapProjectError(err)
 	}
 
-	skills, emptyNoOp, err := resolveProfileEditSkills(env, homeDir, profileName, args[1:], cmdName, isAdd)
+	skills, emptyNoOp, err := resolveProfileEditSkills(profileEditReq{
+		env:         env,
+		homeDir:     homeDir,
+		profileName: profileName,
+		rawSkills:   args[1:],
+		mode:        mode,
+	})
 	if err != nil {
 		return err
 	}
 
 	if emptyNoOp {
 		if env.global.JSON {
-			return WriteJSON(env.stdout, NewMutatingEnvelope(cmdName, env.global.DryRun), env.stdoutIsTTY)
+			return WriteJSON(
+				env.stdout,
+				NewMutatingEnvelope(mode.cmdName, env.global.DryRun),
+				env.stdoutIsTTY,
+			)
 		}
 
 		return nil
 	}
 
-	res, err := executeProfileMutationLocked(ctx, env, homeDir, cmdName, func() (project.ProfileMutationResult, error) {
-		opts := project.ProfileSkillsOptions{
-			HomeDir: homeDir,
-			Name:    profileName,
-			Skills:  skills,
-			DryRun:  env.global.DryRun,
-		}
-		if isAdd {
-			return project.AddProfileSkills(opts)
-		}
+	res, err := executeProfileMutationLocked(ctx, env, profileMutationExec{
+		homeDir: homeDir,
+		cmdName: mode.cmdName,
+		fn: func() (project.ProfileMutationResult, error) {
+			opts := project.ProfileSkillsOptions{
+				HomeDir: homeDir,
+				Name:    profileName,
+				Skills:  skills,
+				DryRun:  env.global.DryRun,
+			}
+			if mode.isAdd {
+				return project.AddProfileSkills(opts)
+			}
 
-		return project.RemoveProfileSkills(opts)
+			return project.RemoveProfileSkills(opts)
+		},
 	})
 	if err != nil {
 		return mapProjectError(err)
 	}
 
-	return writeProfileMutationOutput(env, cmdName, res)
+	return writeProfileMutationOutput(env, mode.cmdName, res)
 }
 
 // resolveProfileEditSkills resolves skill names from args, "-" stdin, or the
 // interactive TTY picker for profile add/rm.
-func resolveProfileEditSkills(
-	env *runEnv,
-	homeDir, profileName string,
-	rawSkills []string,
-	cmdName string,
-	isAdd bool,
-) ([]string, bool, error) {
-	skills, err := ReadSkillNamesFromStdin(env.stdin, env.stdinIsTTY, rawSkills)
+func resolveProfileEditSkills(req profileEditReq) ([]string, bool, error) {
+	skills, err := ReadSkillNamesFromStdin(req.env.stdin, req.env.stdinIsTTY, req.rawSkills)
 	if err != nil {
 		if errors.Is(err, ErrEmptyStdinSelection) {
 			return nil, true, nil
@@ -419,45 +520,51 @@ func resolveProfileEditSkills(
 		return skills, false, nil
 	}
 
-	if !env.stdinIsTTY || env.global.JSON {
+	if !req.env.stdinIsTTY || req.env.global.JSON {
 		return nil, false, &UsageError{
-			Message: fmt.Sprintf("Non-interactive terminal: re-run 'ars %s %s <skill...>'", cmdName, profileName),
-			Hint:    "pass skill names or '-' from stdin",
+			Message: fmt.Sprintf(
+				"Non-interactive terminal: re-run 'ars %s %s <skill...>'",
+				req.mode.cmdName,
+				req.profileName,
+			),
+			Hint: "pass skill names or '-' from stdin",
 		}
 	}
 
-	return pickProfileSkills(env, homeDir, profileName, isAdd)
+	return pickProfileSkills(req)
 }
 
 // pickProfileSkills opens the interactive TTY multi-select picker for profile
 // add (library skills not yet in profile) or profile rm (current members).
-func pickProfileSkills(env *runEnv, homeDir, profileName string, isAdd bool) ([]string, bool, error) {
-	cfg, err := schema.LoadConfig(filepath.Join(homeDir, "config.json"))
+func pickProfileSkills(req profileEditReq) ([]string, bool, error) {
+	cfg, err := schema.LoadConfig(filepath.Join(req.homeDir, "config.json"))
 	if err != nil {
 		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	members := cfg.Profiles[profileName]
+	lockFile, err := schema.LoadLockFile(filepath.Join(req.homeDir, "lock.json"))
+	if err != nil {
+		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
+	}
 
-	candidates, title, empty, err := loadProfilePickerCandidates(env, homeDir, profileName, members, isAdd)
+	members := cfg.Profiles[req.profileName]
+
+	candidates, title, empty, err := loadProfilePickerCandidates(req, members)
 	if err != nil || empty {
 		return nil, empty, err
 	}
 
-	tokens := skillMetadataTokens(homeDir, candidates, cfg)
-	items := make([]PickerItem, 0, len(candidates))
+	items := buildProfilePickerItems(req, candidates, cfg, lockFile)
 
-	for _, name := range candidates {
-		items = append(items, PickerItem{
-			Name: name,
-			Meta: fmt.Sprintf("%d tokens", tokens[name]),
-		})
-	}
-
-	selections, err := RunPicker(env.stdin, env.stderr, items, PickerOptions{
-		Title:       title,
-		MultiSelect: true,
-	})
+	selections, err := RunPicker(
+		req.env.stdin,
+		req.env.stderr,
+		items,
+		PickerOptions{
+			Title:       title,
+			MultiSelect: true,
+		},
+	)
 	if err != nil {
 		return nil, false, err
 	}
@@ -472,16 +579,11 @@ func pickProfileSkills(env *runEnv, homeDir, profileName string, isAdd bool) ([]
 
 // loadProfilePickerCandidates resolves selectable skills and title for profile
 // add or rm interactive pickers.
-func loadProfilePickerCandidates(
-	env *runEnv,
-	homeDir, profileName string,
-	members []string,
-	isAdd bool,
-) ([]string, string, bool, error) {
-	if !isAdd {
+func loadProfilePickerCandidates(req profileEditReq, members []string) ([]string, string, bool, error) {
+	if !req.mode.isAdd {
 		if len(members) == 0 {
-			if !env.global.Quiet {
-				_, _ = fmt.Fprintf(env.stderr, "Profile %q has no skills to remove.\n", profileName)
+			if !req.env.global.Quiet {
+				_, _ = fmt.Fprintf(req.env.stderr, "Profile %q has no skills to remove.\n", req.profileName)
 			}
 
 			return nil, "", true, nil
@@ -490,10 +592,10 @@ func loadProfilePickerCandidates(
 		candidates := slices.Clone(members)
 		slices.Sort(candidates)
 
-		return candidates, fmt.Sprintf("Select skills to remove from profile %q:", profileName), false, nil
+		return candidates, fmt.Sprintf("Select skills to remove from profile %q:", req.profileName), false, nil
 	}
 
-	storeSkills, err := project.ListStoreSkills(homeDir)
+	storeSkills, err := project.ListStoreSkills(req.homeDir)
 	if err != nil {
 		return nil, "", false, &RuntimeError{Message: err.Error(), Err: err}
 	}
@@ -506,18 +608,58 @@ func loadProfilePickerCandidates(
 	}
 
 	if len(candidates) == 0 {
-		if !env.global.Quiet {
-			_, _ = fmt.Fprintf(env.stderr, "No additional library skills available to add to %q.\n", profileName)
+		if !req.env.global.Quiet {
+			_, _ = fmt.Fprintf(
+				req.env.stderr,
+				"No additional library skills available to add to %q.\n",
+				req.profileName,
+			)
 		}
 
 		return nil, "", true, nil
 	}
 
-	return candidates, fmt.Sprintf("Select skills to add to profile %q:", profileName), false, nil
+	return candidates, fmt.Sprintf("Select skills to add to profile %q:", req.profileName), false, nil
+}
+
+// buildProfilePickerItems formats picker rows for profile add/rm with install
+// state, provenance kind, and metadata token costs.
+func buildProfilePickerItems(
+	req profileEditReq,
+	candidates []string,
+	cfg *schema.Config,
+	lockFile *schema.LockFile,
+) []PickerItem {
+	tokens := skillMetadataTokens(req.homeDir, candidates, cfg)
+	storeDir := filepath.Join(req.homeDir, project.StoreDirName)
+	items := make([]PickerItem, 0, len(candidates))
+
+	for _, name := range candidates {
+		badge := ""
+
+		if !req.mode.isAdd {
+			if _, statErr := os.Lstat(filepath.Join(storeDir, name)); errors.Is(statErr, fs.ErrNotExist) {
+				badge = "[not installed]"
+			}
+		}
+
+		items = append(items, PickerItem{
+			Name:  name,
+			Badge: badge,
+			Meta:  formatSkillKindTokensMeta(lockFile, name, tokens[name]),
+		})
+	}
+
+	return items
 }
 
 // runProfileDelete handles "ars profile delete <profile> [--force]".
-func runProfileDelete(ctx context.Context, env *runEnv, parsed *ParsedFlags, args []string) error {
+func runProfileDelete(
+	ctx context.Context,
+	env *runEnv,
+	parsed *ParsedFlags,
+	args []string,
+) error {
 	if len(args) != 1 {
 		return &UsageError{
 			Message: "profile delete requires exactly one profile name",
@@ -535,20 +677,29 @@ func runProfileDelete(ctx context.Context, env *runEnv, parsed *ParsedFlags, arg
 		return mapProjectError(err)
 	}
 
-	res, err := executeProfileMutationLocked(ctx, env, homeDir, "profile delete", func() (project.ProfileMutationResult, error) {
-		return project.DeleteProfile(project.DeleteProfileOptions{
-			HomeDir: homeDir,
-			Name:    profileName,
-			Force:   parsed.Bools[flagForce],
-			DryRun:  env.global.DryRun,
-		})
+	res, err := executeProfileMutationLocked(ctx, env, profileMutationExec{
+		homeDir: homeDir,
+		cmdName: "profile delete",
+		fn: func() (project.ProfileMutationResult, error) {
+			return project.DeleteProfile(project.DeleteProfileOptions{
+				HomeDir: homeDir,
+				Name:    profileName,
+				Force:   parsed.Bools[flagForce],
+				DryRun:  env.global.DryRun,
+			})
+		},
 	})
 	if err != nil {
 		if inUse, ok := errors.AsType[*project.ProfileInUseError](err); ok {
 			errMsgs := formatProfileInUseErrors(inUse)
 			warnings := formatStaleProjectWarnings(inUse.StaleProjects)
 
-			return emitProfileFindingsError(env, "profile delete", errMsgs, warnings)
+			return emitProfileFindingsError(
+				env,
+				"profile delete",
+				errMsgs,
+				warnings,
+			)
 		}
 
 		return mapProjectError(err)
@@ -558,19 +709,18 @@ func runProfileDelete(ctx context.Context, env *runEnv, parsed *ParsedFlags, arg
 }
 
 // executeProfileMutationLocked acquires the library lock (unless --dry-run),
-// runs fn, and releases the lock cleanly.
+// runs execReq.fn, and releases the lock cleanly.
 func executeProfileMutationLocked(
 	ctx context.Context,
 	env *runEnv,
-	homeDir, cmdName string,
-	fn func() (project.ProfileMutationResult, error),
+	execReq profileMutationExec,
 ) (res project.ProfileMutationResult, retErr error) {
 	var lock *fsx.Lock
 
 	if !env.global.DryRun {
 		var err error
 
-		lock, err = acquireConfigLock(ctx, homeDir, cmdName)
+		lock, err = acquireConfigLock(ctx, execReq.homeDir, execReq.cmdName)
 		if err != nil {
 			return project.ProfileMutationResult{}, err
 		}
@@ -582,7 +732,7 @@ func executeProfileMutationLocked(
 		}()
 	}
 
-	res, err := fn()
+	res, err := execReq.fn()
 	if err != nil {
 		return project.ProfileMutationResult{}, err
 	}
@@ -601,7 +751,11 @@ func executeProfileMutationLocked(
 
 // emitProfileFindingsError emits a MutatingEnvelope (under --json) or stderr
 // diagnostics (human mode) and returns *FindingsError (exit 3).
-func emitProfileFindingsError(env *runEnv, cmdName string, errMsgs, warnings []string) error {
+func emitProfileFindingsError(
+	env *runEnv,
+	cmdName string,
+	errMsgs, warnings []string,
+) error {
 	if env.global.JSON {
 		envelope := NewMutatingEnvelope(cmdName, env.global.DryRun)
 		envelope.Warnings = nonNilStrings(warnings)
@@ -670,7 +824,14 @@ func collectProfileMutationWarnings(res project.ProfileMutationResult) []string 
 	}
 
 	for _, s := range res.NotMember {
-		warnings = append(warnings, fmt.Sprintf("Note: '%s' is not in profile '%s' (no-op)", s, res.Profile))
+		warnings = append(
+			warnings,
+			fmt.Sprintf(
+				"Note: '%s' is not in profile '%s' (no-op)",
+				s,
+				res.Profile,
+			),
+		)
 	}
 
 	warnings = append(warnings, formatStaleProjectWarnings(res.StaleProjects)...)
@@ -686,7 +847,12 @@ func writeProfileMutationHumanSummary(env *runEnv, cmdName string, res project.P
 		prefix = dryRunPrefix
 	}
 
-	if err := writeProfileHeadline(env, cmdName, prefix, res); err != nil {
+	if err := writeProfileHeadline(
+		env,
+		cmdName,
+		prefix,
+		res,
+	); err != nil {
 		return err
 	}
 
@@ -722,23 +888,42 @@ func writeProfileMutationHumanSummary(env *runEnv, cmdName string, res project.P
 
 // writeProfileHeadline writes the primary stdout confirmation line for a
 // profile mutation.
-func writeProfileHeadline(env *runEnv, cmdName, prefix string, res project.ProfileMutationResult) error {
+func writeProfileHeadline(
+	env *runEnv,
+	cmdName, prefix string,
+	res project.ProfileMutationResult,
+) error {
 	var line string
 
 	switch cmdName {
 	case "profile create":
-		line = fmt.Sprintf("%sCreated profile %q with %d skill(s)", prefix, res.Profile, len(res.Added))
+		line = fmt.Sprintf(
+			"%sCreated profile %q with %d skill(s)",
+			prefix,
+			res.Profile,
+			len(res.Added),
+		)
 	case "profile add":
 		if len(res.Added) == 0 {
 			line = fmt.Sprintf("%sProfile %q unchanged", prefix, res.Profile)
 		} else {
-			line = fmt.Sprintf("%sAdded to profile %q: %s", prefix, res.Profile, strings.Join(res.Added, ", "))
+			line = fmt.Sprintf(
+				"%sAdded to profile %q: %s",
+				prefix,
+				res.Profile,
+				strings.Join(res.Added, ", "),
+			)
 		}
 	case "profile rm":
 		if len(res.Removed) == 0 {
 			line = fmt.Sprintf("%sProfile %q unchanged", prefix, res.Profile)
 		} else {
-			line = fmt.Sprintf("%sRemoved from profile %q: %s", prefix, res.Profile, strings.Join(res.Removed, ", "))
+			line = fmt.Sprintf(
+				"%sRemoved from profile %q: %s",
+				prefix,
+				res.Profile,
+				strings.Join(res.Removed, ", "),
+			)
 		}
 	case "profile delete":
 		line = fmt.Sprintf("%sDeleted profile %q", prefix, res.Profile)
@@ -774,12 +959,13 @@ func formatProfileInUseErrors(inUse *project.ProfileInUseError) []string {
 // entries were skipped.
 func formatStaleProjectWarnings(stale []string) []string {
 	if len(stale) == 0 {
-		return nil
+		return []string{}
 	}
 
 	return []string{
 		fmt.Sprintf(
-			"Skipped %d stale projects.json entry(ies) whose directories no longer exist; run 'ars doctor --fix' to clean up",
+			"Skipped %d stale projects.json entry(ies) whose directories or manifests no longer exist; "+
+				"run 'ars doctor --fix' to clean up",
 			len(stale),
 		),
 	}

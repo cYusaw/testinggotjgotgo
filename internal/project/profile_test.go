@@ -13,6 +13,17 @@ import (
 
 const testFutureSkill = "future-skill"
 
+func mustCreateProfile(t *testing.T, opts CreateProfileOptions) ProfileMutationResult {
+	t.Helper()
+
+	res, err := CreateProfile(opts)
+	if err != nil {
+		t.Fatalf("CreateProfile(%+v): %v", opts, err)
+	}
+
+	return res
+}
+
 func assertProfileShowCore(t *testing.T, homeDir string) {
 	t.Helper()
 
@@ -21,8 +32,12 @@ func assertProfileShowCore(t *testing.T, homeDir string) {
 		t.Fatalf("ShowProfile: %v", err)
 	}
 
-	if len(show.Skills) != 2 || !show.Skills[0].Installed || show.Skills[1].Installed {
-		t.Fatalf("unexpected ShowProfile skills: %+v", show.Skills)
+	if len(show.Skills) != 2 {
+		t.Fatalf("expected 2 skills in ShowProfile, got %+v", show.Skills)
+	}
+
+	if !show.Skills[0].Installed || show.Skills[1].Installed {
+		t.Fatalf("unexpected ShowProfile installed flags: %+v", show.Skills)
 	}
 
 	if show.TotalMetadataTokens <= 0 || len(show.Projects) != 1 {
@@ -61,14 +76,20 @@ func TestProfileListAndShow(t *testing.T) {
 		t.Fatalf("ListProfiles: %v", err)
 	}
 
-	if len(list) != 2 || list[0].Name != testProfileCore || list[1].Name != "zeta" {
-		t.Fatalf("unexpected ListProfiles: %+v", list)
+	if len(list) != 2 {
+		t.Fatalf("expected 2 profiles, got %+v", list)
+	}
+
+	if list[0].Name != testProfileCore || list[1].Name != "zeta" {
+		t.Fatalf("unexpected ListProfiles order: %+v", list)
 	}
 
 	assertProfileShowCore(t, homeDir)
 
 	_, err = ShowProfile(homeDir, "cor")
-	if unkErr, ok := errors.AsType[*UnknownProfileError](err); !ok || !slices.Contains(unkErr.Suggestions, testProfileCore) {
+
+	unkErr, ok := errors.AsType[*UnknownProfileError](err)
+	if !ok || !slices.Contains(unkErr.Suggestions, testProfileCore) {
 		t.Fatalf("expected *UnknownProfileError suggesting core, got %v", err)
 	}
 }
@@ -78,24 +99,18 @@ func TestProfileCreateFromProjectSparseConfig(t *testing.T) {
 
 	homeDir, projDir := setupActivateProject(t)
 
-	if _, err := Enable(t.Context(), ActivateOptions{
+	mustEnable(t, ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha, testSkillBeta},
-	}); err != nil {
-		t.Fatalf("Enable: %v", err)
-	}
+	})
 
-	res, err := CreateProfile(CreateProfileOptions{
+	res := mustCreateProfile(t, CreateProfileOptions{
 		HomeDir:     homeDir,
 		Name:        "backend",
 		FromProject: true,
 		ProjectRoot: projDir,
 	})
-	if err != nil {
-		t.Fatalf("CreateProfile --from-project: %v", err)
-	}
-
 	if !slices.Equal(res.Added, []string{testSkillAlpha, testSkillBeta}) {
 		t.Fatalf("res.Added = %v, want [alpha beta]", res.Added)
 	}
@@ -109,7 +124,7 @@ func TestProfileCreateFromProjectSparseConfig(t *testing.T) {
 	}
 
 	// Creating duplicate profile must fail with *ProfileExistsError.
-	_, err = CreateProfile(CreateProfileOptions{
+	_, err := CreateProfile(CreateProfileOptions{
 		HomeDir: homeDir,
 		Name:    "backend",
 		Skills:  []string{testSkillAlpha},
@@ -119,28 +134,22 @@ func TestProfileCreateFromProjectSparseConfig(t *testing.T) {
 	}
 }
 
-func TestProfileAddAndRemoveIdempotent(t *testing.T) {
+func TestProfileAddIdempotentAndNoOp(t *testing.T) {
 	t.Parallel()
 
 	homeDir, projDir := setupActivateProject(t)
 
-	if _, err := CreateProfile(CreateProfileOptions{
+	mustCreateProfile(t, CreateProfileOptions{
 		HomeDir: homeDir,
 		Name:    testProfileCore,
 		Skills:  []string{testSkillAlpha},
-	}); err != nil {
-		t.Fatalf("CreateProfile: %v", err)
-	}
-
-	if _, err := Enable(t.Context(), ActivateOptions{
+	})
+	mustEnable(t, ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Profiles:    []string{testProfileCore},
-	}); err != nil {
-		t.Fatalf("Enable -p core: %v", err)
-	}
+	})
 
-	// Add existing + new uninstalled skill.
 	addRes, err := AddProfileSkills(ProfileSkillsOptions{
 		HomeDir: homeDir,
 		Name:    testProfileCore,
@@ -150,14 +159,49 @@ func TestProfileAddAndRemoveIdempotent(t *testing.T) {
 		t.Fatalf("AddProfileSkills: %v", err)
 	}
 
-	if !slices.Equal(addRes.Added, []string{testFutureSkill}) ||
-		!slices.Equal(addRes.AlreadyPresent, []string{testSkillAlpha}) ||
-		!slices.Equal(addRes.UninstalledNotes, []string{testFutureSkill}) ||
-		len(addRes.AffectedProjects) != 1 {
-		t.Fatalf("unexpected AddProfileSkills result: %+v", addRes)
+	if !slices.Equal(addRes.Added, []string{testFutureSkill}) {
+		t.Fatalf("addRes.Added = %v, want [%s]", addRes.Added, testFutureSkill)
 	}
 
-	// Remove member + non-member (idempotent no-op for non-member).
+	if !slices.Equal(addRes.AlreadyPresent, []string{testSkillAlpha}) {
+		t.Fatalf("addRes.AlreadyPresent = %v, want [%s]", addRes.AlreadyPresent, testSkillAlpha)
+	}
+
+	if !slices.Equal(addRes.UninstalledNotes, []string{testFutureSkill}) || len(addRes.AffectedProjects) != 1 {
+		t.Fatalf("unexpected AddProfileSkills notes/affected: %+v", addRes)
+	}
+
+	// Pure no-op add (all skills already present) must NOT report affected projects.
+	noopAdd, err := AddProfileSkills(ProfileSkillsOptions{
+		HomeDir: homeDir,
+		Name:    testProfileCore,
+		Skills:  []string{testSkillAlpha},
+	})
+	if err != nil {
+		t.Fatalf("no-op AddProfileSkills: %v", err)
+	}
+
+	if len(noopAdd.Added) != 0 || len(noopAdd.AffectedProjects) != 0 {
+		t.Fatalf("expected no-op add with zero affected projects, got %+v", noopAdd)
+	}
+}
+
+func TestProfileRemoveIdempotentAndNoOp(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateProject(t)
+
+	mustCreateProfile(t, CreateProfileOptions{
+		HomeDir: homeDir,
+		Name:    testProfileCore,
+		Skills:  []string{testSkillAlpha, testFutureSkill},
+	})
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Profiles:    []string{testProfileCore},
+	})
+
 	rmRes, err := RemoveProfileSkills(ProfileSkillsOptions{
 		HomeDir: homeDir,
 		Name:    testProfileCore,
@@ -167,33 +211,44 @@ func TestProfileAddAndRemoveIdempotent(t *testing.T) {
 		t.Fatalf("RemoveProfileSkills: %v", err)
 	}
 
-	if !slices.Equal(rmRes.Removed, []string{testFutureSkill}) ||
-		!slices.Equal(rmRes.NotMember, []string{"not-in-profile"}) ||
-		len(rmRes.AffectedProjects) != 1 {
+	if !slices.Equal(rmRes.Removed, []string{testFutureSkill}) {
+		t.Fatalf("rmRes.Removed = %v, want [%s]", rmRes.Removed, testFutureSkill)
+	}
+
+	if !slices.Equal(rmRes.NotMember, []string{"not-in-profile"}) || len(rmRes.AffectedProjects) != 1 {
 		t.Fatalf("unexpected RemoveProfileSkills result: %+v", rmRes)
+	}
+
+	// Pure no-op remove (all skills not members) must NOT report affected projects.
+	noopRm, err := RemoveProfileSkills(ProfileSkillsOptions{
+		HomeDir: homeDir,
+		Name:    testProfileCore,
+		Skills:  []string{"not-in-profile"},
+	})
+	if err != nil {
+		t.Fatalf("no-op RemoveProfileSkills: %v", err)
+	}
+
+	if len(noopRm.Removed) != 0 || len(noopRm.AffectedProjects) != 0 {
+		t.Fatalf("expected no-op remove with zero affected projects, got %+v", noopRm)
 	}
 }
 
-func TestProfileDeleteReferenceGuardAndStaleProjects(t *testing.T) {
+func TestProfileDeleteReferenceGuardAndStaleManifest(t *testing.T) {
 	t.Parallel()
 
 	homeDir, projDir := setupActivateProject(t)
 
-	if _, err := CreateProfile(CreateProfileOptions{
+	mustCreateProfile(t, CreateProfileOptions{
 		HomeDir: homeDir,
 		Name:    testProfileCore,
 		Skills:  []string{testSkillAlpha},
-	}); err != nil {
-		t.Fatalf("CreateProfile: %v", err)
-	}
-
-	if _, err := Enable(t.Context(), ActivateOptions{
+	})
+	mustEnable(t, ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Profiles:    []string{testProfileCore},
-	}); err != nil {
-		t.Fatalf("Enable -p core: %v", err)
-	}
+	})
 
 	// Referenced by existing project -> refuse without --force.
 	_, err := DeleteProfile(DeleteProfileOptions{
@@ -204,33 +259,63 @@ func TestProfileDeleteReferenceGuardAndStaleProjects(t *testing.T) {
 		t.Fatalf("expected *ProfileInUseError with 1 project, got %v", err)
 	}
 
-	// Delete the project directory so the projects.json entry becomes stale.
-	if err := os.RemoveAll(projDir); err != nil {
-		t.Fatalf("RemoveAll projDir: %v", err)
+	// Remove only ars.json while keeping projDir -> treated as stale and does not block delete.
+	if err := os.Remove(filepath.Join(projDir, ManifestFilename)); err != nil {
+		t.Fatalf("Remove ars.json: %v", err)
 	}
 
-	// Stale entry must NOT block deletion, and must be reported in StaleProjects.
 	delRes, err := DeleteProfile(DeleteProfileOptions{
 		HomeDir: homeDir,
 		Name:    testProfileCore,
 	})
 	if err != nil {
-		t.Fatalf("DeleteProfile with only stale project should succeed: %v", err)
+		t.Fatalf("DeleteProfile with missing ars.json should succeed: %v", err)
 	}
 
 	if len(delRes.StaleProjects) != 1 {
-		t.Fatalf("expected 1 stale project reported, got %+v", delRes.StaleProjects)
+		t.Fatalf("expected 1 stale project reported for missing ars.json, got %+v", delRes.StaleProjects)
+	}
+}
+
+func TestProfileDeleteStaleDirAndForceOverride(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateProject(t)
+
+	mustCreateProfile(t, CreateProfileOptions{
+		HomeDir: homeDir,
+		Name:    testProfileCore,
+		Skills:  []string{testSkillAlpha},
+	})
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Profiles:    []string{testProfileCore},
+	})
+
+	if err := os.RemoveAll(projDir); err != nil {
+		t.Fatalf("RemoveAll projDir: %v", err)
+	}
+
+	delRes, err := DeleteProfile(DeleteProfileOptions{
+		HomeDir: homeDir,
+		Name:    testProfileCore,
+	})
+	if err != nil {
+		t.Fatalf("DeleteProfile with removed dir should succeed: %v", err)
+	}
+
+	if len(delRes.StaleProjects) != 1 {
+		t.Fatalf("expected 1 stale project reported for removed dir, got %+v", delRes.StaleProjects)
 	}
 
 	// Recreate and verify --force overrides active reference.
 	proj2 := t.TempDir()
-	if _, err := CreateProfile(CreateProfileOptions{
+	mustCreateProfile(t, CreateProfileOptions{
 		HomeDir: homeDir,
 		Name:    testProfileCore,
 		Skills:  []string{testSkillAlpha},
-	}); err != nil {
-		t.Fatalf("CreateProfile 2: %v", err)
-	}
+	})
 
 	if _, err := Init(t.Context(), InitOptions{
 		HomeDir:  homeDir,

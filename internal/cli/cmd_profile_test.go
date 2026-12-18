@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	testProfileDev = "dev"
-	testFlagForce  = "--force"
+	testProfileDev      = "dev"
+	testProfileDup      = "dup"
+	testFlagForce       = "--force"
+	testFlagFromProject = "--from-project"
 )
 
 func TestProfileCLICreateAndList(t *testing.T) {
@@ -24,7 +26,7 @@ func TestProfileCLICreateAndList(t *testing.T) {
 	mustRunCLIExit(t, []string{testFlagHome, homeDir, "-C", projDir, cmdEnableName, testSkillAlpha}, ExitOK)
 
 	stdout, _ := mustRunCLIExit(t, []string{
-		testFlagHome, homeDir, "-C", projDir, flagProfile, profileSubCreate, testProfileCore, "--from-project",
+		testFlagHome, homeDir, "-C", projDir, flagProfile, profileSubCreate, testProfileCore, testFlagFromProject,
 	}, ExitOK)
 	if !strings.Contains(stdout, `Created profile "core"`) {
 		t.Fatalf("unexpected stdout: %q", stdout)
@@ -357,14 +359,14 @@ func TestProfileCLITTYPickersAndPreflight(t *testing.T) {
 	mustRunCLIExit(t, []string{testFlagHome, homeDir, flagProfile, profileSubRm, testProfileDev}, ExitUsage)
 	mustRunCLIExit(
 		t,
-		[]string{testFlagHome, homeDir, flagProfile, profileSubCreate, "p2", testSkillAlpha, "--from-project"},
+		[]string{testFlagHome, homeDir, flagProfile, profileSubCreate, "p2", testSkillAlpha, testFlagFromProject},
 		ExitUsage,
 	)
 
 	outsideDir := t.TempDir()
 	_, stderr = mustRunCLIExit(
 		t,
-		[]string{testFlagHome, homeDir, "-C", outsideDir, flagProfile, profileSubCreate, "p2", "--from-project"},
+		[]string{testFlagHome, homeDir, "-C", outsideDir, flagProfile, profileSubCreate, "p2", testFlagFromProject},
 		ExitUsage,
 	)
 
@@ -394,5 +396,191 @@ func TestProfileCLITTYPickersAndPreflight(t *testing.T) {
 
 	if _, err := os.Stat(missingHome); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("profile create preflight failure must not create homeDir %s, err=%v", missingHome, err)
+	}
+}
+
+func TestProfileCLIDispatchArityAndFlagGuards(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupActivateCLITest(t)
+
+	// Unknown subcommand exits 2 with fuzzy suggestion and valid subcommands hint.
+	_, stderr := mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, flagProfile, "shw"},
+		ExitUsage,
+	)
+	if !strings.Contains(stderr, "Did you mean: show?") || !strings.Contains(stderr, "valid subcommands:") {
+		t.Fatalf("expected fuzzy suggestion and valid subcommands hint, got:\n%s", stderr)
+	}
+
+	// Missing / extra positional args and flag-scope mismatches all exit 2.
+	usageCases := [][]string{
+		{testFlagHome, homeDir, flagProfile, profileSubShow},
+		{testFlagHome, homeDir, flagProfile, profileSubShow, "a", "b"},
+		{testFlagHome, homeDir, flagProfile, profileSubCreate},
+		{testFlagHome, homeDir, flagProfile, profileSubDelete},
+		{testFlagHome, homeDir, flagProfile, profileSubDelete, "a", "b"},
+		{testFlagHome, homeDir, flagProfile, profileSubAdd},
+		{testFlagHome, homeDir, flagProfile, profileSubRm},
+		{testFlagHome, homeDir, flagProfile, profileSubList, "unexpected"},
+		{testFlagHome, homeDir, flagProfile, profileSubList, testFlagForce},
+		{testFlagHome, homeDir, flagProfile, profileSubList, testFlagFromProject},
+	}
+
+	for _, args := range usageCases {
+		mustRunCLIExit(t, args, ExitUsage)
+	}
+}
+
+func TestProfileCLIPipedStdinJSONAndEmptyArrays(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupActivateCLITest(t)
+
+	// Empty profile list --json must serialize "profiles": [] (not null).
+	stdout, _ := mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, testJSONArg, flagProfile, profileSubList},
+		ExitOK,
+	)
+	if !strings.Contains(stdout, `"profiles":[]`) && !strings.Contains(stdout, `"profiles": []`) {
+		t.Fatalf("expected non-null empty profiles array in JSON, got:\n%s", stdout)
+	}
+
+	// Create empty profile and verify profile show --json has [] for skills and projects.
+	mustRunCLIExit(t, []string{testFlagHome, homeDir, flagProfile, profileSubCreate, testProfileDev}, ExitOK)
+
+	stdout, _ = mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, testJSONArg, flagProfile, profileSubShow, testProfileDev},
+		ExitOK,
+	)
+	if strings.Contains(stdout, "null") {
+		t.Fatalf("expected non-null empty arrays in profile show JSON, got:\n%s", stdout)
+	}
+
+	// Non-empty piped stdin "-" with CRLF, blank lines, and duplicates on profile add --json.
+	code, stdout, stderr := runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, testJSONArg, flagProfile, profileSubAdd, testProfileDev, "-"},
+		"\r\nalpha\r\n\nbeta\r\nalpha\r\n",
+		false,
+	)
+	if code != ExitOK {
+		t.Fatalf("piped profile add --json failed (%d): %s", code, stderr)
+	}
+
+	addEnv := mustUnmarshalMutatingEnvelope(t, stdout)
+	if len(addEnv.Actions) == 0 || len(addEnv.Errors) != 0 {
+		t.Fatalf("unexpected profile add --json envelope: %+v", addEnv)
+	}
+
+	// Non-empty piped stdin "-" on profile rm --json.
+	code, stdout, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, testJSONArg, flagProfile, profileSubRm, testProfileDev, "-"},
+		"beta\r\n\n",
+		false,
+	)
+	if code != ExitOK {
+		t.Fatalf("piped profile rm --json failed (%d): %s", code, stderr)
+	}
+
+	rmEnv := mustUnmarshalMutatingEnvelope(t, stdout)
+	if len(rmEnv.Actions) == 0 || len(rmEnv.Errors) != 0 {
+		t.Fatalf("unexpected profile rm --json envelope: %+v", rmEnv)
+	}
+
+	// Empty stdin "-" with --json returns exit 0 and valid MutatingEnvelope.
+	code, stdout, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, testJSONArg, flagProfile, profileSubAdd, testProfileDev, "-"},
+		"\n  \n",
+		false,
+	)
+	if code != ExitOK {
+		t.Fatalf("empty stdin profile add --json failed (%d): %s", code, stderr)
+	}
+
+	_ = mustUnmarshalMutatingEnvelope(t, stdout)
+}
+
+func TestProfileCLIDuplicateConfigPickerEmptyAndModes(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupActivateCLITest(t)
+
+	// Hand-edited config.json with duplicate skill entries in profile must deduplicate in rm picker.
+	cfgPath := filepath.Join(homeDir, "config.json")
+	rawCfg := `{"schemaVersion":1,"profiles":{"dup":["alpha","alpha"],"empty":[]}}` + "\n"
+
+	if err := os.WriteFile(cfgPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatalf("WriteFile config.json: %v", err)
+	}
+
+	// EOF abort on profile rm picker exits 3 and shows only one row for alpha.
+	code, _, stderr := runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, flagProfile, profileSubRm, testProfileDup},
+		"",
+		true,
+	)
+	if code != ExitFindings || strings.Count(stderr, "alpha") != 1 {
+		t.Fatalf("expected ExitFindings and single deduplicated alpha row, got %d:\n%s", code, stderr)
+	}
+
+	// --json suppresses profile rm picker (exit 2).
+	code, _, _ = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, testJSONArg, flagProfile, profileSubRm, testProfileDup},
+		"1\n",
+		true,
+	)
+	if code != ExitUsage {
+		t.Fatalf("expected ExitUsage for --json profile rm without args, got %d", code)
+	}
+
+	// Empty profile rm picker exits 0 with notice.
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, flagProfile, profileSubRm, "empty"},
+		"",
+		true,
+	)
+	if code != ExitOK || !strings.Contains(stderr, "has no skills to remove.") {
+		t.Fatalf("expected ExitOK + empty rm notice, got %d (stderr=%s)", code, stderr)
+	}
+
+	// Add all store skills to dup, then profile add picker exits 0 with no-additional-skills notice.
+	mustRunCLIExit(t, []string{testFlagHome, homeDir, flagProfile, profileSubAdd, testProfileDup, testSkillBeta}, ExitOK)
+
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, flagProfile, profileSubAdd, testProfileDup},
+		"",
+		true,
+	)
+	if code != ExitOK || !strings.Contains(stderr, "No additional library skills available") {
+		t.Fatalf("expected ExitOK + no-additional-skills notice, got %d (stderr=%s)", code, stderr)
+	}
+
+	// --quiet and --dry-run on profile create/add/rm.
+	stdout, stderr := mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, testFlagQuiet, flagProfile, profileSubCreate, "quiet-prof", testSkillAlpha},
+		ExitOK,
+	)
+	if stdout != "" || stderr != "" {
+		t.Fatalf("expected empty output under --quiet, got stdout=%q stderr=%q", stdout, stderr)
+	}
+
+	stdout, _ = mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, testFlagDryRun, flagProfile, profileSubAdd, "quiet-prof", testSkillBeta},
+		ExitOK,
+	)
+	if !strings.Contains(stdout, "[dry-run]") {
+		t.Fatalf("expected [dry-run] prefix on profile add --dry-run, got stdout=%q", stdout)
 	}
 }

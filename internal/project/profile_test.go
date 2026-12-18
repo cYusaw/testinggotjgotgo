@@ -333,3 +333,40 @@ func TestProfileDeleteStaleDirAndForceOverride(t *testing.T) {
 		t.Fatalf("DeleteProfile --force failed: %v", err)
 	}
 }
+
+func TestProfileCreateFromProjectUsesEffectiveActiveSkills(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateProject(t)
+
+	mustCreateProfile(t, CreateProfileOptions{
+		HomeDir: homeDir,
+		Name:    testProfileCore,
+		Skills:  []string{testSkillAlpha, testSkillPRReview},
+	})
+
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Profiles:    []string{testProfileCore},
+		Skills:      []string{testSkillBeta},
+	})
+
+	// Mute pr-review so effective active set is [alpha, beta].
+	mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillPRReview},
+	})
+
+	res := mustCreateProfile(t, CreateProfileOptions{
+		HomeDir:     homeDir,
+		Name:        "snapshot-effective",
+		FromProject: true,
+		ProjectRoot: projDir,
+	})
+
+	if !slices.Equal(res.Added, []string{testSkillAlpha, testSkillBeta}) {
+		t.Fatalf("res.Added = %v, want [%s %s]", res.Added, testSkillAlpha, testSkillBeta)
+	}
+}

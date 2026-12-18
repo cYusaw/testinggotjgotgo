@@ -11,8 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -599,6 +597,7 @@ func loadProfilePickerCandidates(req profileEditReq, members []string) ([]string
 
 		candidates := slices.Clone(members)
 		slices.Sort(candidates)
+		candidates = slices.Compact(candidates)
 
 		return candidates, fmt.Sprintf("Select skills to remove from profile %q:", req.profileName), false, nil
 	}
@@ -643,21 +642,22 @@ func buildProfilePickerItems(
 		return nil, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	storeDir := filepath.Join(req.homeDir, project.StoreDirName)
 	items := make([]PickerItem, 0, len(candidates))
 
 	for _, name := range candidates {
 		badge := ""
 
 		if !req.mode.isAdd {
-			_, statErr := os.Lstat(filepath.Join(storeDir, name))
-			if errors.Is(statErr, fs.ErrNotExist) {
-				badge = "[not installed]"
-			} else if statErr != nil {
+			installed, checkErr := project.IsSkillInstalled(req.homeDir, name)
+			if checkErr != nil {
 				return nil, &RuntimeError{
-					Message: fmt.Sprintf("stat store skill %q: %v", name, statErr),
-					Err:     statErr,
+					Message: checkErr.Error(),
+					Err:     checkErr,
 				}
+			}
+
+			if !installed {
+				badge = "[not installed]"
 			}
 		}
 

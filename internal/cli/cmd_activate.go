@@ -345,7 +345,7 @@ func buildEnablePickerItems(req activatePickerReq) ([]PickerItem, bool, error) {
 		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	provBySkill := skillProfileProvenance(req.manifest, req.cfg)
+	provBySkill := project.SkillProfileProvenance(req.manifest, req.cfg)
 	items := make([]PickerItem, 0, len(inactive))
 
 	for _, name := range inactive {
@@ -373,7 +373,7 @@ func buildDisablePickerItems(req activatePickerReq) ([]PickerItem, error) {
 		return nil, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	provBySkill := skillProfileProvenance(req.manifest, req.cfg)
+	provBySkill := project.SkillProfileProvenance(req.manifest, req.cfg)
 	items := make([]PickerItem, 0, len(req.active))
 
 	for _, name := range req.active {
@@ -386,40 +386,6 @@ func buildDisablePickerItems(req activatePickerReq) ([]PickerItem, error) {
 	}
 
 	return items, nil
-}
-
-// skillProfileProvenance maps each skill name to the sorted list of attached
-// profile names supplying it (resolving local config before snapshots).
-func skillProfileProvenance(m *schema.Manifest, cfg *schema.Config) map[string][]string {
-	out := make(map[string][]string)
-
-	for _, p := range m.Profiles {
-		members := make([]string, 0)
-		found := false
-
-		if cfg != nil && cfg.Profiles != nil {
-			if localMembers, ok := cfg.Profiles[p]; ok {
-				members = localMembers
-				found = true
-			}
-		}
-
-		if !found && m.ProfileSnapshots != nil {
-			members = m.ProfileSnapshots[p]
-		}
-
-		for _, s := range members {
-			if !slices.Contains(out[s], p) {
-				out[s] = append(out[s], p)
-			}
-		}
-	}
-
-	for s := range out {
-		slices.Sort(out[s])
-	}
-
-	return out
 }
 
 // formatMutedBadge formats a muted skill badge with attached profile provenance.

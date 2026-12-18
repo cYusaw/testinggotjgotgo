@@ -353,3 +353,50 @@ func TestSymlinks_RepairNonCanonicalAndPreserveNonEmptyTarget(t *testing.T) {
 		t.Fatalf("expected unmanaged keep.txt and targetDir to be preserved: %v", err)
 	}
 }
+
+func TestUnlinkSkillsFromTargets_DanglingUnmanagedAndMissingDir(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+
+	canonStore, err := CanonicalStoreDir(homeDir)
+	if err != nil {
+		t.Fatalf("CanonicalStoreDir: %v", err)
+	}
+
+	targetDir := filepath.Join(projRoot, filepath.FromSlash(testTargetAgents))
+	mustMkdirAll(t, targetDir)
+
+	// Managed dangling symlink pointing to a non-existent skill inside canonical store.
+	danglingLink := filepath.Join(targetDir, testSkillAlpha)
+	mustSymlink(t, filepath.Join(canonStore, testSkillAlpha), danglingLink)
+
+	// Unmanaged symlink pointing outside the canonical store.
+	externalDir := t.TempDir()
+	unmanagedLink := filepath.Join(targetDir, testSkillBeta)
+	mustSymlink(t, externalDir, unmanagedLink)
+
+	actions, err := UnlinkSkillsFromTargets(UnlinkOptions{
+		ProjectRoot: projRoot,
+		HomeDir:     homeDir,
+		Targets:     []string{testTargetAgents, testTargetClaude},
+		Skills:      []string{testSkillAlpha, testSkillBeta},
+		DryRun:      false,
+	})
+	if err != nil {
+		t.Fatalf("UnlinkSkillsFromTargets: %v", err)
+	}
+
+	if len(actions) != 1 || actions[0].Skill != testSkillAlpha {
+		t.Fatalf("expected 1 unlink action for %s, got %+v", testSkillAlpha, actions)
+	}
+
+	if _, statErr := os.Lstat(danglingLink); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("expected managed dangling symlink removed, err=%v", statErr)
+	}
+
+	if got := mustReadlink(t, unmanagedLink); got != externalDir {
+		t.Fatalf("expected unmanaged symlink preserved (%q), got %q", externalDir, got)
+	}
+}

@@ -524,6 +524,12 @@ func newProfileMutationResult(profile string) ProfileMutationResult {
 	}
 }
 
+// IsSkillInstalled reports whether <homeDir>/store/<name> exists without
+// dereferencing symlinks.
+func IsSkillInstalled(homeDir, name string) (bool, error) {
+	return isSkillInstalled(filepath.Join(homeDir, StoreDirName), name)
+}
+
 // isSkillInstalled reports whether <storeDir>/<name> exists (using Lstat so
 // linked skills are detected without dereferencing).
 func isSkillInstalled(storeDir, name string) (bool, error) {

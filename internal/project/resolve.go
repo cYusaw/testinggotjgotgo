@@ -80,6 +80,32 @@ func ResolveActive(m *schema.Manifest, cfg *schema.Config) Resolution {
 	return res
 }
 
+// SkillProfileProvenance maps each skill name to the sorted list of attached
+// profile names supplying it using the same local-config-before-snapshot
+// precedence as ResolveActive.
+func SkillProfileProvenance(m *schema.Manifest, cfg *schema.Config) map[string][]string {
+	out := make(map[string][]string)
+
+	for _, p := range m.Profiles {
+		members, found, _ := resolveProfileForProject(p, m, cfg)
+		if !found {
+			continue
+		}
+
+		for _, s := range members {
+			if !slices.Contains(out[s], p) {
+				out[s] = append(out[s], p)
+			}
+		}
+	}
+
+	for s := range out {
+		slices.Sort(out[s])
+	}
+
+	return out
+}
+
 // resolveProfileForProject resolves a single profile's skills from local
 // config.json or manifest profileSnapshots and computes drift when both exist.
 func resolveProfileForProject(

@@ -139,7 +139,7 @@ func TestEnableDisableCLIDryRunQuietAndVerbose(t *testing.T) {
 	}
 
 	stdout, stderr = mustRunCLIExit(t, []string{
-		testFlagHome, homeDir, "-C", projDir, "--quiet", cmdEnableName, testSkillBeta,
+		testFlagHome, homeDir, "-C", projDir, testFlagQuiet, cmdEnableName, testSkillBeta,
 	}, ExitOK)
 	if stdout != "" || stderr != "" {
 		t.Fatalf("expected empty stdout/stderr under --quiet, got stdout=%q stderr=%q", stdout, stderr)
@@ -430,5 +430,65 @@ func TestEnableCLIErrorsAndNoSideEffectsOnPreflightOrDryRun(t *testing.T) {
 
 	if _, err := os.Stat(missingHome); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("dry-run preflight must not create homeDir %s, err=%v", missingHome, err)
+	}
+}
+
+func TestEnableCLIRepeatedProfilesAndEmptyPickers(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateCLITest(t)
+
+	// Empty-candidate disable picker when no skills are active exits 0.
+	code, _, stderr := runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdDisableName},
+		"",
+		true,
+	)
+	if code != ExitOK || !strings.Contains(stderr, "No active skills to disable.") {
+		t.Fatalf("expected ExitOK + empty disable notice, got %d (stderr=%s)", code, stderr)
+	}
+
+	// EOF abort on enable TTY picker exits 3.
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdEnableName},
+		"",
+		true,
+	)
+	if code != ExitFindings || !strings.Contains(stderr, "Aborted.") {
+		t.Fatalf("expected ExitFindings + Aborted. on EOF, got %d (stderr=%s)", code, stderr)
+	}
+
+	// Create two profiles and enable them via repeated -p flags combined with explicit skill.
+	mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, flagProfile, profileSubCreate, testProfileCore, testSkillAlpha},
+		ExitOK,
+	)
+	mustRunCLIExit(
+		t,
+		[]string{testFlagHome, homeDir, flagProfile, profileSubCreate, "aux", testSkillBeta},
+		ExitOK,
+	)
+
+	mustRunCLIExit(
+		t,
+		[]string{
+			testFlagHome, homeDir, "-C", projDir, cmdEnableName,
+			"-p", testProfileCore, "-p", "aux", testSkillAlpha,
+		},
+		ExitOK,
+	)
+
+	// Empty-candidate enable picker when all store skills are active exits 0.
+	code, _, stderr = runCLIWithTTY(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdEnableName},
+		"",
+		true,
+	)
+	if code != ExitOK || !strings.Contains(stderr, "All installed skills are already enabled.") {
+		t.Fatalf("expected ExitOK + all-enabled notice, got %d (stderr=%s)", code, stderr)
 	}
 }

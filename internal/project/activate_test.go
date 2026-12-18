@@ -717,3 +717,98 @@ func TestFormatBudgetDeltaFormatting(t *testing.T) {
 		t.Fatalf("FormatBudgetDelta = %q, want %q", got, want)
 	}
 }
+
+func TestDisableMultiProfileDetachPreservesSharedMute(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateProject(t)
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{
+		testProfileCore: {testSkillAlpha, testSkillPRReview},
+		"aux-prof":      {testSkillAlpha, testSkillBeta},
+	}
+
+	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Profiles:    []string{testProfileCore, "aux-prof"},
+	})
+
+	// Mute alpha (shared by core and extra) and pr-review (unique to core).
+	mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha, testSkillPRReview},
+	})
+
+	// Detach core: pr-review is pruned from disabled, while alpha stays muted for extra.
+	mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Profiles:    []string{testProfileCore},
+	})
+
+	m := mustLoadManifestForTest(t, projDir)
+	if !slices.Equal(m.Disabled, []string{testSkillAlpha}) {
+		t.Fatalf("m.Disabled = %v, want [%s]", m.Disabled, testSkillAlpha)
+	}
+
+	if !slices.Equal(m.Profiles, []string{"aux-prof"}) {
+		t.Fatalf("m.Profiles = %v, want [aux-prof]", m.Profiles)
+	}
+}
+
+func TestDisableSkillInBothEnabledAndProfile(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateProject(t)
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{
+		testProfileCore: {testSkillAlpha, testSkillPRReview},
+	}
+
+	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	// Explicitly enable alpha, then also attach core (which supplies alpha).
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Profiles:    []string{testProfileCore},
+	})
+
+	// Disabling alpha must remove it from m.Enabled, add it to m.Disabled, and unlink it.
+	mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+
+	m := mustLoadManifestForTest(t, projDir)
+	if slices.Contains(m.Enabled, testSkillAlpha) {
+		t.Fatalf("expected %s removed from m.Enabled, got %v", testSkillAlpha, m.Enabled)
+	}
+
+	if !slices.Equal(m.Disabled, []string{testSkillAlpha}) {
+		t.Fatalf("expected %s added to m.Disabled, got %v", testSkillAlpha, m.Disabled)
+	}
+
+	assertSkillUnlinkedInTargets(
+		t,
+		projDir,
+		testSkillAlpha,
+		[]string{testTargetAgents, testTargetClaude},
+	)
+}

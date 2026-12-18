@@ -510,3 +510,70 @@ func TestParseSkillMDUnquotedKeyApostropheAndFlowMapSequence(t *testing.T) {
 		t.Errorf("got (%q, %q)", got.Name, got.Description)
 	}
 }
+
+func TestParseSkillMDQuotedKeysAndDuplicates(t *testing.T) {
+	t.Parallel()
+
+	got, err := ParseSkillMD([]byte("---\n\"name\": " + testSkillName + "\n'description': Quoted keys work\n---\nBody\n"))
+	if err != nil {
+		t.Fatalf("ParseSkillMD(quoted keys) error = %v", err)
+	}
+
+	if !got.HasName || got.Name != testSkillName || !got.HasDescription || got.Description != "Quoted keys work" {
+		t.Errorf("unexpected parsed fields: %+v", got)
+	}
+
+	if _, err := ParseSkillMD([]byte("---\nname: a\n\"name\": b\n---\n")); err == nil {
+		t.Error("expected duplicate key error for name + \"name\"")
+	}
+
+	if _, err := ParseSkillMD([]byte("---\n\"name\" junk: a\n---\n")); err == nil {
+		t.Error("expected error for trailing junk after quoted key")
+	}
+}
+
+func TestParseSkillMDBlockScalarTabsAndMultilineValues(t *testing.T) {
+	t.Parallel()
+
+	input := "---\n" +
+		"name: " + testSkillName + "\n" +
+		"description: first line\n" +
+		"  second line\n" +
+		"notes: |\n" +
+		"  line 1\n" +
+		"  \ttab-indented content\n" +
+		"tags: [\n" +
+		"  go,\n" +
+		"  lint\n" +
+		"]\n" +
+		"---\nBody\n"
+
+	got, err := ParseSkillMD([]byte(input))
+	if err != nil {
+		t.Fatalf("ParseSkillMD() error = %v", err)
+	}
+
+	if got.Description != "first line second line" {
+		t.Errorf("Description = %q, want %q", got.Description, "first line second line")
+	}
+
+	// Flow collections assigned to name/description must not be treated as scalars.
+	flowMeta, err := ParseSkillMD([]byte("---\nname: [demo]\ndescription: {a: 1}\n---\n"))
+	if err != nil {
+		t.Fatalf("ParseSkillMD(flow meta) error = %v", err)
+	}
+
+	if flowMeta.HasName || flowMeta.HasDescription {
+		t.Errorf("flow collections must not set HasName/HasDescription: %+v", flowMeta)
+	}
+
+	// Unbalanced nested flow collection and unterminated quote inside flow must fail.
+	for _, bad := range []string{
+		"---\nname: a\ntags: [a, [b]\n---\n",
+		"---\nname: a\ntags: [\"unclosed]\n---\n",
+	} {
+		if _, err := ParseSkillMD([]byte(bad)); err == nil {
+			t.Errorf("expected error for malformed flow collection: %q", bad)
+		}
+	}
+}

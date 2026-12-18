@@ -1,6 +1,7 @@
 package skill
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -202,5 +203,14 @@ func TestEstimateReferencesTokensEscapingTopLevelSymlink(t *testing.T) {
 
 	if got != 0 {
 		t.Errorf("got %d, want 0", got)
+	}
+}
+
+func TestEstimateTokensMaxIntNoOverflow(t *testing.T) {
+	t.Parallel()
+
+	got := EstimateTokens(math.MaxInt)
+	if got <= 0 {
+		t.Errorf("EstimateTokens(math.MaxInt) overflowed: got %d", got)
 	}
 }

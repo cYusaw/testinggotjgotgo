@@ -18,7 +18,7 @@ func EstimateTokens(nBytes int) int {
 		return 0
 	}
 
-	return (nBytes + 3) / 4
+	return (nBytes-1)/4 + 1
 }
 
 // EstimateMetadataTokens estimates the metadata token overhead for a skill's

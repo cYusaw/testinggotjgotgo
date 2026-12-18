@@ -269,17 +269,42 @@ func splitMappingEntry(line sourceLine) (string, string, error) {
 		}
 	}
 
-	key := strings.TrimSpace(line.text[:colonIdx])
-	if key == "" {
-		return "", "", &FrontmatterError{
-			Line:    line.lineNum,
-			Message: "empty mapping key",
-		}
+	key, err := parseMappingKey(strings.TrimSpace(line.text[:colonIdx]), line.lineNum)
+	if err != nil {
+		return "", "", err
 	}
 
 	rest := line.text[colonIdx+1:]
 
 	return key, strings.TrimLeft(rest, " \t"), nil
+}
+
+// parseMappingKey unquotes a single- or double-quoted top-level key and rejects
+// empty keys or trailing junk after a closing quote.
+func parseMappingKey(rawKey string, lineNum int) (string, error) {
+	if rawKey == "" {
+		return "", &FrontmatterError{
+			Line:    lineNum,
+			Message: "empty mapping key",
+		}
+	}
+
+	if rawKey[0] == '"' || rawKey[0] == '\'' {
+		if len(rawKey) < 2 || rawKey[len(rawKey)-1] != rawKey[0] {
+			return "", &FrontmatterError{
+				Line:    lineNum,
+				Message: "invalid quoted mapping key",
+			}
+		}
+
+		if rawKey[0] == '"' {
+			return parseDoubleQuoted(rawKey, lineNum)
+		}
+
+		return parseSingleQuoted(rawKey, lineNum)
+	}
+
+	return rawKey, nil
 }
 
 // findMappingColon locates the mapping separator colon in s outside single- or
@@ -353,22 +378,25 @@ func parseEntryValue(lines []sourceLine, idx int, rawVal string) (string, bool, 
 		return val, true, nextIdx, nil
 	}
 
-	if rawVal[0] == '"' {
+	return parseInlineEntryValue(lines, idx, rawVal, lineNum)
+}
+
+// parseInlineEntryValue parses a quoted scalar, flow collection, or plain
+// (possibly multiline) scalar starting on lines[idx].
+func parseInlineEntryValue(lines []sourceLine, idx int, rawVal string, lineNum int) (string, bool, int, error) {
+	switch rawVal[0] {
+	case '"':
 		val, err := parseDoubleQuoted(rawVal, lineNum)
-		if err != nil {
-			return "", false, 0, err
-		}
 
-		return val, true, idx + 1, nil
-	}
-
-	if rawVal[0] == '\'' {
+		return val, err == nil, idx + 1, err
+	case '\'':
 		val, err := parseSingleQuoted(rawVal, lineNum)
-		if err != nil {
-			return "", false, 0, err
-		}
 
-		return val, true, idx + 1, nil
+		return val, err == nil, idx + 1, err
+	case '[', '{':
+		nextIdx, err := consumeFlowCollection(lines, idx, rawVal)
+
+		return "", false, nextIdx, err
 	}
 
 	val, err := parsePlainScalar(rawVal, lineNum)
@@ -376,11 +404,16 @@ func parseEntryValue(lines []sourceLine, idx int, rawVal string) (string, bool, 
 		return "", false, 0, err
 	}
 
-	if isYAMLNullLiteral(val) {
-		return "", false, idx + 1, nil
+	fullVal, nextIdx, err := consumePlainContinuation(lines, idx, val)
+	if err != nil {
+		return "", false, 0, err
 	}
 
-	return val, true, idx + 1, nil
+	if nextIdx == idx+1 && isYAMLNullLiteral(fullVal) {
+		return "", false, nextIdx, nil
+	}
+
+	return fullVal, true, nextIdx, nil
 }
 
 // blockScalarHeader holds parsed options from a | or > block scalar header.
@@ -456,7 +489,7 @@ func parseBlockScalar(lines []sourceLine, idx int, rawHeader string) (string, in
 			continue
 		}
 
-		if err := checkNoTabIndent(cur); err != nil {
+		if err := checkBlockScalarIndent(cur, 0, blockIndent); err != nil {
 			return "", 0, err
 		}
 
@@ -817,28 +850,253 @@ func parsePlainScalar(raw string, lineNum int) (string, error) {
 	return val, nil
 }
 
-// checkBalancedFlow validates that flow collections starting with '[' or '{'
-// have matching closing delimiters.
-func checkBalancedFlow(val string, lineNum int) error {
-	if val == "" {
+// checkBlockScalarIndent rejects tab indentation before blockIndent while
+// allowing literal tabs as content once past the block's indentation column.
+func checkBlockScalarIndent(line sourceLine, parentIndent, blockIndent int) error {
+	indent := leadingSpaces(line.text)
+	if indent >= len(line.text) || line.text[indent] != '\t' {
 		return nil
 	}
 
-	if val[0] == '[' && !strings.HasSuffix(val, "]") {
-		return &FrontmatterError{
-			Line:    lineNum,
-			Message: "unclosed flow sequence '['",
-		}
+	if blockIndent > 0 && indent >= blockIndent {
+		return nil
 	}
 
-	if val[0] == '{' && !strings.HasSuffix(val, "}") {
+	if blockIndent == 0 && indent > parentIndent {
+		return nil
+	}
+
+	return &FrontmatterError{
+		Line:    line.lineNum,
+		Message: "tabs are not allowed for YAML indentation",
+	}
+}
+
+// consumePlainContinuation reads indented continuation lines following a
+// top-level plain scalar and folds them according to YAML plain-scalar rules.
+func consumePlainContinuation(lines []sourceLine, idx int, firstVal string) (string, int, error) {
+	nextIdx := idx + 1
+	blankRun := 0
+
+	var b strings.Builder
+
+	b.WriteString(firstVal)
+
+	for nextIdx < len(lines) {
+		cur := lines[nextIdx]
+		trimmed := strings.TrimSpace(cur.text)
+
+		if trimmed == "" {
+			blankRun++
+			nextIdx++
+
+			continue
+		}
+
+		if err := checkNoTabIndent(cur); err != nil {
+			return "", 0, err
+		}
+
+		if leadingSpaces(cur.text) == 0 {
+			break
+		}
+
+		if strings.HasPrefix(trimmed, "#") {
+			nextIdx++
+
+			continue
+		}
+
+		part, err := parsePlainScalar(trimmed, cur.lineNum)
+		if err != nil {
+			return "", 0, err
+		}
+
+		if blankRun > 0 {
+			for range blankRun {
+				b.WriteByte('\n')
+			}
+		} else {
+			b.WriteByte(' ')
+		}
+
+		b.WriteString(part)
+
+		blankRun = 0
+		nextIdx++
+	}
+
+	return b.String(), nextIdx - blankRun, nil
+}
+
+// consumeFlowCollection validates a single-line or multi-line YAML flow
+// sequence or mapping starting at lines[idx].
+func consumeFlowCollection(lines []sourceLine, idx int, rawVal string) (int, error) {
+	stack, err := scanFlowLine(nil, rawVal, lines[idx].lineNum)
+	if err != nil {
+		return 0, err
+	}
+
+	nextIdx := idx + 1
+	for len(stack) > 0 {
+		if nextIdx >= len(lines) {
+			return 0, unclosedFlowError(stack[len(stack)-1], lines[idx].lineNum)
+		}
+
+		cur := lines[nextIdx]
+		trimmed := strings.TrimSpace(cur.text)
+
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			nextIdx++
+
+			continue
+		}
+
+		if err := checkNoTabIndent(cur); err != nil {
+			return 0, err
+		}
+
+		stack, err = scanFlowLine(stack, trimmed, cur.lineNum)
+		if err != nil {
+			return 0, err
+		}
+
+		nextIdx++
+	}
+
+	return nextIdx, nil
+}
+
+// checkBalancedFlow validates a single-line flow collection starting with '['
+// or '{' with proper nesting and quote awareness.
+func checkBalancedFlow(val string, lineNum int) error {
+	if val == "" || (val[0] != '[' && val[0] != '{') {
+		return nil
+	}
+
+	stack, err := scanFlowLine(nil, val, lineNum)
+	if err != nil {
+		return err
+	}
+
+	if len(stack) > 0 {
+		return unclosedFlowError(stack[len(stack)-1], lineNum)
+	}
+
+	return nil
+}
+
+// scanFlowLine updates the open-delimiter stack for one line of a flow
+// collection, skipping quoted strings and inline comments.
+func scanFlowLine(stack []byte, text string, lineNum int) ([]byte, error) {
+	closedOutermost := false
+
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if closedOutermost {
+			if err := validateQuotedTrailing(text[i:], lineNum); err != nil {
+				return nil, err
+			}
+
+			return stack, nil
+		}
+
+		if ch == '#' && (i == 0 || text[i-1] == ' ' || text[i-1] == '\t') {
+			return stack, nil
+		}
+
+		if ch == '"' || ch == '\'' {
+			end, err := scanFlowQuoted(text, i, lineNum)
+			if err != nil {
+				return nil, err
+			}
+
+			i = end
+
+			continue
+		}
+
+		nextStack, closed, err := stepFlowDelimiter(stack, ch, lineNum)
+		if err != nil {
+			return nil, err
+		}
+
+		stack = nextStack
+		closedOutermost = closed
+	}
+
+	return stack, nil
+}
+
+// scanFlowQuoted validates a quoted scalar inside a flow collection and returns
+// the index of its closing quote.
+func scanFlowQuoted(text string, start, lineNum int) (int, error) {
+	quote := text[start]
+	for i := start + 1; i < len(text); i++ {
+		if quote == '"' && text[i] == '\\' && i+1 < len(text) {
+			i++
+
+			continue
+		}
+
+		if text[i] != quote {
+			continue
+		}
+
+		if quote == '\'' && i+1 < len(text) && text[i+1] == '\'' {
+			i++
+
+			continue
+		}
+
+		return i, nil
+	}
+
+	return 0, &FrontmatterError{
+		Line:    lineNum,
+		Message: "unterminated quoted string in flow collection",
+	}
+}
+
+// stepFlowDelimiter pushes '['/'{' or pops matching ']'/'}' on the flow stack.
+func stepFlowDelimiter(stack []byte, ch byte, lineNum int) ([]byte, bool, error) {
+	switch ch {
+	case '[', '{':
+		return append(stack, ch), false, nil
+	case ']', '}':
+		wantOpen := byte('[')
+		if ch == '}' {
+			wantOpen = '{'
+		}
+
+		if len(stack) == 0 || stack[len(stack)-1] != wantOpen {
+			return nil, false, &FrontmatterError{
+				Line:    lineNum,
+				Message: fmt.Sprintf("unexpected flow delimiter %q", ch),
+			}
+		}
+
+		stack = stack[:len(stack)-1]
+
+		return stack, len(stack) == 0, nil
+	default:
+		return stack, false, nil
+	}
+}
+
+// unclosedFlowError constructs a FrontmatterError for an unclosed '[' or '{'.
+func unclosedFlowError(open byte, lineNum int) error {
+	if open == '{' {
 		return &FrontmatterError{
 			Line:    lineNum,
 			Message: "unclosed flow mapping '{'",
 		}
 	}
 
-	return nil
+	return &FrontmatterError{
+		Line:    lineNum,
+		Message: "unclosed flow sequence '['",
+	}
 }
 
 // findInlineComment returns the index of the first '#' preceded by horizontal
@@ -947,17 +1205,28 @@ func advanceNestedLine(lines []sourceLine, idx, parentIndent int) (int, bool, er
 		return 0, false, err
 	}
 
-	if len(val) > 0 && (val[0] == '|' || val[0] == '>') {
-		nextIdx, blockErr := skipNestedBlockScalar(lines, idx, indent, val)
+	nextIdx, err := consumeNestedValue(lines, idx, indent, val, line.lineNum)
 
-		return nextIdx, false, blockErr
+	return nextIdx, false, err
+}
+
+// consumeNestedValue validates a single nested line value (block scalar, flow
+// collection, or inline scalar) and returns the next line index.
+func consumeNestedValue(lines []sourceLine, idx, indent int, val string, lineNum int) (int, error) {
+	if len(val) > 0 {
+		switch val[0] {
+		case '|', '>':
+			return skipNestedBlockScalar(lines, idx, indent, val)
+		case '[', '{':
+			return consumeFlowCollection(lines, idx, val)
+		}
 	}
 
-	if err := validateInlineValue(val, line.lineNum); err != nil {
-		return 0, false, err
+	if err := validateInlineValue(val, lineNum); err != nil {
+		return 0, err
 	}
 
-	return idx + 1, false, nil
+	return idx + 1, nil
 }
 
 // isSequenceLine reports whether trimmed begins with a YAML block sequence
@@ -1023,7 +1292,7 @@ func skipNestedBlockScalar(lines []sourceLine, idx, parentIndent int, rawHeader 
 			continue
 		}
 
-		if err := checkNoTabIndent(cur); err != nil {
+		if err := checkBlockScalarIndent(cur, parentIndent, blockIndent); err != nil {
 			return 0, err
 		}
 

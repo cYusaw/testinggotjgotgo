@@ -4,6 +4,7 @@ import (
 	"ars/internal/gitx"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,13 +86,24 @@ func TestRunGit_IsolatesGitDirEnv(t *testing.T) {
 
 	root, ok := gitx.RepoRoot(t.Context(), targetRepo)
 	if !ok || evalClean(t, root) != evalClean(t, targetRepo) {
-		t.Fatalf("RepoRoot with inherited GIT_DIR = (%q, %v), want (%q, true)", root, ok, targetRepo)
+		t.Fatalf(
+			"RepoRoot with inherited GIT_DIR = (%q, %v), want (%q, true)",
+			root,
+			ok,
+			targetRepo,
+		)
 	}
 
 	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), targetRepo)
-	wantExclude := filepath.Join(evalClean(t, targetRepo), ".git", "info", "exclude")
+	wantExclude := filepath.Join(
+		evalClean(t, targetRepo),
+		".git",
+		"info",
+		"exclude",
+	)
+	excludeOK := err == nil && inGit && !isLinked && evalClean(t, excludePath) == wantExclude
 
-	if err != nil || !inGit || isLinked || evalClean(t, excludePath) != wantExclude {
+	if !excludeOK {
 		t.Fatalf(
 			"ExcludeInfo with inherited GIT_DIR = (%q, linked=%v, inGit=%v, err=%v), want %q",
 			excludePath,
@@ -233,59 +245,6 @@ func TestFetch_CommitSHA(t *testing.T) {
 		}
 	})
 
-	t.Run("unshallowed fallback for non-tip and tag-only SHA", func(t *testing.T) {
-		t.Parallel()
-
-		bareDir, commits := createTestBareRepo(t, testMainBranch)
-		runTestGit(
-			t,
-			bareDir,
-			"config",
-			"uploadpack.allowAnySHA1InWant",
-			"false",
-		)
-		runTestGit(
-			t,
-			bareDir,
-			"config",
-			"uploadpack.allowReachableSHA1InWant",
-			"false",
-		)
-
-		dest := filepath.Join(t.TempDir(), "sha-fallback")
-
-		ref, sha, err := gitx.Fetch(
-			t.Context(),
-			bareDir,
-			commits.tagOnlyCommit,
-			dest,
-		)
-		if err != nil {
-			t.Fatalf("Fetch tag-only SHA error: %v", err)
-		}
-
-		if ref != commits.tagOnlyCommit || sha != commits.tagOnlyCommit {
-			t.Errorf(
-				"got (%q, %q), want (%q, %q)",
-				ref,
-				sha,
-				commits.tagOnlyCommit,
-				commits.tagOnlyCommit,
-			)
-		}
-
-		tagFile := filepath.Join(dest, "tagonly.txt")
-
-		data, err := os.ReadFile(tagFile) //nolint:gosec // test reads file inside t.TempDir()
-		if err != nil {
-			t.Fatalf("read tagonly.txt: %v", err)
-		}
-
-		if strings.TrimSpace(string(data)) != "tag-only" {
-			t.Errorf("tagonly.txt = %q, want tag-only", string(data))
-		}
-	})
-
 	t.Run("rejects non-empty destination directory", func(t *testing.T) {
 		t.Parallel()
 
@@ -306,6 +265,153 @@ func TestFetch_CommitSHA(t *testing.T) {
 			t.Fatalf("Fetch(non-empty dest) err = %v, want ErrGitFailed", err)
 		}
 	})
+}
+
+func TestFetch_CommitSHA_Fallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		pickSHA     func(testRepoCommits) string
+		fileName    string
+		wantContent string
+	}{
+		{
+			name:        "tag-only SHA",
+			pickSHA:     func(c testRepoCommits) string { return c.tagOnlyCommit },
+			fileName:    "tagonly.txt",
+			wantContent: "tag-only",
+		},
+		{
+			name:        "untagged non-tip ancestor SHA",
+			pickSHA:     func(c testRepoCommits) string { return c.middleCommit },
+			fileName:    "middle.txt",
+			wantContent: "middle",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			bareDir, commits := createTestBareRepo(t, testMainBranch)
+			runTestGit(
+				t,
+				bareDir,
+				"config",
+				"uploadpack.allowAnySHA1InWant",
+				"false",
+			)
+			runTestGit(
+				t,
+				bareDir,
+				"config",
+				"uploadpack.allowReachableSHA1InWant",
+				"false",
+			)
+
+			wantSHA := tc.pickSHA(commits)
+			dest := filepath.Join(t.TempDir(), "sha-fallback")
+
+			ref, sha, err := gitx.Fetch(
+				t.Context(),
+				bareDir,
+				wantSHA,
+				dest,
+			)
+			if err != nil {
+				t.Fatalf("Fetch fallback SHA error: %v", err)
+			}
+
+			if ref != wantSHA || sha != wantSHA {
+				t.Errorf(
+					"got (%q, %q), want (%q, %q)",
+					ref,
+					sha,
+					wantSHA,
+					wantSHA,
+				)
+			}
+
+			targetFile := filepath.Join(dest, tc.fileName)
+
+			data, err := os.ReadFile(targetFile) //nolint:gosec // test reads file inside t.TempDir()
+			if err != nil {
+				t.Fatalf("read %s: %v", tc.fileName, err)
+			}
+
+			if strings.TrimSpace(string(data)) != tc.wantContent {
+				t.Errorf(
+					"%s = %q, want %q",
+					tc.fileName,
+					string(data),
+					tc.wantContent,
+				)
+			}
+		})
+	}
+}
+
+func TestFetch_CommitSHA_UnshallowedFallback(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("look up git: %v", err)
+	}
+
+	bareDir, commits := createTestBareRepo(t, testMainBranch)
+
+	fakeBinDir := t.TempDir()
+	fakeGit := filepath.Join(fakeBinDir, "git")
+	script := fmt.Sprintf(
+		`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--depth" ]; then
+    echo "server rejects unadvertised object" >&2
+    exit 128
+  fi
+done
+exec %q "$@"
+`,
+		realGit,
+	)
+
+	//nolint:gosec // executable test wrapper inside t.TempDir()
+	if err := os.WriteFile(fakeGit, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake git wrapper: %v", err)
+	}
+
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	dest := filepath.Join(t.TempDir(), "sha-unshallowed")
+
+	ref, sha, err := gitx.Fetch(
+		t.Context(),
+		bareDir,
+		commits.middleCommit,
+		dest,
+	)
+	if err != nil {
+		t.Fatalf("Fetch unshallowed fallback error: %v", err)
+	}
+
+	if ref != commits.middleCommit || sha != commits.middleCommit {
+		t.Errorf(
+			"got (%q, %q), want (%q, %q)",
+			ref,
+			sha,
+			commits.middleCommit,
+			commits.middleCommit,
+		)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dest, "middle.txt")) //nolint:gosec // test reads file inside t.TempDir()
+	if err != nil {
+		t.Fatalf("read middle.txt: %v", err)
+	}
+
+	if strings.TrimSpace(string(data)) != "middle" {
+		t.Errorf("middle.txt = %q, want middle", string(data))
+	}
 }
 
 func TestFetch_AllowsCompressedIPv6URLValidation(t *testing.T) {
@@ -427,7 +533,12 @@ func TestExcludeInfo(t *testing.T) {
 		wtDir,
 	)
 
-	wantExclude := filepath.Join(evalClean(t, workDir), ".git", "info", "exclude")
+	wantExclude := filepath.Join(
+		evalClean(t, workDir),
+		".git",
+		"info",
+		"exclude",
+	)
 
 	t.Run("main working tree", func(t *testing.T) {
 		t.Parallel()
@@ -520,7 +631,12 @@ func TestMissingGitFallbacks(t *testing.T) {
 
 	root, ok := gitx.RepoRoot(t.Context(), workDir)
 	if !ok || evalClean(t, root) != evalClean(t, workDir) {
-		t.Errorf("RepoRoot fallback = (%q, %v), want (%q, true)", root, ok, workDir)
+		t.Errorf(
+			"RepoRoot fallback = (%q, %v), want (%q, true)",
+			root,
+			ok,
+			workDir,
+		)
 	}
 
 	if _, found := gitx.RepoRoot(t.Context(), filepath.Join(workDir, "nonexistent")); found {
@@ -535,10 +651,20 @@ func TestMissingGitFallbacks(t *testing.T) {
 	wtOK := err == nil && inGit && isLinked
 
 	if !wtOK {
-		t.Fatalf("ExcludeInfo worktree fallback = (inGit=%v, isLinked=%v, err=%v)", inGit, isLinked, err)
+		t.Fatalf(
+			"ExcludeInfo worktree fallback = (inGit=%v, isLinked=%v, err=%v)",
+			inGit,
+			isLinked,
+			err,
+		)
 	}
 
-	wantExclude := filepath.Join(evalClean(t, workDir), ".git", "info", "exclude")
+	wantExclude := filepath.Join(
+		evalClean(t, workDir),
+		".git",
+		"info",
+		"exclude",
+	)
 	if evalClean(t, excludePath) != wantExclude {
 		t.Errorf("fallback excludePath = %q, want %q", excludePath, wantExclude)
 	}
@@ -557,6 +683,39 @@ func TestMissingGitFallbacks(t *testing.T) {
 
 	if _, _, _, err := gitx.ExcludeInfo(t.Context(), danglingDir); err == nil {
 		t.Errorf("ExcludeInfo fallback should reject dangling gitdir pointer")
+	}
+}
+
+func TestMissingGitFallbacks_StandardAndNonGit(t *testing.T) {
+	workDir := createTestWorkingRepo(t)
+	nonGitDir := t.TempDir()
+
+	// Hide git from PATH to exercise missing-git fallbacks.
+	t.Setenv("PATH", "")
+
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), workDir)
+	wantExclude := filepath.Join(
+		evalClean(t, workDir),
+		".git",
+		"info",
+		"exclude",
+	)
+	standardOK := err == nil && inGit && !isLinked && evalClean(t, excludePath) == wantExclude
+
+	if !standardOK {
+		t.Errorf(
+			"ExcludeInfo standard fallback = (%q, linked=%v, inGit=%v, err=%v), want %q",
+			excludePath,
+			isLinked,
+			inGit,
+			err,
+			wantExclude,
+		)
+	}
+
+	_, _, nonGitIn, err := gitx.ExcludeInfo(t.Context(), nonGitDir)
+	if err != nil || nonGitIn {
+		t.Errorf("ExcludeInfo non-git fallback = (inGit=%v, err=%v), want (false, nil)", nonGitIn, err)
 	}
 }
 
@@ -653,6 +812,26 @@ func TestTrackedPaths(t *testing.T) {
 	}
 }
 
+func TestTrackedPaths_EmptyAndUntracked(t *testing.T) {
+	t.Parallel()
+
+	workDir := createTestWorkingRepo(t)
+
+	emptyGot, err := gitx.TrackedPaths(t.Context(), workDir, nil)
+	emptyOK := err == nil && emptyGot != nil && len(emptyGot) == 0
+
+	if !emptyOK {
+		t.Errorf("TrackedPaths(nil) = (%#v, %v), want ([]string{}, nil)", emptyGot, err)
+	}
+
+	untrackedOnly, err := gitx.TrackedPaths(t.Context(), workDir, []string{".agents/skills/untracked-skill"})
+	untrackedOK := err == nil && untrackedOnly != nil && len(untrackedOnly) == 0
+
+	if !untrackedOK {
+		t.Errorf("TrackedPaths(untracked-only) = (%#v, %v), want ([]string{}, nil)", untrackedOnly, err)
+	}
+}
+
 func TestTrackedPaths_RejectsUnsafePaths(t *testing.T) {
 	t.Parallel()
 
@@ -672,6 +851,7 @@ func TestTrackedPaths_RejectsUnsafePaths(t *testing.T) {
 
 type testRepoCommits struct {
 	firstCommit   string
+	middleCommit  string
 	mainTip       string
 	featureTip    string
 	tagOnlyCommit string
@@ -709,6 +889,46 @@ func commitTestFile(
 		"rev-parse",
 		"HEAD",
 	))
+}
+
+func createTagOnlyCommit(t *testing.T, workDir, defaultBranch string) string {
+	t.Helper()
+
+	runTestGit(
+		t,
+		workDir,
+		"checkout",
+		"-b",
+		"ephemeral-tag-branch",
+	)
+
+	tagOnlySHA := commitTestFile(
+		t,
+		workDir,
+		"tagonly.txt",
+		"tag-only\n",
+	)
+	runTestGit(
+		t,
+		workDir,
+		"tag",
+		"v-tag-only",
+	)
+	runTestGit(
+		t,
+		workDir,
+		"checkout",
+		defaultBranch,
+	)
+	runTestGit(
+		t,
+		workDir,
+		"branch",
+		"-D",
+		"ephemeral-tag-branch",
+	)
+
+	return tagOnlySHA
 }
 
 func createTestBareRepo(t *testing.T, defaultBranch string) (string, testRepoCommits) {
@@ -749,6 +969,13 @@ func createTestBareRepo(t *testing.T, defaultBranch string) (string, testRepoCom
 		testTagV100,
 	)
 
+	middleSHA := commitTestFile(
+		t,
+		workDir,
+		"middle.txt",
+		"middle\n",
+	)
+
 	mainTip := commitTestFile(
 		t,
 		workDir,
@@ -771,41 +998,7 @@ func createTestBareRepo(t *testing.T, defaultBranch string) (string, testRepoCom
 		"feat\n",
 	)
 
-	// Create a commit reachable only from a tag (branch deleted before push).
-	runTestGit(
-		t,
-		workDir,
-		"checkout",
-		"-b",
-		"ephemeral-tag-branch",
-	)
-
-	tagOnlySHA := commitTestFile(
-		t,
-		workDir,
-		"tagonly.txt",
-		"tag-only\n",
-	)
-	runTestGit(
-		t,
-		workDir,
-		"tag",
-		"v-tag-only",
-	)
-
-	runTestGit(
-		t,
-		workDir,
-		"checkout",
-		defaultBranch,
-	)
-	runTestGit(
-		t,
-		workDir,
-		"branch",
-		"-D",
-		"ephemeral-tag-branch",
-	)
+	tagOnlySHA := createTagOnlyCommit(t, workDir, defaultBranch)
 	runTestGit(
 		t,
 		workDir,
@@ -826,6 +1019,7 @@ func createTestBareRepo(t *testing.T, defaultBranch string) (string, testRepoCom
 
 	return bareDir, testRepoCommits{
 		firstCommit:   firstSHA,
+		middleCommit:  middleSHA,
 		mainTip:       mainTip,
 		featureTip:    featureTip,
 		tagOnlyCommit: tagOnlySHA,
@@ -897,7 +1091,12 @@ func runTestGit(t *testing.T, dir string, args ...string) string {
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		t.Fatalf(
+			"git %v failed: %v\n%s",
+			args,
+			err,
+			string(out),
+		)
 	}
 
 	return string(out)

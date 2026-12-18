@@ -675,7 +675,7 @@ func parseGitWebURL(raw string, u *url.URL, flagRef, normFlagSubpath string) (Pa
 // buildMarkedWebSource validates and builds a ParsedSource from a split web
 // /tree/ or /blob/ URL.
 func buildMarkedWebSource(parts webURLParts, flagRef, normFlagSubpath string) (ParsedSource, error) {
-	if err := validateWebRepoPath(parts.raw, parts.repoPath); err != nil {
+	if err := validateWebRepoPath(parts.host, parts.raw, parts.repoPath); err != nil {
 		return ParsedSource{}, err
 	}
 
@@ -728,7 +728,7 @@ func buildMarkedWebSource(parts webURLParts, flagRef, normFlagSubpath string) (P
 		return ParsedSource{}, newSourceError(msg, "remove --subpath or pass the repository URL without a subpath")
 	}
 
-	repoURL := formatHTTPSRepoURL(parts.hostPort, parts.repoPath)
+	repoURL := formatHTTPSRepoURL(parts.hostPort, trimGitSuffixFold(parts.repoPath))
 
 	return ParsedSource{
 		Kind:                    SourceKindGit,
@@ -750,11 +750,11 @@ func buildPlainWebRepoSource(
 	flagRef string,
 	normFlagSubpath string,
 ) (ParsedSource, error) {
-	if err := validateWebRepoPath(parts.raw, trimmedPath); err != nil {
+	if err := validateWebRepoPath(parts.host, parts.raw, trimmedPath); err != nil {
 		return ParsedSource{}, err
 	}
 
-	repoURL := formatHTTPSRepoURL(parts.hostPort, trimmedPath)
+	repoURL := formatHTTPSRepoURL(parts.hostPort, trimGitSuffixFold(trimmedPath))
 
 	return ParsedSource{
 		Kind:    SourceKindGit,
@@ -767,9 +767,10 @@ func buildPlainWebRepoSource(
 	}, nil
 }
 
-// validateWebRepoPath ensures a GitHub/GitLab web URL repository path has at
-// least two safe non-empty segments (<owner>/<repo>) with no delimiter chars.
-func validateWebRepoPath(raw, repoPath string) error {
+// validateWebRepoPath ensures a GitHub/GitLab web URL repository path has
+// valid owner/repo segments (exactly two on GitHub, at least two on GitLab)
+// with no delimiter or percent-escape characters.
+func validateWebRepoPath(host, raw, repoPath string) error {
 	if repoPath == "" {
 		return newSourceError(fmt.Sprintf("missing repository path in web URL %q", raw), "")
 	}
@@ -777,6 +778,10 @@ func validateWebRepoPath(raw, repoPath string) error {
 	segments := strings.Split(repoPath, "/")
 	if len(segments) < 2 {
 		return newSourceError(fmt.Sprintf("incomplete repository path %q in web URL %q", repoPath, raw), "")
+	}
+
+	if host == githubHost && len(segments) != 2 {
+		return newSourceError(fmt.Sprintf("invalid GitHub repository path %q in web URL %q", repoPath, raw), "")
 	}
 
 	for _, seg := range segments {
@@ -804,17 +809,24 @@ func splitWebMarker(raw, host, hostPort, trimmedPath string) (webURLParts, bool,
 	bestIdx := -1
 	bestMarker := ""
 
-	for _, marker := range webMarkersForHost(host) {
-		idx := strings.Index(trimmedPath, marker)
-		if idx < 0 {
-			continue
-		}
+	if firstSlash := strings.IndexByte(trimmedPath, '/'); firstSlash >= 0 {
+		searchStart := firstSlash + 1
+		searchRegion := trimmedPath[searchStart:]
 
-		// Pick the earliest marker; prefer longer GitLab /-/ markers on ties.
-		isEarlier := bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(marker) > len(bestMarker))
-		if isEarlier {
-			bestIdx = idx
-			bestMarker = marker
+		for _, marker := range webMarkersForHost(host) {
+			relIdx := strings.Index(searchRegion, marker)
+			if relIdx < 0 {
+				continue
+			}
+
+			idx := searchStart + relIdx
+
+			// Pick the earliest marker; prefer longer GitLab /-/ markers on ties.
+			isEarlier := bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(marker) > len(bestMarker))
+			if isEarlier {
+				bestIdx = idx
+				bestMarker = marker
+			}
 		}
 	}
 
@@ -1337,11 +1349,11 @@ func canonicalizeStandardURL(raw string) string {
 
 // formatHTTPSRepoURL constructs a normalized https://<host>/<path>.git URL via
 // net/url so decoded path bytes are properly escaped rather than interpolated.
-func formatHTTPSRepoURL(hostPort, repoPath string) string {
+func formatHTTPSRepoURL(hostPort, cleanPath string) string {
 	return (&url.URL{
 		Scheme: schemeHTTPS,
 		Host:   hostPort,
-		Path:   "/" + trimGitSuffixFold(repoPath) + ".git",
+		Path:   "/" + cleanPath + ".git",
 	}).String()
 }
 

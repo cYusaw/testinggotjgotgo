@@ -488,7 +488,12 @@ func TestParseSource_WebURLs(t *testing.T) {
 			}
 
 			if len(got.Notes) != tt.wantNotes {
-				t.Errorf("len(Notes) = %d (%v), want %d", len(got.Notes), got.Notes, tt.wantNotes)
+				t.Errorf(
+					"len(Notes) = %d (%v), want %d",
+					len(got.Notes),
+					got.Notes,
+					tt.wantNotes,
+				)
 			}
 		})
 	}
@@ -814,6 +819,7 @@ func TestSecurityHardening_ParseSourceAndManifest(t *testing.T) {
 		{name: "ssh URL leading hyphen host", source: "ssh://-oProxyCommand=id/acme/repo.git"},
 		{name: "ssh URL leading hyphen user", source: "ssh://-evil@example.com/acme/repo.git"},
 		{name: "ext transport", source: "ext::sh -c id"},
+		{name: "ext transport without spaces", source: "ext::sh"},
 		{name: "http transport", source: "http://github.com/acme/repo.git"},
 		{name: "file transport", source: "file:///tmp/repo"},
 		{name: "https embedded creds", source: "https://token@github.com/acme/repo.git"},
@@ -856,6 +862,7 @@ func TestSecurityHardening_ParseSourceAndManifest(t *testing.T) {
 		"http://github.com/acme/repo.git",
 		"file:///tmp/repo",
 		"ext::sh -c id",
+		"ext::sh",
 		"https://skills.sh/acme/repo",
 		"https://skills.sh/acme/repo?x=1",
 		"ssh://skills.sh/acme/repo",
@@ -923,7 +930,12 @@ func TestCanonicalRepoURL(t *testing.T) {
 			t.Parallel()
 
 			if got := gitx.CanonicalRepoURL(in); got != testAcmeSkillsURL {
-				t.Errorf("CanonicalRepoURL(%q) = %q, want %q", in, got, testAcmeSkillsURL)
+				t.Errorf(
+					"CanonicalRepoURL(%q) = %q, want %q",
+					in,
+					got,
+					testAcmeSkillsURL,
+				)
 			}
 		})
 	}
@@ -951,7 +963,12 @@ func TestCanonicalRepoURL(t *testing.T) {
 			t.Parallel()
 
 			if got := gitx.CanonicalRepoURL(tc.in); got != tc.want {
-				t.Errorf("CanonicalRepoURL(%q) = %q, want %q", tc.in, got, tc.want)
+				t.Errorf(
+					"CanonicalRepoURL(%q) = %q, want %q",
+					tc.in,
+					got,
+					tc.want,
+				)
 			}
 		})
 	}
@@ -965,5 +982,97 @@ func TestCanonicalRepoURL_EscapesPercentInPath(t *testing.T) {
 
 	if got != want {
 		t.Errorf("CanonicalRepoURL(double-encoded) = %q, want %q", got, want)
+	}
+}
+
+func TestParseSource_RepoNamedTreeOrBlob(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantURL string
+		wantRef string
+	}{
+		{
+			name:    "GitHub repo named tree with /tree/main",
+			raw:     "https://github.com/acme/tree/tree/main",
+			wantURL: "https://github.com/acme/tree.git",
+			wantRef: "main",
+		},
+		{
+			name:    "GitHub repo named blob with /blob/main/SKILL.md",
+			raw:     "https://github.com/acme/blob/blob/main/SKILL.md",
+			wantURL: "https://github.com/acme/blob.git",
+			wantRef: "main",
+		},
+		{
+			name:    "GitLab repo named tree with /-/tree/main",
+			raw:     "https://gitlab.com/acme/tree/-/tree/main",
+			wantURL: "https://gitlab.com/acme/tree.git",
+			wantRef: "main",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := gitx.ParseSource(
+				tc.raw,
+				"",
+				"",
+				"",
+			)
+			if err != nil {
+				t.Fatalf("ParseSource(%q) error: %v", tc.raw, err)
+			}
+
+			matched := got.RepoURL == tc.wantURL &&
+				got.Ref == tc.wantRef &&
+				got.NeedsDefaultBranchCheck
+			if !matched {
+				t.Errorf("ParseSource(%q) = %+v", tc.raw, got)
+			}
+
+			if canon := gitx.CanonicalRepoURL(tc.raw); canon != tc.wantURL {
+				t.Errorf(
+					"CanonicalRepoURL(%q) = %q, want %q",
+					tc.raw,
+					canon,
+					tc.wantURL,
+				)
+			}
+		})
+	}
+}
+
+func TestCanonicalRepoURL_SingleGitSuffixStrip(t *testing.T) {
+	t.Parallel()
+
+	const doubleGitURL = "https://github.com/acme/repo.git.git"
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: doubleGitURL, want: doubleGitURL},
+		{in: "git@github.com:acme/repo.git.git", want: doubleGitURL},
+		{in: "acme/repo.git.git", want: doubleGitURL},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			t.Parallel()
+
+			if got := gitx.CanonicalRepoURL(tc.in); got != tc.want {
+				t.Errorf(
+					"CanonicalRepoURL(%q) = %q, want %q",
+					tc.in,
+					got,
+					tc.want,
+				)
+			}
+		})
 	}
 }

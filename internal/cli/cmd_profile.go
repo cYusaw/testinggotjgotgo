@@ -650,8 +650,14 @@ func buildProfilePickerItems(
 		badge := ""
 
 		if !req.mode.isAdd {
-			if _, statErr := os.Lstat(filepath.Join(storeDir, name)); errors.Is(statErr, fs.ErrNotExist) {
+			_, statErr := os.Lstat(filepath.Join(storeDir, name))
+			if errors.Is(statErr, fs.ErrNotExist) {
 				badge = "[not installed]"
+			} else if statErr != nil {
+				return nil, &RuntimeError{
+					Message: fmt.Sprintf("stat store skill %q: %v", name, statErr),
+					Err:     statErr,
+				}
 			}
 		}
 

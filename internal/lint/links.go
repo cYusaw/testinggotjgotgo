@@ -237,8 +237,10 @@ func blankFencedCodeBlocks(body string) string {
 		line := strings.TrimSuffix(rawLine, "\r")
 
 		if !inFence {
+			wasInHTMLComment := inHTMLComment
 			inHTMLComment = updateBlockHTMLCommentState(inHTMLComment, line)
-			if inHTMLComment {
+
+			if wasInHTMLComment || inHTMLComment {
 				b.WriteString(line)
 
 				continue
@@ -401,15 +403,52 @@ func htmlCommentEnd(text string, start int) (int, bool) {
 		return afterOpen + 2, true
 	}
 
-	if closeRel := strings.Index(text[afterOpen:], "-->"); closeRel >= 0 {
+	isBlock := isLineStartHTMLComment(text, start)
+
+	searchEnd := len(text)
+	if !isBlock {
+		searchEnd = paragraphEnd(text, afterOpen)
+	}
+
+	if closeRel := strings.Index(text[afterOpen:searchEnd], "-->"); closeRel >= 0 {
 		return afterOpen + closeRel + len("-->"), true
 	}
 
-	if isLineStartHTMLComment(text, start) {
+	if isBlock {
 		return len(text), true
 	}
 
 	return 0, false
+}
+
+// paragraphEnd returns the exclusive byte offset of the end of the paragraph
+// containing offset start (stopping at the first blank line).
+func paragraphEnd(text string, start int) int {
+	pos := start
+	for pos < len(text) {
+		nl := strings.IndexByte(text[pos:], '\n')
+		if nl < 0 {
+			return len(text)
+		}
+
+		nextLineStart := pos + nl + 1
+		nextNL := strings.IndexByte(text[nextLineStart:], '\n')
+
+		var nextLine string
+		if nextNL < 0 {
+			nextLine = text[nextLineStart:]
+		} else {
+			nextLine = text[nextLineStart : nextLineStart+nextNL]
+		}
+
+		if strings.TrimSpace(nextLine) == "" {
+			return nextLineStart
+		}
+
+		pos = nextLineStart
+	}
+
+	return len(text)
 }
 
 // isLineStartHTMLComment reports whether start is preceded on its line by at

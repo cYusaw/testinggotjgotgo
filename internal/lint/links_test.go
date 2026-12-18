@@ -321,6 +321,16 @@ func TestExtractRelativeLinksHTMLCommentEdgeCases(t *testing.T) {
 			body: "<!--\n```\n-->\n[c](missing3.md)\n",
 			want: []markdownLink{{target: "missing3.md", line: 4}},
 		},
+		{
+			name: "fence marker on closing line of block html comment does not open fence",
+			body: "<!--\n``` -->\n[d](missing4.md)\n",
+			want: []markdownLink{{target: "missing4.md", line: 3}},
+		},
+		{
+			name: "mid-line html comment does not match closing delimiter in later paragraph",
+			body: "Use <!-- to start.\n\nSee [e](missing5.md).\n\nUse --> to close.\n",
+			want: []markdownLink{{target: "missing5.md", line: 3}},
+		},
 	}
 
 	for _, tc := range cases {

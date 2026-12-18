@@ -111,3 +111,39 @@ func TestCheckBrokenLinksPercentAndBackslashEscapes(t *testing.T) {
 		t.Errorf("finding[0] = %+v, want broken-link at line 7", findings[0])
 	}
 }
+
+func TestExtractRelativeLinksAdvancedCommonMark(t *testing.T) {
+	t.Parallel()
+
+	body := "" +
+		"Query: [guide](references/guide.md?plain=1#sec) and [self](?q=1).\n" +
+		"Schemes: [tel](tel:+15551234567) [ftp](ftp://example.com/a) [cdn](//example.com/lib.js).\n" +
+		"Ref: [guide][g].\n" +
+		"\n" +
+		"[g]: references/missing-ref.md\n" +
+		"Escaped tick: \\` and [after-tick](references/after-tick.md) and `code`\n" +
+		"Multiline code: `start\n" +
+		"[inside-multiline](references/ignored.md)` end\n" +
+		"Double backslash: \\\\[real](references/real.md)\n" +
+		"Paren in title: [a](references/title-paren.md \"smile (\") and [b](references/exists.md \"1) see [fake](missing.md)\")\n"
+
+	got := extractRelativeLinks(body, 5)
+	want := []markdownLink{
+		{target: "references/guide.md", line: 5},
+		{target: "references/missing-ref.md", line: 9},
+		{target: "references/after-tick.md", line: 10},
+		{target: "references/real.md", line: 13},
+		{target: "references/title-paren.md", line: 14},
+		{target: "references/exists.md", line: 14},
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("got %d links (%+v), want %d (%+v)", len(got), got, len(want), want)
+	}
+
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("link[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

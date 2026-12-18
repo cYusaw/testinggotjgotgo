@@ -142,20 +142,61 @@ func verifyPercentDecodedLink(skillName string, root *os.Root, link markdownLink
 	return Finding{}, false
 }
 
-// extractRelativeLinks scans Markdown body text line by line, skipping fenced
-// code blocks (``` or ~~~) and inline code spans, and returns all relative
-// link targets with their 1-indexed line numbers.
+// extractRelativeLinks scans Markdown body text, skipping fenced code blocks
+// (``` or ~~~) and inline code spans (including multi-line code spans), and
+// returns all relative inline and reference-definition link targets with their
+// 1-indexed line numbers.
 func extractRelativeLinks(body string, startLine int) []markdownLink {
+	unfenced := blankFencedCodeBlocks(body)
+	cleaned := stripInlineCodeSpans(unfenced)
+
+	var links []markdownLink
+
+	lineNum := startLine
+
+	for line := range strings.SplitSeq(cleaned, "\n") {
+		if dest, ok := parseLinkRefDef(line); ok {
+			if target, relOK := normalizeRelativeTarget(dest); relOK {
+				links = append(links, markdownLink{target: target, line: lineNum})
+			}
+
+			lineNum++
+
+			continue
+		}
+
+		for _, dest := range parseLineLinkDestinations(line) {
+			if target, ok := normalizeRelativeTarget(dest); ok {
+				links = append(links, markdownLink{target: target, line: lineNum})
+			}
+		}
+
+		lineNum++
+	}
+
+	return links
+}
+
+// blankFencedCodeBlocks replaces fenced code blocks and their delimiter lines
+// with empty lines while preserving exact newline counts for line numbering.
+func blankFencedCodeBlocks(body string) string {
 	var (
-		links     []markdownLink
+		b         strings.Builder
 		inFence   bool
 		fenceChar byte
 		fenceLen  int
 	)
 
-	lineNum := startLine
+	b.Grow(len(body))
+
+	first := true
 
 	for rawLine := range strings.SplitSeq(body, "\n") {
+		if !first {
+			b.WriteByte('\n')
+		}
+
+		first = false
 		line := strings.TrimSuffix(rawLine, "\r")
 
 		if ch, count, ok := detectFenceMarker(line, !inFence); ok {
@@ -163,7 +204,6 @@ func extractRelativeLinks(body string, startLine int) []markdownLink {
 				inFence = true
 				fenceChar = ch
 				fenceLen = count
-				lineNum++
 
 				continue
 			}
@@ -172,28 +212,17 @@ func extractRelativeLinks(body string, startLine int) []markdownLink {
 				inFence = false
 				fenceChar = 0
 				fenceLen = 0
-				lineNum++
 
 				continue
 			}
 		}
 
 		if !inFence {
-			cleaned := stripInlineCodeSpans(line)
-			for _, dest := range parseLineLinkDestinations(cleaned) {
-				if target, ok := normalizeRelativeTarget(dest); ok {
-					links = append(links, markdownLink{
-						target: target,
-						line:   lineNum,
-					})
-				}
-			}
+			b.WriteString(line)
 		}
-
-		lineNum++
 	}
 
-	return links
+	return b.String()
 }
 
 // detectFenceMarker checks whether line starts with up to 3 leading spaces
@@ -236,44 +265,56 @@ func isClosingFence(line string, ch byte, count int) bool {
 	return strings.TrimSpace(rest) == "" && strings.Repeat(string(ch), count) == trimmed[:count]
 }
 
-// stripInlineCodeSpans replaces CommonMark inline backtick code spans with
-// spaces so link syntax inside inline code is ignored.
-func stripInlineCodeSpans(line string) string {
-	if !strings.ContainsRune(line, '`') {
-		return line
+// stripInlineCodeSpans replaces CommonMark inline backtick code spans
+// (including spans crossing lines) with spaces while preserving newlines so
+// line numbers stay exact. Backslash-escaped backticks are left literal.
+func stripInlineCodeSpans(text string) string {
+	if !strings.ContainsRune(text, '`') {
+		return text
 	}
 
 	var b strings.Builder
-	b.Grow(len(line))
+	b.Grow(len(text))
 
 	i := 0
-	for i < len(line) {
-		if line[i] != '`' {
-			b.WriteByte(line[i])
+	for i < len(text) {
+		if text[i] != '`' || isBackslashEscaped(text, i) {
+			b.WriteByte(text[i])
 			i++
 
 			continue
 		}
 
 		ticks := 0
-		for i+ticks < len(line) && line[i+ticks] == '`' {
+		for i+ticks < len(text) && text[i+ticks] == '`' {
 			ticks++
 		}
 
-		closePos := findClosingBackticks(line, i+ticks, ticks)
+		closePos := findClosingBackticks(text, i+ticks, ticks)
 		if closePos < 0 {
-			b.WriteString(line[i : i+ticks])
+			b.WriteString(text[i : i+ticks])
 			i += ticks
 
 			continue
 		}
 
-		b.WriteByte(' ')
-
+		writeBlankPreservingNewlines(&b, text[i:closePos+ticks])
 		i = closePos + ticks
 	}
 
 	return b.String()
+}
+
+// writeBlankPreservingNewlines writes spaces for a stripped span while keeping
+// every newline byte so downstream line numbering remains exact.
+func writeBlankPreservingNewlines(b *strings.Builder, span string) {
+	b.WriteByte(' ')
+
+	for i := range len(span) {
+		if span[i] == '\n' {
+			b.WriteByte('\n')
+		}
+	}
 }
 
 // findClosingBackticks finds the index of an exact run of count backticks in s
@@ -302,6 +343,50 @@ func findClosingBackticks(s string, from, count int) int {
 	return -1
 }
 
+// isBackslashEscaped reports whether the byte at pos in s is preceded by an
+// odd number of consecutive backslashes.
+func isBackslashEscaped(s string, pos int) bool {
+	count := 0
+	for i := pos - 1; i >= 0 && s[i] == '\\'; i-- {
+		count++
+	}
+
+	return count%2 == 1
+}
+
+// parseLinkRefDef extracts the destination from a CommonMark link reference
+// definition line ("[label]: destination [title]").
+func parseLinkRefDef(line string) (string, bool) {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 || !strings.HasPrefix(trimmed, "[") {
+		return "", false
+	}
+
+	closeBracket := findMatchingCloseBracket(trimmed, 0)
+	if closeBracket <= 1 || closeBracket+1 >= len(trimmed) || trimmed[closeBracket+1] != ':' {
+		return "", false
+	}
+
+	rest := strings.TrimLeft(trimmed[closeBracket+2:], " \t")
+	if rest == "" {
+		return "", false
+	}
+
+	if rest[0] == '<' {
+		closeAngle := findUnescapedByte(rest, 1, '>')
+		if closeAngle < 0 {
+			return "", false
+		}
+
+		return unescapeCommonMarkDest(strings.TrimSpace(rest[1:closeAngle])), true
+	}
+
+	dest, _, _ := strings.Cut(rest, " ")
+	dest, _, _ = strings.Cut(dest, "\t")
+
+	return unescapeCommonMarkDest(dest), dest != ""
+}
+
 // parseLineLinkDestinations extracts raw destinations from Markdown links
 // "[label](dest)" (including images "![alt](dest)") on a single line.
 func parseLineLinkDestinations(line string) []string {
@@ -315,7 +400,7 @@ func parseLineLinkDestinations(line string) []string {
 		}
 
 		pos := i + openBracket
-		if pos > 0 && line[pos-1] == '\\' {
+		if isBackslashEscaped(line, pos) {
 			i = pos + 1
 
 			continue
@@ -406,24 +491,44 @@ func parseParenDestination(s string, start int) (string, int, bool) {
 	return unescapeCommonMarkDest(dest), end, true
 }
 
-// parseAngleDestination parses a "<destination>" inside "(...)".
+// parseAngleDestination parses a "<destination>" inside "(...)", skipping any
+// optional quoted title before the closing ')'.
 func parseAngleDestination(s string, angleStart int) (string, int, bool) {
-	closeAngle := strings.IndexByte(s[angleStart+1:], '>')
+	closeAngle := findUnescapedByte(s, angleStart+1, '>')
 	if closeAngle < 0 {
 		return "", 0, false
 	}
 
-	dest := s[angleStart+1 : angleStart+1+closeAngle]
+	dest := s[angleStart+1 : closeAngle]
 
-	closeParen := strings.IndexByte(s[angleStart+2+closeAngle:], ')')
-	if closeParen < 0 {
+	endParen, ok := scanBalancedParenEnd(s, closeAngle+1)
+	if !ok {
 		return "", 0, false
 	}
 
-	return unescapeCommonMarkDest(strings.TrimSpace(dest)), angleStart + 2 + closeAngle + closeParen, true
+	return unescapeCommonMarkDest(strings.TrimSpace(dest)), endParen, true
 }
 
-// scanBalancedParenEnd scans from start until the matching ')' at paren depth 0.
+// findUnescapedByte returns the index of the first unescaped target byte in s
+// starting at from, or -1 if none is found.
+func findUnescapedByte(s string, from int, target byte) int {
+	for i := from; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+
+			continue
+		}
+
+		if s[i] == target {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// scanBalancedParenEnd scans from start until the matching ')' at paren depth 0,
+// ignoring parentheses inside quoted link titles ("..." or '...').
 func scanBalancedParenEnd(s string, start int) (int, bool) {
 	depth := 1
 	end := start
@@ -431,6 +536,12 @@ func scanBalancedParenEnd(s string, start int) (int, bool) {
 	for end < len(s) && depth > 0 {
 		if s[end] == '\\' && end+1 < len(s) {
 			end += 2
+
+			continue
+		}
+
+		if nextEnd, skipped := skipQuotedTitle(s, start, end); skipped {
+			end = nextEnd
 
 			continue
 		}
@@ -450,27 +561,73 @@ func scanBalancedParenEnd(s string, start int) (int, bool) {
 	return end, depth == 0
 }
 
-// normalizeRelativeTarget filters out external URLs and pure #anchors, and
-// strips any #anchor fragment from relative link destinations.
+// normalizeRelativeTarget filters out external URLs, protocol-relative URLs,
+// and pure #anchor / ?query targets, and strips any #fragment or ?query suffix
+// from relative link destinations.
 func normalizeRelativeTarget(dest string) (string, bool) {
 	trimmed := strings.TrimSpace(dest)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
 		return "", false
 	}
 
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "http://") ||
-		strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "mailto:") {
+	if hasURIScheme(trimmed) {
 		return "", false
 	}
 
 	target, _, _ := strings.Cut(trimmed, "#")
+	target, _, _ = strings.Cut(target, "?")
+
 	if target == "" {
 		return "", false
 	}
 
 	return target, true
+}
+
+// skipQuotedTitle skips a quoted link title ("..." or '...') preceded by
+// whitespace inside a "(...)" destination so inner parentheses are ignored.
+func skipQuotedTitle(s string, start, pos int) (int, bool) {
+	if pos <= start || (s[pos] != '"' && s[pos] != '\'') {
+		return pos, false
+	}
+
+	if s[pos-1] != ' ' && s[pos-1] != '\t' {
+		return pos, false
+	}
+
+	closeQuote := findUnescapedByte(s, pos+1, s[pos])
+	if closeQuote < 0 {
+		return pos, false
+	}
+
+	return closeQuote + 1, true
+}
+
+// hasURIScheme reports whether s begins with an RFC 3986 URI scheme of length
+// >= 2 followed by ':' (for example "https:", "mailto:", "tel:", or "ftp:").
+func hasURIScheme(s string) bool {
+	colon := strings.IndexByte(s, ':')
+	if colon < 2 || !isASCIIAlpha(s[0]) {
+		return false
+	}
+
+	for i := 1; i < colon; i++ {
+		if !isURISchemeChar(s[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isASCIIAlpha reports whether c is an ASCII letter.
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// isURISchemeChar reports whether c is valid after the first byte of an RFC 3986 scheme.
+func isURISchemeChar(c byte) bool {
+	return isASCIIAlpha(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
 }
 
 // unescapeCommonMarkDest removes CommonMark backslash escapes before ASCII

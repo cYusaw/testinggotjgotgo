@@ -479,15 +479,15 @@ func applyScriptFixes(
 		return nil, fmt.Errorf("reload lockfile: %w", err)
 	}
 
-	fixed, rehashSkills, err := chmodEligibleTargets(storeDir, lockFile, targets)
-	if err != nil {
-		return nil, err
+	fixed, rehashSkills, chmodErr := chmodEligibleTargets(storeDir, lockFile, targets)
+	if len(rehashSkills) > 0 {
+		if refreshErr := refreshLockHashes(lockFilePath, storeDir, lockFile, rehashSkills, nowFn); refreshErr != nil {
+			return nil, errors.Join(chmodErr, refreshErr)
+		}
 	}
 
-	if len(rehashSkills) > 0 {
-		if err := refreshLockHashes(lockFilePath, storeDir, lockFile, rehashSkills, nowFn); err != nil {
-			return nil, err
-		}
+	if chmodErr != nil {
+		return nil, chmodErr
 	}
 
 	return fixed, nil
@@ -510,18 +510,18 @@ func chmodEligibleTargets(
 		}
 
 		if !isSafeStoreEntryName(target.skillName) {
-			return nil, nil, fmt.Errorf("invalid skill name %q: %w", target.skillName, fsx.ErrPathEscape)
+			return fixed, rehashSkills, fmt.Errorf("invalid skill name %q: %w", target.skillName, fsx.ErrPathEscape)
 		}
 
 		skillDir := filepath.Join(storeDir, target.skillName)
 		if linfo, lerr := os.Lstat(skillDir); lerr != nil {
-			return nil, nil, fmt.Errorf("lstat skill %q: %w", target.skillName, lerr)
+			return fixed, rehashSkills, fmt.Errorf("lstat skill %q: %w", target.skillName, lerr)
 		} else if linfo.Mode()&os.ModeSymlink != 0 {
-			return nil, nil, fmt.Errorf("refusing to chmod symlinked skill %q: %w", target.skillName, fsx.ErrPathEscape)
+			return fixed, rehashSkills, fmt.Errorf("refusing to chmod symlinked skill %q: %w", target.skillName, fsx.ErrPathEscape)
 		}
 
 		if err := chmodScriptContained(skillDir, target.relPath); err != nil {
-			return nil, nil, fmt.Errorf("chmod %s in %q: %w", target.relPath, target.skillName, err)
+			return fixed, rehashSkills, fmt.Errorf("chmod %s in %q: %w", target.relPath, target.skillName, err)
 		}
 
 		fixed[fixKey{skill: target.skillName, file: target.relPath}] = true

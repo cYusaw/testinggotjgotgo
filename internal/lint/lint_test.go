@@ -15,6 +15,8 @@ import (
 
 const testSkillAlpha = "alpha-skill"
 
+const testOSWindows = "windows"
+
 func setupTestHome(t *testing.T) (string, string) {
 	t.Helper()
 
@@ -220,7 +222,7 @@ func setupScriptSkillFixture(t *testing.T, storeDir, name string) (string, strin
 func TestLintScriptFixAndDryRun(t *testing.T) {
 	t.Parallel()
 
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == testOSWindows {
 		t.Skip("script-not-executable is skipped on Windows")
 	}
 
@@ -441,7 +443,7 @@ func TestLintRunBrokenLinkEdgeCases(t *testing.T) {
 func TestLintUntrackedScriptHint(t *testing.T) {
 	t.Parallel()
 
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == testOSWindows {
 		t.Skip("script-not-executable is skipped on Windows")
 	}
 
@@ -540,7 +542,7 @@ func TestLintRejectsPathTraversalSkillName(t *testing.T) {
 func TestLintSkipsEscapingTopLevelScriptsSymlink(t *testing.T) {
 	t.Parallel()
 
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == testOSWindows {
 		t.Skip("script-not-executable is skipped on Windows")
 	}
 
@@ -566,5 +568,70 @@ func TestLintSkipsEscapingTopLevelScriptsSymlink(t *testing.T) {
 
 	if len(res.Findings) != 0 {
 		t.Errorf("expected 0 findings, got %+v", res.Findings)
+	}
+}
+
+func TestLintFixPartialFailureRefreshesChmoddedSkillHash(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == testOSWindows {
+		t.Skip("script-not-executable is skipped on Windows")
+	}
+
+	homeDir, storeDir := setupTestHome(t)
+	setupScriptSkillFixture(t, storeDir, "aaa-good")
+
+	// Second skill is a symlinked directory (refused during --fix chmod).
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(outside, "scripts"), 0o750); err != nil {
+		t.Fatalf("mkdir outside scripts: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(outside, "SKILL.md"), []byte(skill.RenderScaffold("zzz-sym", "Symlinked skill.")), 0o600); err != nil {
+		t.Fatalf("write outside SKILL.md: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(outside, "scripts", "run.sh"), []byte("#!/usr/bin/env bash\necho hi\n"), 0o600); err != nil {
+		t.Fatalf("write outside script: %v", err)
+	}
+
+	if err := os.Symlink(outside, filepath.Join(storeDir, "zzz-sym")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	oldHash, err := fsx.HashSkillDir(filepath.Join(storeDir, "aaa-good"))
+	if err != nil {
+		t.Fatalf("HashSkillDir(old): %v", err)
+	}
+
+	lf := schema.NewLockFile()
+	lf.Skills["aaa-good"] = schema.LockEntry{Kind: schema.KindAuthored, ContentHash: oldHash}
+	lf.Skills["zzz-sym"] = schema.LockEntry{Kind: schema.KindAuthored}
+
+	lockPath := filepath.Join(homeDir, "lock.json")
+	if err := schema.SaveLockFile(lockPath, lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
+	if _, err := Run(t.Context(), Options{
+		HomeDir: homeDir,
+		Skills:  []string{"aaa-good", "zzz-sym"},
+		Fix:     true,
+	}); !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("Run(--fix) err = %v, want fsx.ErrPathEscape", err)
+	}
+
+	reloaded, err := schema.LoadLockFile(lockPath)
+	if err != nil {
+		t.Fatalf("LoadLockFile: %v", err)
+	}
+
+	newHash, err := fsx.HashSkillDir(filepath.Join(storeDir, "aaa-good"))
+	if err != nil {
+		t.Fatalf("HashSkillDir(new): %v", err)
+	}
+
+	if reloaded.Skills["aaa-good"].ContentHash != newHash {
+		t.Errorf("aaa-good contentHash stale after partial --fix error: got %q, want %q", reloaded.Skills["aaa-good"].ContentHash, newHash)
 	}
 }

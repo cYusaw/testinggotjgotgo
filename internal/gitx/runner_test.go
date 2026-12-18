@@ -52,6 +52,57 @@ func TestGitTimeout(t *testing.T) {
 	}
 }
 
+func TestRunGit_ActualTimeout(t *testing.T) {
+	fakeBinDir := t.TempDir()
+	fakeGit := filepath.Join(fakeBinDir, "git")
+	script := "#!/bin/sh\nsleep 5\n"
+
+	//nolint:gosec // executable test stub inside t.TempDir()
+	if err := os.WriteFile(fakeGit, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake git: %v", err)
+	}
+
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv(gitx.EnvGitTimeout, "150ms")
+
+	_, _, err := gitx.Fetch(
+		t.Context(),
+		t.TempDir(),
+		"",
+		filepath.Join(t.TempDir(), "out"),
+	)
+	if !errors.Is(err, gitx.ErrGitFailed) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Fetch timeout err = %v, want ErrGitFailed wrapping context.DeadlineExceeded", err)
+	}
+}
+
+func TestRunGit_IsolatesGitDirEnv(t *testing.T) {
+	otherRepo := createTestWorkingRepo(t)
+	targetRepo := createTestWorkingRepo(t)
+
+	t.Setenv("GIT_DIR", filepath.Join(otherRepo, ".git"))
+	t.Setenv("GIT_WORK_TREE", otherRepo)
+
+	root, ok := gitx.RepoRoot(t.Context(), targetRepo)
+	if !ok || evalClean(t, root) != evalClean(t, targetRepo) {
+		t.Fatalf("RepoRoot with inherited GIT_DIR = (%q, %v), want (%q, true)", root, ok, targetRepo)
+	}
+
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), targetRepo)
+	wantExclude := filepath.Join(evalClean(t, targetRepo), ".git", "info", "exclude")
+
+	if err != nil || !inGit || isLinked || evalClean(t, excludePath) != wantExclude {
+		t.Fatalf(
+			"ExcludeInfo with inherited GIT_DIR = (%q, linked=%v, inGit=%v, err=%v), want %q",
+			excludePath,
+			isLinked,
+			inGit,
+			err,
+			wantExclude,
+		)
+	}
+}
+
 func TestDefaultBranch(t *testing.T) {
 	t.Parallel()
 
@@ -257,6 +308,23 @@ func TestFetch_CommitSHA(t *testing.T) {
 	})
 }
 
+func TestFetch_AllowsCompressedIPv6URLValidation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, _, err := gitx.Fetch(
+		ctx,
+		"https://[::1]/team/repo.git",
+		"",
+		filepath.Join(t.TempDir(), "ipv6"),
+	)
+	if errors.Is(err, gitx.ErrInvalidSource) {
+		t.Fatalf("Fetch(compressed IPv6 URL) should not fail validation with ErrInvalidSource, got: %v", err)
+	}
+}
+
 func TestFetch_RejectsUnsafeArguments(t *testing.T) {
 	t.Parallel()
 
@@ -271,6 +339,7 @@ func TestFetch_RejectsUnsafeArguments(t *testing.T) {
 		{name: "leading hyphen repo", repo: "--upload-pack=id", dest: t.TempDir()},
 		{name: "ext transport", repo: "ext::sh -c id", dest: t.TempDir()},
 		{name: "arbitrary remote helper", repo: "fd::17/foo", dest: t.TempDir()},
+		{name: "skills.sh host blocked", repo: "https://skills.sh/acme/repo", dest: t.TempDir()},
 		{name: "git+ssh scheme bypass", repo: "git+ssh://-oProxyCommand=id/acme/repo", dest: t.TempDir()},
 		{name: "ssh+git scheme bypass", repo: "ssh+git://-oProxyCommand=id/acme/repo", dest: t.TempDir()},
 		{name: "http scheme", repo: "http://github.com/acme/repo.git", dest: t.TempDir()},
@@ -443,6 +512,8 @@ func TestMissingGitFallbacks(t *testing.T) {
 	)
 
 	subWorkDir := createSubmoduleUnderWorktreesParent(t)
+	danglingDir := createDanglingGitDirFixture(t)
+	brokenSymlinkDir := createBrokenDotGitSymlinkFixture(t, workDir)
 
 	// Hide git from PATH to exercise missing-git fallbacks.
 	t.Setenv("PATH", "")
@@ -452,8 +523,18 @@ func TestMissingGitFallbacks(t *testing.T) {
 		t.Errorf("RepoRoot fallback = (%q, %v), want (%q, true)", root, ok, workDir)
 	}
 
+	if _, found := gitx.RepoRoot(t.Context(), filepath.Join(workDir, "nonexistent")); found {
+		t.Errorf("RepoRoot fallback should return false for non-existent dir")
+	}
+
+	if _, found := gitx.RepoRoot(t.Context(), brokenSymlinkDir); found {
+		t.Errorf("RepoRoot fallback should stop on broken .git symlink")
+	}
+
 	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), wtDir)
-	if err != nil || !inGit || !isLinked {
+	wtOK := err == nil && inGit && isLinked
+
+	if !wtOK {
 		t.Fatalf("ExcludeInfo worktree fallback = (inGit=%v, isLinked=%v, err=%v)", inGit, isLinked, err)
 	}
 
@@ -463,19 +544,33 @@ func TestMissingGitFallbacks(t *testing.T) {
 	}
 
 	_, subLinked, subInGit, err := gitx.ExcludeInfo(t.Context(), subWorkDir)
-	if err != nil || !subInGit || subLinked {
+	subOK := err == nil && subInGit && !subLinked
+
+	if !subOK {
 		t.Errorf("submodule fallback = (inGit=%v, isLinked=%v, err=%v), want (true, false, nil)", subInGit, subLinked, err)
 	}
 
-	relPaths := []string{".agents/skills/tracked", ".agents/skills/untracked"}
+	if _, _, _, err := gitx.ExcludeInfo(t.Context(), danglingDir); err == nil {
+		t.Errorf("ExcludeInfo fallback should reject dangling gitdir pointer")
+	}
+}
+
+func TestMissingGitFallbacks_TrackedPaths(t *testing.T) {
+	workDir := createTestWorkingRepo(t)
+
+	// Hide git from PATH to exercise missing-git fallback.
+	t.Setenv("PATH", "")
+
+	relPaths := []string{".agents/skills/tracked", ".agents/skills/tracked", ".agents/skills/untracked"}
 
 	tracked, err := gitx.TrackedPaths(t.Context(), workDir, relPaths)
 	if err != nil {
 		t.Fatalf("TrackedPaths fallback error: %v", err)
 	}
 
-	if !slices.Equal(tracked, relPaths) {
-		t.Errorf("TrackedPaths fallback = %v, want conservative %v", tracked, relPaths)
+	wantDedup := []string{".agents/skills/tracked", ".agents/skills/untracked"}
+	if !slices.Equal(tracked, wantDedup) {
+		t.Errorf("TrackedPaths fallback = %v, want deduplicated %v", tracked, wantDedup)
 	}
 }
 
@@ -483,9 +578,18 @@ func TestTrackedPaths(t *testing.T) {
 	t.Parallel()
 
 	workDir := createTestWorkingRepo(t)
-
-	trackedDir := filepath.Join(workDir, ".agents", "skills", "tracked-skill")
-	untrackedDir := filepath.Join(workDir, ".agents", "skills", "untracked-skill")
+	trackedDir := filepath.Join(
+		workDir,
+		".agents",
+		"skills",
+		"tracked-skill",
+	)
+	untrackedDir := filepath.Join(
+		workDir,
+		".agents",
+		"skills",
+		"untracked-skill",
+	)
 
 	if err := os.MkdirAll(trackedDir, 0o750); err != nil {
 		t.Fatalf("mkdir tracked: %v", err)
@@ -544,11 +648,62 @@ func TestTrackedPaths(t *testing.T) {
 	}
 }
 
+func TestTrackedPaths_RejectsUnsafePaths(t *testing.T) {
+	t.Parallel()
+
+	workDir := createTestWorkingRepo(t)
+
+	for _, bad := range []string{"", "-bad", "../outside", filepath.Join(workDir, "abs")} {
+		t.Run("reject_"+bad, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := gitx.TrackedPaths(t.Context(), workDir, []string{bad})
+			if !errors.Is(err, gitx.ErrInvalidSource) {
+				t.Errorf("TrackedPaths(%q) err = %v, want ErrInvalidSource", bad, err)
+			}
+		})
+	}
+}
+
 type testRepoCommits struct {
 	firstCommit   string
 	mainTip       string
 	featureTip    string
 	tagOnlyCommit string
+}
+
+func commitTestFile(
+	t *testing.T,
+	workDir string,
+	filename string,
+	content string,
+) string {
+	t.Helper()
+
+	if err := os.WriteFile(filepath.Join(workDir, filename), []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", filename, err)
+	}
+
+	runTestGit(
+		t,
+		workDir,
+		"add",
+		filename,
+	)
+	runTestGit(
+		t,
+		workDir,
+		"commit",
+		"-m",
+		"commit "+filename,
+	)
+
+	return strings.TrimSpace(runTestGit(
+		t,
+		workDir,
+		"rev-parse",
+		"HEAD",
+	))
 }
 
 func createTestBareRepo(t *testing.T, defaultBranch string) (string, testRepoCommits) {
@@ -576,53 +731,84 @@ func createTestBareRepo(t *testing.T, defaultBranch string) (string, testRepoCom
 	)
 	configureTestGitUser(t, workDir)
 
-	if err := os.WriteFile(filepath.Join(workDir, "version.txt"), []byte("v1\n"), 0o600); err != nil {
-		t.Fatalf("write v1: %v", err)
-	}
+	firstSHA := commitTestFile(
+		t,
+		workDir,
+		"version.txt",
+		"v1\n",
+	)
+	runTestGit(
+		t,
+		workDir,
+		"tag",
+		testTagV100,
+	)
 
-	runTestGit(t, workDir, "add", "version.txt")
-	runTestGit(t, workDir, "commit", "-m", "first commit")
-	runTestGit(t, workDir, "tag", testTagV100)
+	mainTip := commitTestFile(
+		t,
+		workDir,
+		"version.txt",
+		"v2\n",
+	)
 
-	firstSHA := strings.TrimSpace(runTestGit(t, workDir, "rev-parse", "HEAD"))
+	runTestGit(
+		t,
+		workDir,
+		"checkout",
+		"-b",
+		"feature",
+	)
 
-	if err := os.WriteFile(filepath.Join(workDir, "version.txt"), []byte("v2\n"), 0o600); err != nil {
-		t.Fatalf("write v2: %v", err)
-	}
-
-	runTestGit(t, workDir, "add", "version.txt")
-	runTestGit(t, workDir, "commit", "-m", "second commit")
-
-	mainTip := strings.TrimSpace(runTestGit(t, workDir, "rev-parse", "HEAD"))
-
-	runTestGit(t, workDir, "checkout", "-b", "feature")
-
-	if err := os.WriteFile(filepath.Join(workDir, "feature.txt"), []byte("feat\n"), 0o600); err != nil {
-		t.Fatalf("write feature: %v", err)
-	}
-
-	runTestGit(t, workDir, "add", "feature.txt")
-	runTestGit(t, workDir, "commit", "-m", "feature commit")
-
-	featureTip := strings.TrimSpace(runTestGit(t, workDir, "rev-parse", "HEAD"))
+	featureTip := commitTestFile(
+		t,
+		workDir,
+		"feature.txt",
+		"feat\n",
+	)
 
 	// Create a commit reachable only from a tag (branch deleted before push).
-	runTestGit(t, workDir, "checkout", "-b", "ephemeral-tag-branch")
+	runTestGit(
+		t,
+		workDir,
+		"checkout",
+		"-b",
+		"ephemeral-tag-branch",
+	)
 
-	if err := os.WriteFile(filepath.Join(workDir, "tagonly.txt"), []byte("tag-only\n"), 0o600); err != nil {
-		t.Fatalf("write tagonly: %v", err)
-	}
+	tagOnlySHA := commitTestFile(
+		t,
+		workDir,
+		"tagonly.txt",
+		"tag-only\n",
+	)
+	runTestGit(
+		t,
+		workDir,
+		"tag",
+		"v-tag-only",
+	)
 
-	runTestGit(t, workDir, "add", "tagonly.txt")
-	runTestGit(t, workDir, "commit", "-m", "tag-only commit")
-	runTestGit(t, workDir, "tag", "v-tag-only")
-
-	tagOnlySHA := strings.TrimSpace(runTestGit(t, workDir, "rev-parse", "HEAD"))
-
-	runTestGit(t, workDir, "checkout", defaultBranch)
-	runTestGit(t, workDir, "branch", "-D", "ephemeral-tag-branch")
-
-	runTestGit(t, workDir, "remote", "add", "origin", bareDir)
+	runTestGit(
+		t,
+		workDir,
+		"checkout",
+		defaultBranch,
+	)
+	runTestGit(
+		t,
+		workDir,
+		"branch",
+		"-D",
+		"ephemeral-tag-branch",
+	)
+	runTestGit(
+		t,
+		workDir,
+		"remote",
+		"add",
+		"origin",
+		bareDir,
+	)
 	runTestGit(
 		t,
 		workDir,
@@ -659,8 +845,19 @@ func createTestWorkingRepo(t *testing.T) string {
 		t.Fatalf("write README: %v", err)
 	}
 
-	runTestGit(t, workDir, "add", "README.md")
-	runTestGit(t, workDir, "commit", "-m", "initial commit")
+	runTestGit(
+		t,
+		workDir,
+		"add",
+		"README.md",
+	)
+	runTestGit(
+		t,
+		workDir,
+		"commit",
+		"-m",
+		"initial commit",
+	)
 
 	return workDir
 }
@@ -668,8 +865,20 @@ func createTestWorkingRepo(t *testing.T) string {
 func configureTestGitUser(t *testing.T, dir string) {
 	t.Helper()
 
-	runTestGit(t, dir, "config", "user.name", "Test User")
-	runTestGit(t, dir, "config", "user.email", "test@example.com")
+	runTestGit(
+		t,
+		dir,
+		"config",
+		"user.name",
+		"Test User",
+	)
+	runTestGit(
+		t,
+		dir,
+		"config",
+		"user.email",
+		"test@example.com",
+	)
 }
 
 func runTestGit(t *testing.T, dir string, args ...string) string {
@@ -703,7 +912,12 @@ func createSubmoduleUnderWorktreesParent(t *testing.T) string {
 	t.Helper()
 
 	subParent := filepath.Join(t.TempDir(), "worktrees", "repo")
-	subGitDir := filepath.Join(subParent, ".git", "modules", "sub")
+	subGitDir := filepath.Join(
+		subParent,
+		".git",
+		"modules",
+		"sub",
+	)
 	subWorkDir := filepath.Join(subParent, "sub")
 
 	if err := os.MkdirAll(subGitDir, 0o750); err != nil {
@@ -725,19 +939,32 @@ func createSubmoduleUnderWorktreesParent(t *testing.T) string {
 	return subWorkDir
 }
 
-func TestFetch_AllowsCompressedIPv6URLValidation(t *testing.T) {
-	t.Parallel()
+func createDanglingGitDirFixture(t *testing.T) string {
+	t.Helper()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	_, _, err := gitx.Fetch(
-		ctx,
-		"https://[::1]/team/repo.git",
-		"",
-		filepath.Join(t.TempDir(), "ipv6"),
-	)
-	if errors.Is(err, gitx.ErrInvalidSource) {
-		t.Fatalf("Fetch(compressed IPv6 URL) should not fail validation with ErrInvalidSource, got: %v", err)
+	dir := t.TempDir()
+	if err := os.WriteFile(
+		filepath.Join(dir, ".git"),
+		[]byte("gitdir: ./missing-gitdir\n"),
+		0o600,
+	); err != nil {
+		t.Fatalf("write dangling .git: %v", err)
 	}
+
+	return dir
+}
+
+func createBrokenDotGitSymlinkFixture(t *testing.T, parentRepo string) string {
+	t.Helper()
+
+	dir := filepath.Join(parentRepo, "broken-link-child")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir broken-link-child: %v", err)
+	}
+
+	if err := os.Symlink(filepath.Join(dir, "does-not-exist"), filepath.Join(dir, ".git")); err != nil {
+		t.Fatalf("symlink broken .git: %v", err)
+	}
+
+	return dir
 }

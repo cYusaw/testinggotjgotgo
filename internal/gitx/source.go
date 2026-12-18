@@ -52,6 +52,7 @@ type ParsedSource struct {
 // webURLParts holds the split components of a GitHub or GitLab web URL.
 type webURLParts struct {
 	raw      string
+	host     string
 	hostPort string
 	repoPath string
 	marker   string
@@ -103,7 +104,8 @@ func ParseSource(raw, flagRef, flagSubpath, cwd string) (ParsedSource, error) {
 
 // ValidateManifestSource enforces the remote transport allowlist for project
 // manifest (ars.json) sources: only https://, ssh://, git@host:path, or GitHub
-// shorthand are allowed; http://, file://, ext::, and local paths are rejected.
+// shorthand are allowed; http://, file://, ext::, skills.sh URLs, and local
+// paths are rejected.
 func ValidateManifestSource(spec string) error {
 	if spec == "" || strings.HasPrefix(spec, "-") {
 		return newSourceError(fmt.Sprintf("invalid manifest source %q", spec), "")
@@ -148,8 +150,8 @@ func ValidateManifestSource(spec string) error {
 	}
 }
 
-// validateManifestURL validates an https:// or ssh:// manifest source,
-// enforcing skills.sh rules whenever the host is skills.sh or www.skills.sh.
+// validateManifestURL validates an https:// or ssh:// manifest source and
+// rejects skills.sh hosts so manifest syncs never contact skills.sh.
 func validateManifestURL(spec string) error {
 	u, err := url.Parse(spec)
 	if err != nil {
@@ -157,14 +159,10 @@ func validateManifestURL(spec string) error {
 	}
 
 	if isSkillsShHost(u.Hostname()) {
-		_, err := parseSkillsShURL(
-			spec,
-			u,
-			"",
-			"",
+		return newSourceError(
+			fmt.Sprintf("skills.sh URL is not allowed in ars.json: %q", spec),
+			"use the canonical https://github.com/<owner>/<repo>.git URL in ars.json",
 		)
-
-		return err
 	}
 
 	return validateRemoteURL(spec, false)
@@ -373,9 +371,7 @@ func isGuardedHost(host string) bool {
 // a trailing @ref into --ref <ref> so the suggested invocation is valid.
 func buildSchemelessSuggestion(raw string) string {
 	base, ref, hasAt := strings.CutLast(raw, "@")
-	validInlineRef := hasAt && base != "" && ref != "" && !strings.Contains(ref, "/")
-
-	if validInlineRef {
+	if hasAt && base != "" && ref != "" {
 		return fmt.Sprintf("https://%s --ref %s", base, ref)
 	}
 
@@ -413,7 +409,7 @@ func parseRemoteSource(raw, flagRef, normFlagSubpath, cwd string) (ParsedSource,
 
 // parseSchemeURLSource parses URLs containing "://", routing skills.sh hosts
 // to the local skills.sh parser (never falling through to git), GitHub/GitLab
-// web URLs to the web parser, and other https/ssh URLs to the full Git parser.
+// HTTPS URLs to the web parser, and other https/ssh URLs to the full Git parser.
 func parseSchemeURLSource(raw, flagRef, normFlagSubpath string) (ParsedSource, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -437,7 +433,7 @@ func parseSchemeURLSource(raw, flagRef, normFlagSubpath string) (ParsedSource, e
 		)
 	}
 
-	if scheme == schemeHTTPS && isGitWebURL(raw, u) {
+	if scheme == schemeHTTPS && isGitWebHost(u.Hostname()) {
 		return parseGitWebURL(
 			raw,
 			u,
@@ -469,6 +465,13 @@ func isSkillsShHost(host string) bool {
 	return lower == skillsHost || lower == "www."+skillsHost
 }
 
+// isGitWebHost reports whether host is GitHub or GitLab (including www.).
+func isGitWebHost(host string) bool {
+	norm := normalizeWebHost(host)
+
+	return norm == githubHost || norm == gitlabHost
+}
+
 // parseSkillsShURL locally parses https://skills.sh/<owner>/<repo>[/<skill>]
 // without making any network requests.
 func parseSkillsShURL(raw string, u *url.URL, flagRef, normFlagSubpath string) (ParsedSource, error) {
@@ -476,19 +479,24 @@ func parseSkillsShURL(raw string, u *url.URL, flagRef, normFlagSubpath string) (
 		return ParsedSource{}, err
 	}
 
-	segments, err := parseSkillsShSegments(raw, u.Path)
+	segments, err := parseSkillsShSegments(raw, u.EscapedPath())
 	if err != nil {
 		return ParsedSource{}, err
 	}
 
 	owner := segments[0]
-	repo := strings.TrimSuffix(segments[1], gitSuffix)
+	repo := trimGitSuffixFold(segments[1])
 
 	if err := validateSkillsShRepoParts(owner, repo); err != nil {
 		return ParsedSource{}, err
 	}
 
-	repoURL := fmt.Sprintf("https://%s/%s/%s.git", githubHost, owner, repo)
+	repoURL := fmt.Sprintf(
+		"https://%s/%s/%s.git",
+		githubHost,
+		owner,
+		repo,
+	)
 
 	if len(segments) == 3 {
 		skill := segments[2]
@@ -535,7 +543,7 @@ func validateSkillsShURLBase(raw string, u *url.URL) error {
 	if !strings.EqualFold(u.Scheme, schemeHTTPS) {
 		return newSourceError(
 			fmt.Sprintf("skills.sh URL must use https:// scheme: %q", raw),
-			fmt.Sprintf("use https://%s%s", u.Host, u.Path),
+			fmt.Sprintf("use https://%s%s", u.Hostname(), u.EscapedPath()),
 		)
 	}
 
@@ -558,13 +566,14 @@ func validateSkillsShURLBase(raw string, u *url.URL) error {
 }
 
 // parseSkillsShSegments splits and validates the path segment count (2 or 3)
-// of a skills.sh URL after stripping leading and trailing slashes.
-func parseSkillsShSegments(raw, urlPath string) ([]string, error) {
-	if containsControlOrSpace(urlPath) || strings.Contains(urlPath, `\`) {
+// from the escaped path of a skills.sh URL so percent-encoded slashes (%2F)
+// cannot smuggle extra segments.
+func parseSkillsShSegments(raw, escapedPath string) ([]string, error) {
+	if containsControlOrSpace(escapedPath) || strings.Contains(escapedPath, `\`) {
 		return nil, newSourceError(fmt.Sprintf("invalid path in skills.sh URL %q", raw), "")
 	}
 
-	trimmed := strings.Trim(urlPath, "/")
+	trimmed := strings.Trim(escapedPath, "/")
 	if trimmed == "" {
 		return nil, newSourceError(
 			fmt.Sprintf("skills.sh URL %q must include <owner>/<repo>", raw),
@@ -584,7 +593,7 @@ func parseSkillsShSegments(raw, urlPath string) ([]string, error) {
 }
 
 // validateSkillsShRepoParts validates the owner and repo segments of a
-// skills.sh URL after trailing .git stripping.
+// skills.sh URL after case-insensitive trailing .git stripping.
 func validateSkillsShRepoParts(owner, repo string) error {
 	if err := naming.ValidateSkillsShSegment(owner); err != nil {
 		return newSourceError(fmt.Sprintf("invalid skills.sh owner %q: %v", owner, err), "")
@@ -601,39 +610,24 @@ func validateSkillsShRepoParts(owner, repo string) error {
 	return nil
 }
 
-// isGitWebURL reports whether an https:// URL targets GitHub or GitLab and
-// contains a web tree/blob path (including trailing /tree or /blob without a
-// ref) or a query/fragment component to strip.
-func isGitWebURL(raw string, u *url.URL) bool {
-	host := normalizeWebHost(u.Hostname())
-	if host != githubHost && host != gitlabHost {
-		return false
+// webMarkersForHost returns the supported web URL markers for host.
+func webMarkersForHost(host string) []string {
+	if host == gitlabHost {
+		return []string{"/-/tree/", "/-/blob/", "/tree/", "/blob/"}
 	}
 
-	p := strings.Trim(u.Path, "/")
-	hasWebPath := hasWebMarkerOrTrailingMarker(p)
-	hasQueryOrFrag := strings.ContainsAny(raw, "?#")
-
-	return hasWebPath || hasQueryOrFrag
-}
-
-// hasWebMarkerOrTrailingMarker reports whether a trimmed path contains a
-// GitHub/GitLab tree/blob marker or ends with a bare /tree or /blob marker.
-func hasWebMarkerOrTrailingMarker(trimmedPath string) bool {
-	markers := []string{"/-/tree/", "/-/blob/", "/tree/", "/blob/"}
-	for _, m := range markers {
-		if strings.Contains(trimmedPath, m) {
-			return true
-		}
-	}
-
-	return hasTrailingWebMarker(trimmedPath)
+	return []string{"/tree/", "/blob/"}
 }
 
 // hasTrailingWebMarker reports whether trimmedPath ends with a bare web marker
-// (/tree, /blob, /-/tree, /-/blob) preceded by at least <owner>/<repo>.
-func hasTrailingWebMarker(trimmedPath string) bool {
-	for _, suffix := range []string{"/-/tree", "/-/blob", "/tree", "/blob"} {
+// preceded by at least <owner>/<repo>.
+func hasTrailingWebMarker(host, trimmedPath string) bool {
+	suffixes := []string{"/tree", "/blob"}
+	if host == gitlabHost {
+		suffixes = []string{"/-/tree", "/-/blob", "/tree", "/blob"}
+	}
+
+	for _, suffix := range suffixes {
 		if before, ok := strings.CutSuffix(trimmedPath, suffix); ok && strings.Contains(before, "/") {
 			return true
 		}
@@ -642,8 +636,9 @@ func hasTrailingWebMarker(trimmedPath string) bool {
 	return false
 }
 
-// parseGitWebURL parses GitHub and GitLab /tree/, /blob/, /-/tree/, and
-// /-/blob/ web URLs, stripping query/fragment and enforcing /SKILL.md on blobs.
+// parseGitWebURL parses GitHub and GitLab HTTPS repository and /tree/, /blob/,
+// /-/tree/, and /-/blob/ web URLs, stripping query/fragment and enforcing
+// /SKILL.md on blobs.
 func parseGitWebURL(raw string, u *url.URL, flagRef, normFlagSubpath string) (ParsedSource, error) {
 	if err := validateRemoteURL(raw, true); err != nil {
 		return ParsedSource{}, err
@@ -653,7 +648,12 @@ func parseGitWebURL(raw string, u *url.URL, flagRef, normFlagSubpath string) (Pa
 	hostPort := formatHostPort(host, u.Scheme, u.Port())
 	trimmedPath := strings.Trim(u.Path, "/")
 
-	parts, hasMarker, err := splitWebMarker(raw, hostPort, trimmedPath)
+	parts, hasMarker, err := splitWebMarker(
+		raw,
+		host,
+		hostPort,
+		trimmedPath,
+	)
 	if err != nil {
 		return ParsedSource{}, err
 	}
@@ -682,6 +682,13 @@ func buildMarkedWebSource(parts webURLParts, flagRef, normFlagSubpath string) (P
 	tail := parts.tail
 
 	if isBlob {
+		if normFlagSubpath != "" {
+			return ParsedSource{}, newSourceError(
+				fmt.Sprintf("cannot combine --subpath %q with blob URL %q", normFlagSubpath, parts.raw),
+				"remove --subpath or pass the repository URL without /blob/",
+			)
+		}
+
 		var err error
 
 		tail, err = stripBlobSkillMD(parts)
@@ -698,7 +705,12 @@ func buildMarkedWebSource(parts webURLParts, flagRef, normFlagSubpath string) (P
 	}
 
 	if flagRef != "" {
-		msg := fmt.Sprintf("cannot combine --ref %q with ref %q from web URL %q", flagRef, inlineRef, parts.raw)
+		msg := fmt.Sprintf(
+			"cannot combine --ref %q with ref %q from web URL %q",
+			flagRef,
+			inlineRef,
+			parts.raw,
+		)
 
 		return ParsedSource{}, newSourceError(msg, "remove --ref or pass the bare repository URL")
 	}
@@ -728,8 +740,8 @@ func buildMarkedWebSource(parts webURLParts, flagRef, normFlagSubpath string) (P
 	}, nil
 }
 
-// buildPlainWebRepoSource handles bare GitHub/GitLab web URLs (without /tree/
-// or /blob/) that included query parameters or fragments.
+// buildPlainWebRepoSource handles bare GitHub/GitLab HTTPS repository URLs
+// (with or without query parameters or fragments) consistently.
 func buildPlainWebRepoSource(
 	parts webURLParts,
 	trimmedPath string,
@@ -754,7 +766,7 @@ func buildPlainWebRepoSource(
 }
 
 // validateWebRepoPath ensures a GitHub/GitLab web URL repository path has at
-// least two safe non-empty segments (<owner>/<repo>).
+// least two safe non-empty segments (<owner>/<repo>) with no delimiter chars.
 func validateWebRepoPath(raw, repoPath string) error {
 	if repoPath == "" {
 		return newSourceError(fmt.Sprintf("missing repository path in web URL %q", raw), "")
@@ -766,7 +778,11 @@ func validateWebRepoPath(raw, repoPath string) error {
 	}
 
 	for _, seg := range segments {
-		invalidSeg := seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, "-")
+		invalidSeg := seg == "" ||
+			seg == "." ||
+			seg == ".." ||
+			strings.HasPrefix(seg, "-") ||
+			strings.ContainsAny(seg, "?#@")
 		if invalidSeg {
 			return newSourceError(fmt.Sprintf("invalid repository path segment %q in web URL %q", seg, raw), "")
 		}
@@ -775,15 +791,14 @@ func validateWebRepoPath(raw, repoPath string) error {
 	return nil
 }
 
-// splitWebMarker splits a trimmed URL path at the earliest GitLab (/-/tree/,
-// /-/blob/) or GitHub (/tree/, /blob/) web marker. Returns an error if the URL
-// ends with a bare marker lacking a ref (e.g. ".../tree/").
-func splitWebMarker(raw, hostPort, trimmedPath string) (webURLParts, bool, error) {
-	markers := []string{"/-/tree/", "/-/blob/", "/tree/", "/blob/"}
+// splitWebMarker splits a trimmed URL path at the earliest host-appropriate
+// tree/blob web marker. Returns an error if the URL ends with a bare marker
+// lacking a ref (e.g. ".../tree/").
+func splitWebMarker(raw, host, hostPort, trimmedPath string) (webURLParts, bool, error) {
 	bestIdx := -1
 	bestMarker := ""
 
-	for _, marker := range markers {
+	for _, marker := range webMarkersForHost(host) {
 		idx := strings.Index(trimmedPath, marker)
 		if idx < 0 {
 			continue
@@ -800,6 +815,7 @@ func splitWebMarker(raw, hostPort, trimmedPath string) (webURLParts, bool, error
 	if bestIdx >= 0 {
 		return webURLParts{
 			raw:      raw,
+			host:     host,
 			hostPort: hostPort,
 			repoPath: trimmedPath[:bestIdx],
 			marker:   bestMarker,
@@ -807,11 +823,11 @@ func splitWebMarker(raw, hostPort, trimmedPath string) (webURLParts, bool, error
 		}, true, nil
 	}
 
-	if hasTrailingWebMarker(trimmedPath) {
+	if hasTrailingWebMarker(host, trimmedPath) {
 		return webURLParts{}, false, newSourceError(fmt.Sprintf("missing ref in web URL %q", raw), "")
 	}
 
-	return webURLParts{raw: raw, hostPort: hostPort}, false, nil
+	return webURLParts{raw: raw, host: host, hostPort: hostPort}, false, nil
 }
 
 // stripBlobSkillMD enforces that /blob/ and /-/blob/ URLs end in /SKILL.md and
@@ -819,10 +835,7 @@ func splitWebMarker(raw, hostPort, trimmedPath string) (webURLParts, bool, error
 func stripBlobSkillMD(parts webURLParts) (string, error) {
 	stripped, ok := strings.CutSuffix(parts.tail, "/"+skillMDFile)
 	if !ok || stripped == "" {
-		treeMarker := strings.Replace(parts.marker, "blob", "tree", 1)
-		parent := parentTreeTail(parts.tail)
-		treeURL := fmt.Sprintf("https://%s/%s%s%s", parts.hostPort, parts.repoPath, treeMarker, parent)
-		hint := fmt.Sprintf("use %s or pass the repository URL with --subpath", treeURL)
+		hint := buildBlobFailureHint(parts)
 
 		return "", newSourceError(
 			fmt.Sprintf("blob URL %q must point to a %s file", parts.raw, skillMDFile),
@@ -833,15 +846,29 @@ func stripBlobSkillMD(parts webURLParts) (string, error) {
 	return stripped, nil
 }
 
-// parentTreeTail strips the trailing filename from a /blob/ tail to build a
-// parent /tree/ URL suggestion.
-func parentTreeTail(tail string) string {
-	parent, _, ok := strings.CutLast(tail, "/")
-	if !ok || parent == "" {
-		return tail
+// buildBlobFailureHint constructs an actionable /tree/ hint when parts.tail
+// includes a ref + path, or a generic --ref/--subpath hint when ref is absent.
+func buildBlobFailureHint(parts webURLParts) string {
+	parent, _, hasSlash := strings.CutLast(parts.tail, "/")
+	if !hasSlash || parent == "" {
+		return "pass the repository URL with --ref and --subpath"
 	}
 
-	return parent
+	treeMarker := strings.Replace(
+		parts.marker,
+		"blob",
+		"tree",
+		1,
+	)
+	treeURL := fmt.Sprintf(
+		"https://%s/%s%s%s",
+		parts.hostPort,
+		parts.repoPath,
+		treeMarker,
+		parent,
+	)
+
+	return fmt.Sprintf("use %s or pass the repository URL with --subpath", treeURL)
 }
 
 // splitWebRefAndSubpath extracts the single-segment ref and optional subpath
@@ -862,7 +889,14 @@ func splitWebRefAndSubpath(raw, tail string) (string, string, error) {
 
 	normSub, err := naming.NormalizeTargetPath(rest)
 	if err != nil {
-		return "", "", newSourceError(fmt.Sprintf("invalid subpath %q in web URL %q: %v", rest, raw, err), "")
+		msg := fmt.Sprintf(
+			"invalid subpath %q in web URL %q: %v",
+			rest,
+			raw,
+			err,
+		)
+
+		return "", "", newSourceError(msg, "")
 	}
 
 	return inlineRef, normSub, nil
@@ -899,8 +933,15 @@ func parseGitHubShorthand(raw, flagRef, normFlagSubpath, cwd string) (ParsedSour
 		}
 
 		if flagRef != "" {
+			msg := fmt.Sprintf(
+				"cannot combine --ref %q with inline ref %q in %q",
+				flagRef,
+				inlineRef,
+				raw,
+			)
+
 			return ParsedSource{}, newSourceError(
-				fmt.Sprintf("cannot combine --ref %q with inline ref %q in %q", flagRef, inlineRef, raw),
+				msg,
 				"specify the ref either inline with @ref or via --ref, not both",
 			)
 		}
@@ -924,7 +965,7 @@ func parseGitHubShorthand(raw, flagRef, normFlagSubpath, cwd string) (ParsedSour
 		return ParsedSource{}, err
 	}
 
-	repo = strings.TrimSuffix(repo, gitSuffix)
+	repo = trimGitSuffixFold(repo)
 
 	normInlineSub, err := parseInlineSubpath(
 		raw,
@@ -944,11 +985,17 @@ func parseGitHubShorthand(raw, flagRef, normFlagSubpath, cwd string) (ParsedSour
 	}
 
 	resolvedRef := cmp.Or(inlineRef, flagRef)
+	repoURL := fmt.Sprintf(
+		"https://%s/%s/%s.git",
+		githubHost,
+		owner,
+		repo,
+	)
 
 	return ParsedSource{
 		Kind:    SourceKindGit,
 		Raw:     raw,
-		RepoURL: fmt.Sprintf("https://%s/%s/%s.git", githubHost, owner, repo),
+		RepoURL: repoURL,
 		Ref:     resolvedRef,
 		Subpath: cmp.Or(normInlineSub, normFlagSubpath),
 		Pinned:  resolvedRef != "",
@@ -970,7 +1017,7 @@ func validateShorthandSegments(owner, repo string) error {
 		return newSourceError(fmt.Sprintf("invalid GitHub owner %q: %v", owner, err), "")
 	}
 
-	trimmedRepo := strings.TrimSuffix(repo, gitSuffix)
+	trimmedRepo := trimGitSuffixFold(repo)
 	if strings.EqualFold(trimmedRepo, gitSuffix) {
 		return newSourceError(fmt.Sprintf("invalid GitHub repo %q", repo), "")
 	}
@@ -991,21 +1038,33 @@ func parseInlineSubpath(raw, inlineSubpath string, hasSubpath bool, normFlagSubp
 
 	normInline, err := naming.NormalizeTargetPath(inlineSubpath)
 	if err != nil {
-		return "", newSourceError(fmt.Sprintf("invalid subpath %q in %q: %v", inlineSubpath, raw, err), "")
+		msg := fmt.Sprintf(
+			"invalid subpath %q in %q: %v",
+			inlineSubpath,
+			raw,
+			err,
+		)
+
+		return "", newSourceError(msg, "")
 	}
 
 	if normFlagSubpath != "" {
-		return "", newSourceError(
-			fmt.Sprintf("cannot combine --subpath %q with inline subpath %q in %q", normFlagSubpath, normInline, raw),
-			"specify the subpath either inline or via --subpath, not both",
+		msg := fmt.Sprintf(
+			"cannot combine --subpath %q with inline subpath %q in %q",
+			normFlagSubpath,
+			normInline,
+			raw,
 		)
+
+		return "", newSourceError(msg, "specify the subpath either inline or via --subpath, not both")
 	}
 
 	return normInline, nil
 }
 
 // validateRemoteURL validates an https:// or ssh:// URL against embedded
-// credentials, invalid hostnames/ports, traversal, and disallowed query/fragment.
+// credentials, invalid hostnames/ports, traversal, encoded path delimiters, and
+// disallowed query/fragment.
 func validateRemoteURL(raw string, allowQueryOrFragment bool) error {
 	if containsControlOrSpace(raw) {
 		return newSourceError(fmt.Sprintf("URL %q contains whitespace or control characters", raw), "")
@@ -1029,7 +1088,7 @@ func validateRemoteURL(raw string, allowQueryOrFragment bool) error {
 		return newSourceError(fmt.Sprintf("URL %q must not include query or fragment", raw), "")
 	}
 
-	return validateURLPath(raw, u.Path)
+	return validateURLPath(raw, u)
 }
 
 // validateURLUser forbids userinfo on https:// and passwords or option-like
@@ -1083,26 +1142,45 @@ func validateURLHostAndPort(raw string, u *url.URL) error {
 	return nil
 }
 
-// validateURLPath rejects control characters, ".." traversal, and empty paths.
-func validateURLPath(raw, urlPath string) error {
-	if containsControlOrSpace(urlPath) {
+// validateURLPath rejects encoded path/query/fragment delimiters, control
+// characters, ".." traversal, and empty paths.
+func validateURLPath(raw string, u *url.URL) error {
+	if hasEncodedPathDelimiter(u.EscapedPath()) {
+		return newSourceError(fmt.Sprintf("URL path contains disallowed percent-encoded delimiter in %q", raw), "")
+	}
+
+	if containsControlOrSpace(u.Path) {
 		return newSourceError(fmt.Sprintf("URL path contains whitespace or control characters in %q", raw), "")
 	}
 
-	if hasParentTraversal(urlPath) {
+	if hasParentTraversal(u.Path) {
 		return newSourceError(fmt.Sprintf("URL path must not contain '..' in %q", raw), "")
 	}
 
-	if strings.Trim(urlPath, "/.") == "" {
+	if strings.Trim(u.Path, "/.") == "" {
 		return newSourceError(fmt.Sprintf("missing repository path in %q", raw), "")
 	}
 
 	return nil
 }
 
+// hasEncodedPathDelimiter reports whether escapedPath contains percent-encoded
+// path/query/fragment/NUL delimiters (%2f, %5c, %3f, %23, %00) that could
+// smuggle segments or delimiters after decoding.
+func hasEncodedPathDelimiter(escapedPath string) bool {
+	lower := strings.ToLower(escapedPath)
+	for _, seq := range []string{"%2f", "%5c", "%3f", "%23", "%00"} {
+		if strings.Contains(lower, seq) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // validateSCPURL validates git@host:path SCP-style SSH URLs against SSH option
-// injection (leading "-" in host), skills.sh host misuse, traversal, and nested
-// transport schemes.
+// injection (leading "-" in host), skills.sh host misuse, traversal, query or
+// fragment suffixes, and nested transport schemes.
 func validateSCPURL(raw string) error {
 	if containsControlOrSpace(raw) {
 		return newSourceError(fmt.Sprintf("SCP URL %q contains whitespace or control characters", raw), "")
@@ -1135,9 +1213,10 @@ func validateSCPURL(raw string) error {
 }
 
 // isInvalidSCPRepoPath reports whether an SCP repository path is empty,
-// option-like, uses a nested scheme/ext::, or contains parent traversal.
+// option-like, contains query/fragment delimiters, uses a nested scheme/ext::,
+// or contains parent traversal.
 func isInvalidSCPRepoPath(repoPath string) bool {
-	if repoPath == "" || strings.HasPrefix(repoPath, "-") {
+	if repoPath == "" || strings.HasPrefix(repoPath, "-") || strings.ContainsAny(repoPath, "?#") {
 		return true
 	}
 
@@ -1174,7 +1253,9 @@ func canonicalizeSCPURL(raw string) string {
 	rest := raw[len(scpPrefix):]
 
 	host, repoPath, ok := strings.Cut(rest, ":")
-	if !ok || host == "" || repoPath == "" {
+	missingParts := !ok || host == "" || repoPath == ""
+
+	if missingParts {
 		return raw
 	}
 
@@ -1202,7 +1283,13 @@ func canonicalizeStandardURL(raw string) string {
 	}
 
 	if isSkillsShHost(u.Hostname()) {
-		if parsed, parseErr := parseSkillsShURL(raw, u, "", ""); parseErr == nil {
+		parsed, parseErr := parseSkillsShURL(
+			raw,
+			u,
+			"",
+			"",
+		)
+		if parseErr == nil {
 			return canonicalizeStandardURL(parsed.RepoURL)
 		}
 	}
@@ -1212,7 +1299,13 @@ func canonicalizeStandardURL(raw string) string {
 	cleanPath := strings.Trim(u.Path, "/")
 
 	if host == githubHost || host == gitlabHost {
-		if parts, hasMarker, splitErr := splitWebMarker(raw, hostPort, cleanPath); splitErr == nil && hasMarker {
+		parts, hasMarker, splitErr := splitWebMarker(
+			raw,
+			host,
+			hostPort,
+			cleanPath,
+		)
+		if splitErr == nil && hasMarker {
 			cleanPath = parts.repoPath
 		}
 	}

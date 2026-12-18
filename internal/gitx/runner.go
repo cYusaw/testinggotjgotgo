@@ -5,11 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -30,6 +30,7 @@ const (
 	sha1HexLen      = 40
 	sha256HexLen    = 64
 	stagingDirPerms = 0o750
+	gitWaitDelay    = 2 * time.Second
 )
 
 // GitTimeout returns the effective Git subprocess timeout from ARS_GIT_TIMEOUT
@@ -141,7 +142,12 @@ func fetchShallowBranchOrTag(ctx context.Context, repoURL, ref, destDir string) 
 		args = append(args, "--branch", ref)
 	}
 
-	args = append(args, "--", repoURL, destDir)
+	args = append(
+		args,
+		"--",
+		repoURL,
+		destDir,
+	)
 
 	if _, _, err := runGit(ctx, "", args...); err != nil {
 		return "", "", err
@@ -225,6 +231,10 @@ func fetchCommitSHA(ctx context.Context, repoURL, sha, destDir string) (string, 
 			"--tags",
 			"origin",
 		); fallbackErr != nil {
+			if isContextError(fallbackErr) {
+				return "", "", fallbackErr
+			}
+
 			return "", "", err
 		}
 	}
@@ -394,7 +404,8 @@ func isWorktreeGitDir(gitDir string) bool {
 	return filepath.Base(parent) == "worktrees" && filepath.Base(grandParent) == dotGitName
 }
 
-// readGitDirFile parses a ".git" file containing a "gitdir: <path>" pointer.
+// readGitDirFile parses a ".git" file containing a "gitdir: <path>" pointer
+// and verifies that the target directory exists.
 func readGitDirFile(dotGitPath string) (string, error) {
 	data, err := os.ReadFile(dotGitPath) //nolint:gosec // dotGitPath is a discovered .git file
 	if err != nil {
@@ -409,17 +420,26 @@ func readGitDirFile(dotGitPath string) (string, error) {
 				return "", fmt.Errorf("empty gitdir pointer in %s", dotGitPath)
 			}
 
-			return resolveAgainstDir(filepath.Dir(dotGitPath), target), nil
+			resolved := resolveAgainstDir(filepath.Dir(dotGitPath), target)
+
+			info, statErr := os.Stat(resolved)
+			if statErr != nil || !info.IsDir() {
+				return "", fmt.Errorf("invalid gitdir target %q in %s", resolved, dotGitPath)
+			}
+
+			return resolved, nil
 		}
 	}
 
 	return "", fmt.Errorf("missing gitdir pointer in %s", dotGitPath)
 }
 
-// readCommonDir resolves <gitDir>/commondir when present, returning gitDir
-// itself otherwise.
+// readCommonDir resolves <gitDir>/commondir when present, resolving symlinks on
+// gitDir first so relative commondir pointers (e.g. "../..") follow the real
+// target directory.
 func readCommonDir(gitDir string) string {
-	commonFile := filepath.Join(gitDir, gitCommonDir)
+	realGitDir := canonicalPathForCompare(gitDir)
+	commonFile := filepath.Join(realGitDir, gitCommonDir)
 
 	data, err := os.ReadFile(commonFile) //nolint:gosec // commonFile is resolved from a repository gitdir
 	if err != nil {
@@ -431,15 +451,19 @@ func readCommonDir(gitDir string) string {
 		return gitDir
 	}
 
-	return resolveAgainstDir(gitDir, rel)
+	return resolveAgainstDir(realGitDir, rel)
 }
 
 // TrackedPaths returns the subset of relPaths under repoRoot that have at least
 // one Git-tracked file. If repoRoot contains a .git entry but the git binary is
-// unavailable, all relPaths are conservatively returned as tracked.
+// unavailable, all deduplicated relPaths are conservatively returned as tracked.
 func TrackedPaths(ctx context.Context, repoRoot string, relPaths []string) ([]string, error) {
 	if len(relPaths) == 0 {
 		return []string{}, nil
+	}
+
+	if err := validateTrackedRelPaths(relPaths); err != nil {
+		return nil, err
 	}
 
 	if _, ok := findGitRootByWalk(repoRoot); !ok {
@@ -454,25 +478,60 @@ func TrackedPaths(ctx context.Context, repoRoot string, relPaths []string) ([]st
 		"-z",
 		"--",
 	)
-
-	for _, p := range relPaths {
-		if strings.HasPrefix(p, "-") {
-			return nil, newSourceError(fmt.Sprintf("path %q must not start with '-'", p), "")
-		}
-
-		args = append(args, p)
-	}
+	args = append(args, relPaths...)
 
 	stdout, _, err := runGit(ctx, repoRoot, args...)
 	if err != nil {
 		if errors.Is(err, ErrGitUnavailable) {
-			return slices.Clone(relPaths), nil
+			return dedupeStrings(relPaths), nil
 		}
 
 		return nil, err
 	}
 
 	return matchTrackedPaths(relPaths, stdout), nil
+}
+
+// validateTrackedRelPaths ensures every candidate path for TrackedPaths is a
+// safe, non-empty relative path without leading hyphens or parent traversal.
+func validateTrackedRelPaths(relPaths []string) error {
+	for _, p := range relPaths {
+		if p == "" {
+			return newSourceError("tracked path must not be empty", "")
+		}
+
+		if strings.HasPrefix(p, "-") {
+			return newSourceError(fmt.Sprintf("path %q must not start with '-'", p), "")
+		}
+
+		if filepath.IsAbs(p) {
+			return newSourceError(fmt.Sprintf("path %q must be relative to repository root", p), "")
+		}
+
+		if hasParentTraversal(p) {
+			return newSourceError(fmt.Sprintf("path %q must not contain '..'", p), "")
+		}
+	}
+
+	return nil
+}
+
+// dedupeStrings returns a copy of items with duplicate entries removed while
+// preserving first-seen order.
+func dedupeStrings(items []string) []string {
+	out := make([]string, 0, len(items))
+	seen := map[string]struct{}{}
+
+	for _, item := range items {
+		if _, dup := seen[item]; dup {
+			continue
+		}
+
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+
+	return out
 }
 
 // matchTrackedPaths matches NUL-delimited "git ls-files -z" output against
@@ -526,7 +585,8 @@ func isRelPathTracked(normRel string, trackedFiles []string) bool {
 }
 
 // runGit executes git via exec.CommandContext with hardened config flags,
-// non-interactive environment, and an explicit timeout.
+// sanitized repository environment, non-interactive prompting disabled, and an
+// explicit timeout.
 func runGit(ctx context.Context, dir string, args ...string) (string, string, error) {
 	timeout, err := GitTimeout()
 	if err != nil {
@@ -555,11 +615,13 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 
 	//nolint:gosec // gitPath comes from LookPath and args are hardened
 	cmd := exec.CommandContext(runCtx, gitPath, fullArgs...)
+	cmd.WaitDelay = gitWaitDelay
+
 	if dir != "" {
 		cmd.Dir = dir
 	}
 
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = sanitizedGitEnv(os.Environ())
 
 	var stdout, stderr bytes.Buffer
 
@@ -567,8 +629,11 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return stdout.String(), stderr.String(), fmt.Errorf("%w: %w", ErrGitFailed, ctx.Err())
+		}
+
 		return stdout.String(), stderr.String(), formatGitRunError(
-			ctx,
 			runCtx,
 			timeout,
 			stderr.String(),
@@ -579,19 +644,49 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 	return stdout.String(), stderr.String(), nil
 }
 
-// formatGitRunError classifies a failed git subprocess into caller cancellation,
-// per-invocation timeout, or stderr-backed execution error.
+// sanitizedGitEnv strips repository-override variables (such as GIT_DIR and
+// GIT_WORK_TREE) that would cause git to ignore cmd.Dir inside Git hooks, while
+// preserving SSH/credential settings and disabling interactive prompts.
+func sanitizedGitEnv(environ []string) []string {
+	env := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		key, _, _ := strings.Cut(kv, "=")
+		if isGitRepoOverrideEnv(key) || key == "GIT_TERMINAL_PROMPT" {
+			continue
+		}
+
+		env = append(env, kv)
+	}
+
+	return append(env, "GIT_TERMINAL_PROMPT=0")
+}
+
+// isGitRepoOverrideEnv reports whether key overrides Git's repository or work
+// tree discovery.
+func isGitRepoOverrideEnv(key string) bool {
+	switch key {
+	case "GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_COMMON_DIR",
+		"GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_NAMESPACE",
+		"GIT_SUPER_PREFIX":
+		return true
+	default:
+		return false
+	}
+}
+
+// formatGitRunError classifies a failed git subprocess into a per-invocation
+// timeout or stderr-backed execution error while preserving runErr in the chain.
 func formatGitRunError(
-	parentCtx context.Context,
 	runCtx context.Context,
 	timeout time.Duration,
 	stderrText string,
 	runErr error,
 ) error {
-	if parentCtx.Err() != nil {
-		return fmt.Errorf("%w: %w", ErrGitFailed, parentCtx.Err())
-	}
-
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf(
 			"%w: git timed out after %s: %w",
@@ -603,16 +698,22 @@ func formatGitRunError(
 
 	errMsg := strings.TrimSpace(stderrText)
 	if errMsg != "" {
-		return fmt.Errorf("%w: %s", ErrGitFailed, errMsg)
+		return fmt.Errorf(
+			"%w: %s: %w",
+			ErrGitFailed,
+			errMsg,
+			runErr,
+		)
 	}
 
 	return fmt.Errorf("%w: %w", ErrGitFailed, runErr)
 }
 
 // validateGitRemoteArg validates a remote repository argument before passing it
-// to git, blocking option injection, remote-helper syntax ("::"), disallowed
-// schemes (such as git+ssh://, http://, file://), and non-git@ SCP remotes
-// while allowing explicit local filesystem paths for offline tests.
+// to git, blocking option injection, skills.sh hosts, remote-helper syntax
+// ("::"), disallowed schemes (such as git+ssh://, http://, file://), and
+// non-git@ SCP remotes while allowing explicit local filesystem paths for
+// offline tests.
 func validateGitRemoteArg(repoURL string) error {
 	if repoURL == "" {
 		return newSourceError("repository URL must not be empty", "")
@@ -628,6 +729,13 @@ func validateGitRemoteArg(repoURL string) error {
 
 	lower := strings.ToLower(repoURL)
 	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "ssh://") {
+		if u, err := url.Parse(repoURL); err == nil && isSkillsShHost(u.Hostname()) {
+			return newSourceError(
+				fmt.Sprintf("skills.sh URL must be resolved locally before invoking git: %q", repoURL),
+				"",
+			)
+		}
+
 		return validateRemoteURL(repoURL, false)
 	}
 
@@ -675,7 +783,9 @@ func isFullCommitSHA(ref string) bool {
 	return true
 }
 
-// findGitRootByWalk walks up from dir until a .git file or directory is found.
+// findGitRootByWalk walks up from an existing dir until a .git entry (file,
+// directory, or symlink) is found. Stops on a broken .git symlink rather than
+// climbing into an unrelated parent repository.
 func findGitRootByWalk(dir string) (string, bool) {
 	if dir == "" {
 		return "", false
@@ -686,8 +796,18 @@ func findGitRootByWalk(dir string) (string, bool) {
 		return "", false
 	}
 
+	if _, err := os.Stat(cur); err != nil {
+		return "", false
+	}
+
 	for {
-		if _, err := os.Stat(filepath.Join(cur, dotGitName)); err == nil {
+		dotGit := filepath.Join(cur, dotGitName)
+		if _, err := os.Lstat(dotGit); err == nil {
+			// Verify the .git entry is not a dangling symlink before accepting cur.
+			if _, statErr := os.Stat(dotGit); statErr != nil {
+				return "", false
+			}
+
 			return cur, true
 		}
 

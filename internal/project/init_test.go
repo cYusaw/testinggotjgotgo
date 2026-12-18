@@ -4,6 +4,7 @@ import (
 	"ars/internal/fsx"
 	"ars/internal/schema"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -118,4 +119,122 @@ func TestInit_PreflightContainmentDoesNotLeaveManifest(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(projDir, ManifestFilename)); !os.IsNotExist(statErr) {
 		t.Fatalf("ars.json must not be left behind when target containment preflight fails")
 	}
+}
+
+func TestInit_PreflightAndValidationEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dangling symlink ars.json fails even under dry-run", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		mustSymlink(t, filepath.Join(t.TempDir(), "missing.json"), filepath.Join(projDir, ManifestFilename))
+
+		_, err := Init(t.Context(), InitOptions{
+			HomeDir: homeDir,
+			DirFlag: projDir,
+			DryRun:  true,
+		})
+		if !errors.Is(err, schema.ErrCorruptJSON) {
+			t.Fatalf("Init(dangling symlink, dry-run) err = %v, want ErrCorruptJSON", err)
+		}
+	})
+
+	t.Run("corrupt projects.json fails preflight before writing ars.json", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		mustWriteFile(t, filepath.Join(homeDir, ProjectsFilename), "{not valid json")
+
+		_, err := Init(t.Context(), InitOptions{
+			HomeDir: homeDir,
+			DirFlag: projDir,
+		})
+		if err == nil {
+			t.Fatalf("Init should fail on corrupt projects.json")
+		}
+
+		if _, statErr := os.Lstat(filepath.Join(projDir, ManifestFilename)); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("ars.json should not be created when projects.json preflight fails: %v", statErr)
+		}
+	})
+}
+
+func TestInit_DirDefaultTargetsAndProfileErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dir flag errors, defaultTargets, invalid ignoreMode, unknown profile", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		cfg := schema.NewConfig()
+		cfg.DefaultTargets = new([]string{testTargetClaude})
+
+		cfg.Profiles = map[string][]string{"backend": {}}
+		if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+			t.Fatalf("SaveConfig: %v", err)
+		}
+
+		// Nonexistent --dir
+		if _, err := Init(t.Context(), InitOptions{
+			HomeDir: homeDir,
+			DirFlag: filepath.Join(t.TempDir(), "missing"),
+		}); err == nil {
+			t.Fatalf("expected error for missing --dir")
+		} else if _, ok := errors.AsType[*InvalidDirError](err); !ok {
+			t.Fatalf("missing --dir err = %T, want *InvalidDirError", err)
+		}
+
+		// File --dir
+		filePath := filepath.Join(t.TempDir(), "file.txt")
+		mustWriteFile(t, filePath, "x")
+
+		if _, err := Init(t.Context(), InitOptions{
+			HomeDir: homeDir,
+			DirFlag: filePath,
+		}); err == nil {
+			t.Fatalf("expected error for file --dir")
+		} else if _, ok := errors.AsType[*InvalidDirError](err); !ok {
+			t.Fatalf("file --dir err = %T, want *InvalidDirError", err)
+		}
+
+		projDir := t.TempDir()
+
+		// Invalid ignoreMode
+		if _, err := Init(t.Context(), InitOptions{
+			HomeDir:    homeDir,
+			DirFlag:    projDir,
+			IgnoreMode: "bogus",
+		}); err == nil {
+			t.Fatalf("expected error for invalid ignoreMode")
+		}
+
+		// Unknown profile with fuzzy suggestion
+		if _, err := Init(t.Context(), InitOptions{
+			HomeDir:  homeDir,
+			DirFlag:  projDir,
+			Profiles: []string{"backnd"},
+		}); err == nil {
+			t.Fatalf("expected error for unknown profile")
+		} else if unkErr, ok := errors.AsType[*UnknownProfileError](err); !ok {
+			t.Fatalf("unknown profile err = %T, want *UnknownProfileError", err)
+		} else if !slices.Contains(unkErr.Suggestions, "backend") {
+			t.Fatalf("suggestions = %v, want backend", unkErr.Suggestions)
+		}
+
+		// DefaultTargets from config.json
+		res, err := Init(t.Context(), InitOptions{
+			HomeDir: homeDir,
+			DirFlag: projDir,
+		})
+		if err != nil {
+			t.Fatalf("Init(defaultTargets): %v", err)
+		}
+
+		if !slices.Equal(res.Manifest.Targets, []string{testTargetClaude}) {
+			t.Fatalf("Manifest.Targets = %v, want [%s]", res.Manifest.Targets, testTargetClaude)
+		}
+	})
 }

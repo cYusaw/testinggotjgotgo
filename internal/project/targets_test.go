@@ -50,6 +50,8 @@ func TestTargets_ListAddRemove(t *testing.T) {
 
 	mustReadlink(t, filepath.Join(projDir, ".claude", "skills", testSkillAlpha))
 
+	assertListTargetsAfterAdd(t, projDir, homeDir, mPath)
+
 	addRes2, err := AddTargets(t.Context(), TargetsOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
@@ -92,7 +94,8 @@ func assertRemoveTargetsCases(t *testing.T, homeDir, projDir string, now time.Ti
 		t.Fatalf("RemoveTargets partial: %v", err)
 	}
 
-	if !slices.Equal(rmRes.Removed, []string{testTargetClaude}) || !slices.Equal(rmRes.UnknownTargets, []string{".nonexistent/skills"}) {
+	if !slices.Equal(rmRes.Removed, []string{testTargetClaude}) ||
+		!slices.Equal(rmRes.UnknownTargets, []string{".nonexistent/skills"}) {
 		t.Fatalf("partial result = (removed=%v, unknown=%v)", rmRes.Removed, rmRes.UnknownTargets)
 	}
 
@@ -108,5 +111,113 @@ func assertRemoveTargetsCases(t *testing.T, homeDir, projDir string, now time.Ti
 
 	if !rmLast.EmptyTargetsWarning {
 		t.Fatalf("expected EmptyTargetsWarning=true when removing last target")
+	}
+}
+
+func TestTargets_PreflightPreventsPartialMutation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("AddTargets does not mutate ars.json when gitignore is a symlink", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		initGitRepoForTest(t, projDir)
+
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		if _, err := Init(t.Context(), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		extFile := filepath.Join(t.TempDir(), "secret")
+		mustWriteFile(t, extFile, "secret\n")
+		mustSymlink(t, extFile, filepath.Join(projDir, gitignoreFilename))
+
+		_, err := AddTargets(t.Context(), TargetsOptions{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			Targets:     []string{testTargetClaude},
+			Now:         now,
+		})
+		if err == nil {
+			t.Fatalf("AddTargets should fail when .gitignore is a symlink")
+		}
+
+		m, loadErr := schema.LoadManifest(filepath.Join(projDir, ManifestFilename))
+		if loadErr != nil {
+			t.Fatalf("LoadManifest: %v", loadErr)
+		}
+
+		if slices.Contains(m.Targets, testTargetClaude) {
+			t.Fatalf("ars.json should not contain %s after failed preflight: %v", testTargetClaude, m.Targets)
+		}
+	})
+
+	t.Run("RemoveTargets preflights all targets before unlinking first target", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		initGitRepoForTest(t, projDir)
+		createTestStoreSkill(t, homeDir, testSkillAlpha)
+
+		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		if _, err := Init(t.Context(), InitOptions{
+			HomeDir: homeDir,
+			WorkDir: projDir,
+			Targets: []string{testTargetAgents, testTargetClaude},
+			Now:     now,
+		}); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+
+		if _, err := LinkSkillsToTargets(
+			projDir,
+			homeDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			false,
+		); err != nil {
+			t.Fatalf("LinkSkillsToTargets: %v", err)
+		}
+
+		// Make .claude a symlink escaping project root so second target fails preflight.
+		escapeDir := t.TempDir()
+		mustSymlink(t, escapeDir, filepath.Join(projDir, ".claude"))
+
+		_, err := RemoveTargets(t.Context(), TargetsOptions{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			Targets:     []string{testTargetAgents, testTargetClaude},
+			Now:         now,
+		})
+		if err == nil {
+			t.Fatalf("RemoveTargets should fail when second target escapes via symlink")
+		}
+
+		// First target's symlink must still be intact.
+		mustReadlink(t, filepath.Join(projDir, ".agents", "skills", testSkillAlpha))
+	})
+}
+
+func assertListTargetsAfterAdd(t *testing.T, projDir, homeDir, mPath string) {
+	t.Helper()
+
+	mReloaded, err := schema.LoadManifest(mPath)
+	if err != nil {
+		t.Fatalf("reload manifest: %v", err)
+	}
+
+	listed, err := ListTargets(projDir, homeDir, mReloaded)
+	if err != nil {
+		t.Fatalf("ListTargets: %v", err)
+	}
+
+	if len(listed) != 2 || listed[0].Path != testTargetAgents || listed[1].Path != testTargetClaude {
+		t.Fatalf("ListTargets = %+v, want [%s, %s]", listed, testTargetAgents, testTargetClaude)
+	}
+
+	if listed[1].Managed != 1 || listed[1].Unmanaged != 0 {
+		t.Fatalf("ListTargets claude counts = %+v, want managed=1 unmanaged=0", listed[1])
 	}
 }

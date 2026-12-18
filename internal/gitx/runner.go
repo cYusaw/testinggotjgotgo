@@ -325,6 +325,7 @@ func ExcludeInfo(ctx context.Context, dir string) (string, bool, bool, error) {
 		ctx,
 		dir,
 		"rev-parse",
+		"--is-inside-work-tree",
 		"--git-dir",
 		"--git-common-dir",
 		"--git-path",
@@ -346,17 +347,22 @@ func ExcludeInfo(ctx context.Context, dir string) (string, bool, bool, error) {
 	return "", false, false, nil
 }
 
-// parseRevParseExcludeInfo interprets the three lines emitted by
-// "git rev-parse --git-dir --git-common-dir --git-path info/exclude".
+// parseRevParseExcludeInfo interprets the four lines emitted by
+// "git rev-parse --is-inside-work-tree --git-dir --git-common-dir --git-path info/exclude".
 func parseRevParseExcludeInfo(dir, stdout string) (string, bool, bool, error) {
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
-	if len(lines) < 3 {
+	if len(lines) < 4 {
 		return "", false, false, fmt.Errorf("%w: unexpected rev-parse output", ErrGitFailed)
 	}
 
-	gitDir := resolveAgainstDir(dir, strings.TrimSpace(lines[0]))
-	commonDir := resolveAgainstDir(dir, strings.TrimSpace(lines[1]))
-	excludePath := resolveAgainstDir(dir, strings.TrimSpace(lines[2]))
+	if strings.TrimSpace(lines[0]) != "true" {
+		return "", false, false, nil
+	}
+
+	baseDir := canonicalPathForCompare(dir)
+	gitDir := resolveAgainstDir(baseDir, strings.TrimSpace(lines[1]))
+	commonDir := resolveAgainstDir(baseDir, strings.TrimSpace(lines[2]))
+	excludePath := resolveAgainstDir(baseDir, strings.TrimSpace(lines[3]))
 
 	isLinked := canonicalPathForCompare(gitDir) != canonicalPathForCompare(commonDir)
 

@@ -4,6 +4,7 @@ import (
 	"ars/internal/fsx"
 	"ars/internal/schema"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,4 +210,210 @@ func TestRefreshGitHygiene_PreservesCRLFOutsideBlock(t *testing.T) {
 	if err != nil || stale {
 		t.Fatalf("IsGitHygieneStale on CRLF file = (%v, %q, %v), want (false, \"\", nil)", stale, reason, err)
 	}
+}
+
+func TestHygiene_UnclosedAndDuplicateBlocks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unclosed block fails closed without deleting user rules", func(t *testing.T) {
+		t.Parallel()
+
+		projDir := t.TempDir()
+		giPath := filepath.Join(projDir, gitignoreFilename)
+		original := "# >>> ars managed (root: .) >>>\n/.agents/skills/old\n.env\nsecrets/\n"
+		mustWriteFile(t, giPath, original)
+
+		_, err := RefreshGitHygiene(
+			t.Context(),
+			projDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeGitignore,
+			false,
+		)
+		if !errors.Is(err, ErrCorruptIgnoreBlock) {
+			t.Fatalf("RefreshGitHygiene(unclosed) err = %v, want ErrCorruptIgnoreBlock", err)
+		}
+
+		if got := mustReadFile(t, giPath); got != original {
+			t.Fatalf("unclosed .gitignore was mutated: got %q, want %q", got, original)
+		}
+	})
+
+	t.Run("duplicate blocks are collapsed on upsert and fully removed on none", func(t *testing.T) {
+		t.Parallel()
+
+		projDir := t.TempDir()
+		giPath := filepath.Join(projDir, gitignoreFilename)
+		dup := "keep-top\n\n" +
+			"# >>> ars managed (root: .) >>>\n/.agents/skills/a\n# <<< ars managed (root: .) <<<\n\n" +
+			"keep-mid\n\n" +
+			"# >>> ars managed (root: .) >>>\n/.agents/skills/b\n# <<< ars managed (root: .) <<<\n\n" +
+			"keep-bot\n"
+		mustWriteFile(t, giPath, dup)
+
+		if _, err := RefreshGitHygiene(
+			t.Context(),
+			projDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeGitignore,
+			false,
+		); err != nil {
+			t.Fatalf("RefreshGitHygiene(dup upsert): %v", err)
+		}
+
+		afterUpsert := mustReadFile(t, giPath)
+		if strings.Count(afterUpsert, blockStartMarker(".")) != 1 {
+			t.Fatalf("expected 1 managed block after upsert, got:\n%s", afterUpsert)
+		}
+
+		for _, kept := range []string{"keep-top", "keep-mid", "keep-bot"} {
+			if !strings.Contains(afterUpsert, kept) {
+				t.Fatalf("missing preserved user line %q in:\n%s", kept, afterUpsert)
+			}
+		}
+
+		if _, err := RefreshGitHygiene(
+			t.Context(),
+			projDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeNone,
+			false,
+		); err != nil {
+			t.Fatalf("RefreshGitHygiene(dup remove): %v", err)
+		}
+
+		afterRemove := mustReadFile(t, giPath)
+		if strings.Contains(afterRemove, "ars managed") {
+			t.Fatalf("expected all managed blocks removed, got:\n%s", afterRemove)
+		}
+	})
+}
+
+func TestHygiene_EscapesMetacharactersAndStaleAndErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("escapes bracketed monorepo relRoot in info/exclude", func(t *testing.T) {
+		t.Parallel()
+
+		repoDir := t.TempDir()
+		initGitRepoForTest(t, repoDir)
+
+		appDir := filepath.Join(repoDir, "apps", "[web]")
+		mustMkdirAll(t, appDir)
+
+		if _, err := RefreshGitHygiene(
+			t.Context(),
+			appDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeExclude,
+			false,
+		); err != nil {
+			t.Fatalf("RefreshGitHygiene([web]): %v", err)
+		}
+
+		excludeText := mustReadFile(t, filepath.Join(repoDir, ".git", "info", "exclude"))
+
+		wantLine := `/apps/\[web\]/.agents/skills/` + testSkillAlpha
+		if !strings.Contains(excludeText, wantLine) {
+			t.Fatalf("expected escaped pattern %q in exclude:\n%s", wantLine, excludeText)
+		}
+	})
+
+	t.Run("IsGitHygieneStale detects active and inactive drift, dryRun does not write", func(t *testing.T) {
+		t.Parallel()
+
+		projDir := t.TempDir()
+		initGitRepoForTest(t, projDir)
+
+		m := schema.NewManifest()
+		m.Targets = []string{testTargetAgents}
+
+		stale, reason, err := IsGitHygieneStale(
+			t.Context(),
+			projDir,
+			m,
+			[]string{testSkillAlpha},
+			schema.IgnoreModeGitignore,
+		)
+		if err != nil || !stale || reason == "" {
+			t.Fatalf("IsGitHygieneStale(active missing) = (%v, %q, %v), want stale=true", stale, reason, err)
+		}
+
+		// DryRun should report action without creating .gitignore.
+		dryRes, err := RefreshGitHygiene(
+			t.Context(),
+			projDir,
+			m.Targets,
+			[]string{testSkillAlpha},
+			schema.IgnoreModeGitignore,
+			true,
+		)
+		if err != nil || len(dryRes.Actions) == 0 {
+			t.Fatalf("RefreshGitHygiene(dryRun) = (%+v, %v), want planned action", dryRes, err)
+		}
+
+		if _, statErr := os.Stat(filepath.Join(projDir, gitignoreFilename)); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("dryRun should not create .gitignore, stat err = %v", statErr)
+		}
+
+		// Write gitignore, then check staleness under mode=none (inactive leftover).
+		if _, err := RefreshGitHygiene(
+			t.Context(),
+			projDir,
+			m.Targets,
+			[]string{testSkillAlpha},
+			schema.IgnoreModeGitignore,
+			false,
+		); err != nil {
+			t.Fatalf("RefreshGitHygiene(live): %v", err)
+		}
+
+		stale, reason, err = IsGitHygieneStale(
+			t.Context(),
+			projDir,
+			m,
+			[]string{testSkillAlpha},
+			schema.IgnoreModeNone,
+		)
+		if err != nil || !stale || !strings.Contains(reason, "inactive ignore file") {
+			t.Fatalf("IsGitHygieneStale(inactive) = (%v, %q, %v), want inactive stale", stale, reason, err)
+		}
+	})
+}
+
+func TestHygiene_UnsupportedModeAndDirectoryGitignore(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unsupported mode and directory gitignore fail", func(t *testing.T) {
+		t.Parallel()
+
+		projDir := t.TempDir()
+		if _, err := RefreshGitHygiene(
+			t.Context(),
+			projDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			"bogus",
+			false,
+		); err == nil {
+			t.Fatalf("expected error for unsupported ignoreMode")
+		}
+
+		mustMkdirAll(t, filepath.Join(projDir, gitignoreFilename))
+
+		if _, err := RefreshGitHygiene(
+			t.Context(),
+			projDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeGitignore,
+			false,
+		); !errors.Is(err, fsx.ErrNotRegularFile) {
+			t.Fatalf("directory .gitignore err = %v, want ErrNotRegularFile", err)
+		}
+	})
 }

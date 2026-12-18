@@ -3,8 +3,10 @@ package project
 import (
 	"ars/internal/fsx"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -216,5 +218,89 @@ func TestLinkSkillsToTargets_DanglingLinkedSkillIdempotent(t *testing.T) {
 
 	if len(res2.Actions) != 0 {
 		t.Fatalf("second actions = %+v, want 0 (idempotent for dangling linked skill)", res2.Actions)
+	}
+}
+
+func TestSymlinks_DiscoverUnmanagedStaleAndDryRun(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	createTestStoreSkill(t, homeDir, testSkillAlpha)
+	createTestStoreSkill(t, homeDir, testSkillBeta)
+
+	// DryRun link should plan actions without creating target dir or symlink.
+	dryRes, err := LinkSkillsToTargets(
+		projDir,
+		homeDir,
+		[]string{testTargetAgents},
+		[]string{testSkillAlpha},
+		true,
+	)
+	if err != nil || len(dryRes.Actions) != 1 {
+		t.Fatalf("LinkSkillsToTargets(dryRun) = (%+v, %v), want 1 planned action", dryRes, err)
+	}
+
+	if _, statErr := os.Lstat(filepath.Join(projDir, ".agents")); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("dryRun created .agents: %v", statErr)
+	}
+
+	// Live link alpha + beta.
+	if _, err := LinkSkillsToTargets(
+		projDir,
+		homeDir,
+		[]string{testTargetAgents},
+		[]string{testSkillAlpha, testSkillBeta},
+		false,
+	); err != nil {
+		t.Fatalf("LinkSkillsToTargets(live): %v", err)
+	}
+
+	assertUnmanagedStaleAndBlocker(t, projDir, homeDir)
+}
+
+func assertUnmanagedStaleAndBlocker(t *testing.T, projDir, homeDir string) {
+	t.Helper()
+
+	// Add an unmanaged local skill directory containing SKILL.md.
+	unmanagedDir := filepath.Join(projDir, ".agents", "skills", "custom-local")
+	mustMkdirAll(t, unmanagedDir)
+	mustWriteFile(t, filepath.Join(unmanagedDir, "SKILL.md"), "---\nname: custom-local\n---\n")
+
+	count, targets, err := DiscoverUnmanagedSkills(projDir, homeDir, []string{testTargetAgents})
+	if err != nil || count != 1 || !slices.Equal(targets, []string{testTargetAgents}) {
+		t.Fatalf("DiscoverUnmanagedSkills = (%d, %v, %v), want (1, [%s], nil)", count, targets, err, testTargetAgents)
+	}
+
+	managed, unmanaged, err := InspectTarget(projDir, homeDir, testTargetAgents)
+	if err != nil || managed != 2 || unmanaged != 1 {
+		t.Fatalf("InspectTarget = (%d, %d, %v), want (2, 1, nil)", managed, unmanaged, err)
+	}
+
+	// With only alpha active, beta is a stale managed symlink.
+	stale, err := HasStaleManagedSymlinks(projDir, homeDir, []string{testTargetAgents}, []string{testSkillAlpha})
+	if err != nil || !stale {
+		t.Fatalf("HasStaleManagedSymlinks = (%v, %v), want (true, nil)", stale, err)
+	}
+
+	// RemoveTarget dryRun should not unlink managed symlinks.
+	rmDry, err := RemoveTarget(projDir, homeDir, testTargetAgents, true)
+	if err != nil || len(rmDry) != 2 {
+		t.Fatalf("RemoveTarget(dryRun) = (%d actions, %v), want 2", len(rmDry), err)
+	}
+
+	mustReadlink(t, filepath.Join(projDir, ".agents", "skills", testSkillAlpha))
+
+	// Non-directory path component should fail resolveContainedTargetDir.
+	mustWriteFile(t, filepath.Join(projDir, "blocker"), "file")
+
+	if _, err := LinkSkillsToTargets(
+		projDir,
+		homeDir,
+		[]string{"blocker/skills"},
+		[]string{testSkillAlpha},
+		false,
+	); err == nil {
+		t.Fatalf("expected error when target parent is a regular file")
 	}
 }

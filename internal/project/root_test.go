@@ -1,6 +1,7 @@
 package project
 
 import (
+	"ars/internal/schema"
 	"errors"
 	"os"
 	"path/filepath"
@@ -93,5 +94,56 @@ func TestCanonicalRoot(t *testing.T) {
 
 	if _, err := os.Stat(got); err != nil {
 		t.Fatalf("stat canonical root: %v", err)
+	}
+}
+
+func TestFindProjectRoot_RejectsSymlinkManifest(t *testing.T) {
+	t.Parallel()
+
+	extDir := t.TempDir()
+	extManifest := filepath.Join(extDir, ManifestFilename)
+	mustWriteFile(t, extManifest, `{"schemaVersion":1}`)
+
+	projDir := t.TempDir()
+	mustSymlink(t, extManifest, filepath.Join(projDir, ManifestFilename))
+
+	if _, err := FindProjectRoot(projDir); !errors.Is(err, schema.ErrCorruptJSON) {
+		t.Fatalf("FindProjectRoot(symlink ars.json) err = %v, want ErrCorruptJSON", err)
+	}
+
+	if _, err := schema.LoadManifest(filepath.Join(projDir, ManifestFilename)); !errors.Is(err, schema.ErrCorruptJSON) {
+		t.Fatalf("LoadManifest(symlink ars.json) err = %v, want ErrCorruptJSON", err)
+	}
+}
+
+func TestCanonicalRoot_EdgeCases(t *testing.T) {
+	t.Parallel()
+
+	if _, err := CanonicalRoot(""); err == nil {
+		t.Fatalf("CanonicalRoot(empty) expected error, got nil")
+	}
+
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	linkDir := filepath.Join(base, "link")
+
+	mustMkdirAll(t, realDir)
+	mustSymlink(t, realDir, linkDir)
+
+	wantReal, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	missingTail := filepath.Join(linkDir, "future", "nested")
+
+	got, err := CanonicalRoot(missingTail)
+	if err != nil {
+		t.Fatalf("CanonicalRoot(missingTail): %v", err)
+	}
+
+	want := filepath.Join(wantReal, "future", "nested")
+	if got != want {
+		t.Fatalf("CanonicalRoot(%s) = %q, want %q", missingTail, got, want)
 	}
 }

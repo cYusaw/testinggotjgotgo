@@ -60,14 +60,10 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 
 	manifestPath := filepath.Join(projectRoot, ManifestFilename)
 
-	// Guard against overwriting an existing manifest before any discovery or
-	// mutation.
-	if !opts.Force {
-		if _, statErr := os.Stat(manifestPath); statErr == nil {
-			return InitResult{}, fmt.Errorf("%w: %s", ErrManifestExists, manifestPath)
-		} else if !errors.Is(statErr, fs.ErrNotExist) {
-			return InitResult{}, fmt.Errorf("stat %s: %w", manifestPath, statErr)
-		}
+	// Guard against overwriting an existing or non-regular manifest before any
+	// discovery or mutation (matching SaveManifest even under --dry-run).
+	if err := preflightInitManifest(manifestPath, opts.Force); err != nil {
+		return InitResult{}, err
 	}
 
 	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, "config.json"))
@@ -95,11 +91,83 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 		UnmanagedTargets: []string{},
 	}
 
-	if err := applyInitMutations(ctx, opts, cfg, manifest, active, &res); err != nil {
+	if err := applyInitMutations(
+		ctx,
+		opts,
+		cfg,
+		manifest,
+		active,
+		&res,
+	); err != nil {
 		return InitResult{}, err
 	}
 
 	return res, nil
+}
+
+// preflightInitManifest checks ars.json with Lstat so existing files, dangling
+// symlinks, directories, and corrupt manifests fail consistently under live and
+// dry-run executions.
+func preflightInitManifest(manifestPath string, force bool) error {
+	info, err := os.Lstat(manifestPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+
+		return fmt.Errorf("lstat %s: %w", manifestPath, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf(
+			"%s: %w: refusing to overwrite non-regular file",
+			manifestPath,
+			schema.ErrCorruptJSON,
+		)
+	}
+
+	if !force {
+		return fmt.Errorf("%w: %s", ErrManifestExists, manifestPath)
+	}
+
+	if err := schema.CheckManifestWritable(manifestPath); err != nil {
+		return fmt.Errorf("inspect existing manifest: %w", err)
+	}
+
+	return nil
+}
+
+// preflightInitState validates target containment, ignore-file health, and
+// projects.json readability before Init writes ars.json to disk.
+func preflightInitState(
+	ctx context.Context,
+	opts InitOptions,
+	projectRoot string,
+	targets, active []string,
+	effectiveMode string,
+) error {
+	if err := preflightTargets(projectRoot, targets, !opts.DryRun && len(active) > 0); err != nil {
+		return err
+	}
+
+	if _, err := RefreshGitHygiene(
+		ctx,
+		projectRoot,
+		targets,
+		active,
+		effectiveMode,
+		true,
+	); err != nil {
+		return err
+	}
+
+	if !opts.DryRun {
+		if err := PreflightRegistry(opts.HomeDir); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // resolveInitRoot determines the target project directory: --dir when provided,
@@ -200,7 +268,16 @@ func applyInitMutations(
 	active []string,
 	res *InitResult,
 ) error {
-	if err := preflightTargets(res.ProjectRoot, manifest.Targets, !opts.DryRun && len(active) > 0); err != nil {
+	effectiveMode, _ := ResolveIgnoreMode(manifest, cfg)
+
+	if err := preflightInitState(
+		ctx,
+		opts,
+		res.ProjectRoot,
+		manifest.Targets,
+		active,
+		effectiveMode,
+	); err != nil {
 		return err
 	}
 
@@ -253,8 +330,6 @@ func applyInitMutations(
 
 		res.StaleSymlinksHint = stale
 	}
-
-	effectiveMode, _ := ResolveIgnoreMode(manifest, cfg)
 
 	hygieneRes, err := RefreshGitHygiene(
 		ctx,

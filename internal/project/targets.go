@@ -40,6 +40,7 @@ type TargetsResult struct {
 	EmptyTargetsWarning bool
 	WorktreeWarning     string
 	InGit               bool
+	ExcludeSkippedNoGit bool
 }
 
 // UnknownTargetsError is returned by RemoveTargets when none of the requested
@@ -101,7 +102,16 @@ func AddTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, error)
 
 	resolved := ResolveActive(m, cfg)
 
-	if err := preflightTargets(opts.ProjectRoot, added, !opts.DryRun && len(resolved.Active) > 0); err != nil {
+	if err := preflightTargetMutation(
+		ctx,
+		opts,
+		added,
+		m.Targets,
+		m,
+		cfg,
+		resolved.Active,
+		!opts.DryRun && len(resolved.Active) > 0,
+	); err != nil {
 		return TargetsResult{}, err
 	}
 
@@ -132,7 +142,14 @@ func AddTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, error)
 	res.Conflicts = linkRes.Conflicts
 	res.MissingStore = linkRes.MissingStore
 
-	if err := finalizeTargetMutation(ctx, opts, m, cfg, resolved.Active, &res); err != nil {
+	if err := finalizeTargetMutation(
+		ctx,
+		opts,
+		m,
+		cfg,
+		resolved.Active,
+		&res,
+	); err != nil {
 		return TargetsResult{}, err
 	}
 
@@ -162,6 +179,22 @@ func RemoveTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, err
 		}
 	}
 
+	remaining := dropTargets(m.Targets, matched)
+	resolved := ResolveActive(m, cfg)
+
+	if err := preflightTargetMutation(
+		ctx,
+		opts,
+		matched,
+		remaining,
+		m,
+		cfg,
+		resolved.Active,
+		false,
+	); err != nil {
+		return TargetsResult{}, err
+	}
+
 	res := newTargetsResult(nil, matched, unknown)
 
 	for _, t := range matched {
@@ -183,16 +216,21 @@ func RemoveTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, err
 		})
 	}
 
-	m.Targets = dropTargets(m.Targets, matched)
+	m.Targets = remaining
 	res.EmptyTargetsWarning = len(m.Targets) == 0
 
 	if err := saveManifestIfLive(opts, m); err != nil {
 		return TargetsResult{}, err
 	}
 
-	resolved := ResolveActive(m, cfg)
-
-	if err := finalizeTargetMutation(ctx, opts, m, cfg, resolved.Active, &res); err != nil {
+	if err := finalizeTargetMutation(
+		ctx,
+		opts,
+		m,
+		cfg,
+		resolved.Active,
+		&res,
+	); err != nil {
 		return TargetsResult{}, err
 	}
 
@@ -336,9 +374,47 @@ func finalizeTargetMutation(
 	res.Actions = append(res.Actions, hygieneRes.Actions...)
 	res.WorktreeWarning = hygieneRes.WorktreeWarning
 	res.InGit = hygieneRes.InGit
+	res.ExcludeSkippedNoGit = hygieneRes.ExcludeSkippedNoGit
 
 	if !opts.DryRun {
 		if err := RegisterProject(opts.HomeDir, opts.ProjectRoot, opts.Now); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// preflightTargetMutation validates target containment, ignore-file health, and
+// projects.json readability before mutating symlinks or ars.json.
+func preflightTargetMutation(
+	ctx context.Context,
+	opts TargetsOptions,
+	checkTargets, finalTargets []string,
+	m *schema.Manifest,
+	cfg *schema.Config,
+	active []string,
+	willCreateDirs bool,
+) error {
+	if err := preflightTargets(opts.ProjectRoot, checkTargets, willCreateDirs); err != nil {
+		return err
+	}
+
+	effectiveMode, _ := ResolveIgnoreMode(m, cfg)
+
+	if _, err := RefreshGitHygiene(
+		ctx,
+		opts.ProjectRoot,
+		finalTargets,
+		active,
+		effectiveMode,
+		true,
+	); err != nil {
+		return err
+	}
+
+	if !opts.DryRun {
+		if err := PreflightRegistry(opts.HomeDir); err != nil {
 			return err
 		}
 	}

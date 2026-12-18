@@ -144,3 +144,27 @@ func TestResolveIgnoreMode(t *testing.T) {
 		t.Fatalf("project = (%q, %q), want (gitignore, project)", mode, src)
 	}
 }
+
+func TestUpdateProfileSnapshots_UpdatesAndPrunes(t *testing.T) {
+	t.Parallel()
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{
+		"base":   {"beta", "alpha", "alpha"},
+		"unused": {"gamma"},
+	}
+
+	m := schema.NewManifest()
+	m.Profiles = []string{"base"}
+	m.ProfileSnapshots["stale-profile"] = []string{"old"}
+
+	UpdateProfileSnapshots(m, cfg)
+
+	if !slices.Equal(m.ProfileSnapshots["base"], []string{"alpha", "beta"}) {
+		t.Fatalf("ProfileSnapshots[base] = %v, want [alpha beta]", m.ProfileSnapshots["base"])
+	}
+
+	if _, exists := m.ProfileSnapshots["stale-profile"]; exists {
+		t.Fatalf("expected unattached stale-profile snapshot to be pruned")
+	}
+}

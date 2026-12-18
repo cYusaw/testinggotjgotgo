@@ -73,10 +73,28 @@ func NewManifest() *Manifest {
 	}
 }
 
+// CheckManifestWritable verifies that path (if present) is a regular,
+// parseable JSON object whose schemaVersion does not exceed CurrentSchemaVersion.
+func CheckManifestWritable(path string) error {
+	_, _, err := guardWriteVersion(path, CurrentSchemaVersion)
+
+	return err
+}
+
 // LoadManifest reads and parses <repo>/ars.json. Unlike library files, a
-// missing manifest returns an error wrapping os.ErrNotExist.
+// missing manifest returns an error wrapping os.ErrNotExist. Symlinks and
+// non-regular files are rejected to match SaveManifest's write guard.
 func LoadManifest(path string) (*Manifest, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // path is a resolved ars.json path
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("read manifest %s: %w", path, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: %w: refusing to read non-regular file", path, ErrCorruptJSON)
+	}
+
+	data, err := os.ReadFile(path) //nolint:gosec // path is a verified regular ars.json path
 	if err != nil {
 		return nil, fmt.Errorf("read manifest %s: %w", path, err)
 	}

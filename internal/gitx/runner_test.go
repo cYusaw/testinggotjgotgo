@@ -609,6 +609,65 @@ func TestExcludeInfo_OutsideAndCanceled(t *testing.T) {
 	})
 }
 
+func TestExcludeInfo_BareAndSymlinkedRoot(t *testing.T) {
+	t.Parallel()
+
+	t.Run("bare repository reports inGit false", func(t *testing.T) {
+		t.Parallel()
+
+		bareDir := filepath.Join(t.TempDir(), "bare.git")
+		runTestGit(t, filepath.Dir(bareDir), "init", "--bare", bareDir)
+
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), bareDir)
+		if err != nil || inGit || isLinked || excludePath != "" {
+			t.Fatalf(
+				"ExcludeInfo(bare) = (path=%q, linked=%v, inGit=%v, err=%v), want non-worktree no-op",
+				excludePath,
+				isLinked,
+				inGit,
+				err,
+			)
+		}
+	})
+
+	t.Run("symlinked nested project root resolves inside repository", func(t *testing.T) {
+		t.Parallel()
+
+		workDir := createTestWorkingRepo(t)
+
+		nested := filepath.Join(workDir, "apps", "web")
+		if err := os.MkdirAll(nested, 0o750); err != nil {
+			t.Fatalf("mkdir nested: %v", err)
+		}
+
+		linkDir := filepath.Join(t.TempDir(), "web-link")
+		if err := os.Symlink(nested, linkDir); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), linkDir)
+		if err != nil {
+			t.Fatalf("ExcludeInfo(symlink) error: %v", err)
+		}
+
+		if !inGit || isLinked {
+			t.Fatalf("ExcludeInfo(symlink) = (inGit=%v, isLinked=%v), want (true, false)", inGit, isLinked)
+		}
+
+		wantExclude := filepath.Join(workDir, ".git", "info", "exclude")
+
+		wantReal, err := filepath.EvalSymlinks(filepath.Dir(wantExclude))
+		if err != nil {
+			t.Fatalf("EvalSymlinks: %v", err)
+		}
+
+		wantPath := filepath.Join(wantReal, "exclude")
+		if excludePath != wantPath {
+			t.Fatalf("ExcludeInfo(symlink) path = %q, want %q", excludePath, wantPath)
+		}
+	})
+}
+
 func TestMissingGitFallbacks(t *testing.T) {
 	workDir := createTestWorkingRepo(t)
 	wtDir := filepath.Join(t.TempDir(), "linked-wt-nogit")

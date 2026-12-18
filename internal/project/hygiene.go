@@ -24,6 +24,19 @@ const (
 		"run 'ars config --project set ignoreMode gitignore' for per-worktree isolation"
 )
 
+// ErrCorruptIgnoreBlock indicates that an ignore file contains an unclosed
+// ars managed block marker, so ars refuses to modify it to avoid deleting
+// surrounding user rules.
+var ErrCorruptIgnoreBlock = errors.New("unclosed ars managed block")
+
+var gitignoreSegmentEscaper = strings.NewReplacer(
+	`\`, `\\`,
+	`*`, `\*`,
+	`?`, `\?`,
+	`[`, `\[`,
+	`]`, `\]`,
+)
+
 // HygieneResult describes the ignore-file updates performed (or planned under
 // dry-run) and any linked-worktree warning.
 type HygieneResult struct {
@@ -57,7 +70,13 @@ func RefreshGitHygiene(
 	effectiveMode string,
 	dryRun bool,
 ) (HygieneResult, error) {
-	plan, err := buildHygienePlan(ctx, projectRoot, targets, activeSkills, effectiveMode)
+	plan, err := buildHygienePlan(
+		ctx,
+		projectRoot,
+		targets,
+		activeSkills,
+		effectiveMode,
+	)
 	if err != nil {
 		return HygieneResult{}, err
 	}
@@ -122,7 +141,13 @@ func IsGitHygieneStale(
 		targets = m.Targets
 	}
 
-	plan, err := buildHygienePlan(ctx, projectRoot, targets, activeSkills, effectiveMode)
+	plan, err := buildHygienePlan(
+		ctx,
+		projectRoot,
+		targets,
+		activeSkills,
+		effectiveMode,
+	)
 	if err != nil {
 		return false, "", err
 	}
@@ -228,10 +253,15 @@ func buildIgnoreEntries(targets, activeSkills []string, relPrefix string) []stri
 
 	entries := make([]string, 0, len(sortedTargets)*len(sortedSkills))
 
+	escapedPrefix := ""
+	if relPrefix != "" && relPrefix != "." {
+		escapedPrefix = gitignoreSegmentEscaper.Replace(relPrefix)
+	}
+
 	for _, target := range sortedTargets {
 		for _, skill := range sortedSkills {
-			if relPrefix != "" && relPrefix != "." {
-				entries = append(entries, "/"+relPrefix+"/"+target+"/"+skill)
+			if escapedPrefix != "" {
+				entries = append(entries, "/"+escapedPrefix+"/"+target+"/"+skill)
 			} else {
 				entries = append(entries, "/"+target+"/"+skill)
 			}
@@ -260,13 +290,19 @@ func applyIgnoreBlock(
 	)
 
 	if active && len(entries) > 0 {
-		updated, changed = upsertManagedBlock(existing, relRoot, entries)
+		updated, changed, err = upsertManagedBlock(existing, relRoot, entries)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
 	} else {
 		if !exists {
 			return nil, nil
 		}
 
-		updated, changed = removeManagedBlock(existing, relRoot)
+		updated, changed, err = removeManagedBlock(existing, relRoot)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
 	}
 
 	if !changed {
@@ -278,7 +314,12 @@ func applyIgnoreBlock(
 			return nil, fmt.Errorf("create parent directory for %s: %w", path, err)
 		}
 
-		if err := fsx.WriteFileAtomic(path, []byte(updated), 0o644, true); err != nil {
+		if err := fsx.WriteFileAtomic(
+			path,
+			[]byte(updated),
+			0o644,
+			true,
+		); err != nil {
 			return nil, fmt.Errorf("write %s: %w", path, err)
 		}
 	}
@@ -308,7 +349,11 @@ func checkIgnoreFileStale(path, relRoot string, entries []string, active bool) (
 	}
 
 	if active && len(entries) > 0 {
-		_, changed := upsertManagedBlock(existing, relRoot, entries)
+		_, changed, err := upsertManagedBlock(existing, relRoot, entries)
+		if err != nil {
+			return false, "", fmt.Errorf("%s: %w", path, err)
+		}
+
 		if changed {
 			return true, fmt.Sprintf("%s is out of date for root %s", path, relRoot), nil
 		}
@@ -320,9 +365,17 @@ func checkIgnoreFileStale(path, relRoot string, entries []string, active bool) (
 		return false, "", nil
 	}
 
-	_, changed := removeManagedBlock(existing, relRoot)
+	_, changed, err := removeManagedBlock(existing, relRoot)
+	if err != nil {
+		return false, "", fmt.Errorf("%s: %w", path, err)
+	}
+
 	if changed {
-		return true, fmt.Sprintf("inactive ignore file %s still contains ars managed block for root %s", path, relRoot), nil
+		return true, fmt.Sprintf(
+			"inactive ignore file %s still contains ars managed block for root %s",
+			path,
+			relRoot,
+		), nil
 	}
 
 	return false, "", nil
@@ -448,26 +501,36 @@ func formatManagedBlock(relRoot string, entries []string, eol string) []rawLine 
 
 // upsertManagedBlock inserts or replaces the delimited block for relRoot in
 // content while leaving all surrounding lines and their line endings untouched.
-func upsertManagedBlock(content, relRoot string, entries []string) (string, bool) {
+// Any duplicate complete blocks for relRoot are collapsed into the first block.
+func upsertManagedBlock(content, relRoot string, entries []string) (string, bool, error) {
 	eol := detectLineEnding(content)
 	blockLines := formatManagedBlock(relRoot, entries, eol)
 	lines := splitRawLines(content)
-	startIdx, endIdx := findBlockRange(lines, relRoot)
 
-	if startIdx >= 0 && endIdx >= startIdx {
-		out := make([]rawLine, 0, len(lines)-(endIdx-startIdx+1)+len(blockLines))
-		out = append(out, lines[:startIdx]...)
-		out = append(out, blockLines...)
-		out = append(out, lines[endIdx+1:]...)
-		updated := joinRawLines(out)
-
-		return updated, updated != content
+	ranges, err := findBlockRanges(lines, relRoot)
+	if err != nil {
+		return "", false, err
 	}
 
-	out := appendManagedBlock(lines, blockLines, eol)
+	if len(ranges) == 0 {
+		out := appendManagedBlock(lines, blockLines, eol)
+		updated := joinRawLines(out)
+
+		return updated, updated != content, nil
+	}
+
+	// Strip any duplicate blocks from back to front first, then replace the
+	// first block in place.
+	cleaned := removeRanges(lines, ranges[1:])
+	first := ranges[0]
+
+	out := make([]rawLine, 0, len(cleaned)-(first[1]-first[0]+1)+len(blockLines))
+	out = append(out, cleaned[:first[0]]...)
+	out = append(out, blockLines...)
+	out = append(out, cleaned[first[1]+1:]...)
 	updated := joinRawLines(out)
 
-	return updated, updated != content
+	return updated, updated != content, nil
 }
 
 // appendManagedBlock appends blockLines to lines, ensuring a trailing newline
@@ -487,40 +550,60 @@ func appendManagedBlock(lines, blockLines []rawLine, eol string) []rawLine {
 	return append(out, blockLines...)
 }
 
-// removeManagedBlock removes the delimited block for relRoot from content
-// without modifying surrounding user content or line endings.
-func removeManagedBlock(content, relRoot string) (string, bool) {
+// removeManagedBlock removes all complete delimited blocks for relRoot from
+// content without modifying surrounding user content or line endings.
+func removeManagedBlock(content, relRoot string) (string, bool, error) {
 	lines := splitRawLines(content)
-	startIdx, endIdx := findBlockRange(lines, relRoot)
 
-	if startIdx < 0 || endIdx < startIdx {
-		return content, false
+	ranges, err := findBlockRanges(lines, relRoot)
+	if err != nil {
+		return "", false, err
 	}
 
-	before := lines[:startIdx]
-	after := lines[endIdx+1:]
-
-	// Trim a single separator blank line that ars inserted before the block
-	// when the block was at the end of the file or followed by another blank line.
-	if len(before) > 0 && before[len(before)-1].text == "" && (len(after) == 0 || after[0].text == "") {
-		before = before[:len(before)-1]
+	if len(ranges) == 0 {
+		return content, false, nil
 	}
 
-	out := make([]rawLine, 0, len(before)+len(after))
-	out = append(out, before...)
-	out = append(out, after...)
-
+	out := removeRanges(lines, ranges)
 	updated := joinRawLines(out)
 
-	return updated, updated != content
+	return updated, updated != content, nil
 }
 
-// findBlockRange locates the inclusive [start, end] line indices of the
-// delimited block for relRoot, or (-1, -1) if no complete block exists.
-func findBlockRange(lines []rawLine, relRoot string) (int, int) {
+// removeRanges removes sorted, non-overlapping inclusive line ranges from lines
+// back-to-front, trimming a single separator blank line when appropriate.
+func removeRanges(lines []rawLine, ranges [][2]int) []rawLine {
+	out := slices.Clone(lines)
+
+	for _, r := range slices.Backward(ranges) {
+		startIdx, endIdx := r[0], r[1]
+		before := out[:startIdx]
+		after := out[endIdx+1:]
+
+		// Trim a single separator blank line that ars inserted before the block
+		// when the block was at the end of the file or followed by another blank line.
+		if len(before) > 0 && before[len(before)-1].text == "" && (len(after) == 0 || after[0].text == "") {
+			before = before[:len(before)-1]
+		}
+
+		next := make([]rawLine, 0, len(before)+len(after))
+		next = append(next, before...)
+		next = append(next, after...)
+		out = next
+	}
+
+	return out
+}
+
+// findBlockRanges locates all complete inclusive [start, end] line ranges for
+// relRoot. An unclosed start marker returns ErrCorruptIgnoreBlock so ars never
+// silently consumes surrounding user rules.
+func findBlockRanges(lines []rawLine, relRoot string) ([][2]int, error) {
 	startMarker := blockStartMarker(relRoot)
 	endMarker := blockEndMarker(relRoot)
 	startIdx := -1
+
+	var ranges [][2]int
 
 	for i, line := range lines {
 		if startIdx < 0 {
@@ -531,10 +614,19 @@ func findBlockRange(lines []rawLine, relRoot string) (int, int) {
 			continue
 		}
 
+		if line.text == startMarker {
+			return nil, fmt.Errorf("%w for root %q", ErrCorruptIgnoreBlock, relRoot)
+		}
+
 		if line.text == endMarker {
-			return startIdx, i
+			ranges = append(ranges, [2]int{startIdx, i})
+			startIdx = -1
 		}
 	}
 
-	return -1, -1
+	if startIdx >= 0 {
+		return nil, fmt.Errorf("%w for root %q", ErrCorruptIgnoreBlock, relRoot)
+	}
+
+	return ranges, nil
 }

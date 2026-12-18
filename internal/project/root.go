@@ -5,6 +5,7 @@
 package project
 
 import (
+	"ars/internal/schema"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -91,9 +92,19 @@ func FindProjectRoot(startDir string) (string, error) {
 	for {
 		manifestPath := filepath.Join(cur, ManifestFilename)
 
-		info, err := os.Stat(manifestPath)
-		if err == nil && !info.IsDir() {
-			return cur, nil
+		info, err := os.Lstat(manifestPath)
+		if err == nil {
+			if info.Mode().IsRegular() {
+				return cur, nil
+			}
+
+			if !info.IsDir() {
+				return "", fmt.Errorf(
+					"%s: %w: refusing to follow non-regular manifest",
+					manifestPath,
+					schema.ErrCorruptJSON,
+				)
+			}
 		}
 
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {

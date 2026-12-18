@@ -5,8 +5,11 @@ package project
 
 import (
 	"ars/internal/schema"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -21,6 +24,31 @@ type RegisteredProject struct {
 	Root       string
 	Manifest   *schema.Manifest
 	LastSynced string
+}
+
+// PreflightRegistry verifies that <homeDir>/projects.json (when present) is a
+// regular, parseable registry file before mutating ars.json.
+func PreflightRegistry(homeDir string) error {
+	projectsPath := filepath.Join(homeDir, ProjectsFilename)
+
+	info, err := os.Lstat(projectsPath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("lstat projects registry: %w", err)
+	}
+
+	if err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf(
+			"%s: %w: refusing to overwrite non-regular file",
+			projectsPath,
+			schema.ErrCorruptJSON,
+		)
+	}
+
+	if _, err := schema.LoadProjectsFile(projectsPath); err != nil {
+		return fmt.Errorf("load projects registry: %w", err)
+	}
+
+	return nil
 }
 
 // RegisterProject canonicalizes projectRoot and updates its lastSynced entry

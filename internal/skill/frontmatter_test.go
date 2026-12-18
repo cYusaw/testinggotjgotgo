@@ -745,3 +745,18 @@ func TestParseSkillMDDoubleQuotedEscapedNewlineFollowedByBlanks(t *testing.T) {
 		t.Errorf("twoBlanks Description = %q, want %q", got2.Description, "a\n\nb")
 	}
 }
+
+func TestParseSkillMDMultilineQuotedPostIndentTab(t *testing.T) {
+	t.Parallel()
+
+	input := "---\nname: demo\ndescription: \"a\\\n  \tb\"\n---\n"
+
+	got, err := ParseSkillMD([]byte(input))
+	if err != nil {
+		t.Fatalf("ParseSkillMD(post-indent tab) error = %v", err)
+	}
+
+	if got.Description != "ab" {
+		t.Errorf("Description = %q, want %q", got.Description, "ab")
+	}
+}

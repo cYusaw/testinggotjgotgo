@@ -297,3 +297,46 @@ func TestCheckBrokenLinksTrailingSlashSymlinkDotDotAndHTMLComments(t *testing.T)
 		t.Fatalf("expected 7 broken-link findings, got %d: %+v", len(findings), findings)
 	}
 }
+
+func TestExtractRelativeLinksHTMLCommentEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		body string
+		want []markdownLink
+	}{
+		{
+			name: "backslash-escaped comment open",
+			body: "Start comments with \\<!-- and see [a](missing1.md).\n",
+			want: []markdownLink{{target: "missing1.md", line: 1}},
+		},
+		{
+			name: "unclosed mid-line comment stays literal",
+			body: "Use <!-- to open a comment, then see [b](missing2.md).\n",
+			want: []markdownLink{{target: "missing2.md", line: 1}},
+		},
+		{
+			name: "fence marker inside block html comment does not swallow closing delimiter",
+			body: "<!--\n```\n-->\n[c](missing3.md)\n",
+			want: []markdownLink{{target: "missing3.md", line: 4}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := extractRelativeLinks(tc.body, 1)
+			if len(got) != len(tc.want) {
+				t.Fatalf("extractRelativeLinks() = %+v, want %+v", got, tc.want)
+			}
+
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("link[%d] = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}

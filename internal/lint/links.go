@@ -217,10 +217,11 @@ func extractRelativeLinks(body string, startLine int) []markdownLink {
 // with empty lines while preserving exact newline counts for line numbering.
 func blankFencedCodeBlocks(body string) string {
 	var (
-		b         strings.Builder
-		inFence   bool
-		fenceChar byte
-		fenceLen  int
+		b             strings.Builder
+		inFence       bool
+		inHTMLComment bool
+		fenceChar     byte
+		fenceLen      int
 	)
 
 	b.Grow(len(body))
@@ -234,6 +235,15 @@ func blankFencedCodeBlocks(body string) string {
 
 		first = false
 		line := strings.TrimSuffix(rawLine, "\r")
+
+		if !inFence {
+			inHTMLComment = updateBlockHTMLCommentState(inHTMLComment, line)
+			if inHTMLComment {
+				b.WriteString(line)
+
+				continue
+			}
+		}
 
 		if ch, count, ok := detectFenceMarker(line, !inFence); ok {
 			if !inFence {
@@ -259,6 +269,29 @@ func blankFencedCodeBlocks(body string) string {
 	}
 
 	return b.String()
+}
+
+// updateBlockHTMLCommentState tracks CommonMark Type 2 HTML comment blocks
+// (starting with 0-3 spaces + "<!--") so fence markers inside HTML comments do
+// not open fenced code blocks and swallow the closing "-->".
+func updateBlockHTMLCommentState(inComment bool, line string) bool {
+	if inComment {
+		return !strings.Contains(line, "-->")
+	}
+
+	trimmed := strings.TrimLeft(line, " ")
+	spaces := len(line) - len(trimmed)
+
+	if spaces > 3 || !strings.HasPrefix(trimmed, "<!--") {
+		return false
+	}
+
+	afterOpen := trimmed[len("<!--"):]
+	if strings.HasPrefix(afterOpen, ">") || strings.HasPrefix(afterOpen, "->") {
+		return false
+	}
+
+	return !strings.Contains(afterOpen, "-->")
 }
 
 // detectFenceMarker checks whether line starts with up to 3 leading spaces
@@ -316,12 +349,13 @@ func stripInlineCodeAndHTMLComments(text string) string {
 
 	i := 0
 	for i < len(text) {
-		if text[i] == '<' && strings.HasPrefix(text[i:], "<!--") {
-			end := htmlCommentEnd(text, i)
-			writeBlankPreservingNewlines(&b, text[i:end])
-			i = end
+		if text[i] == '<' && !isBackslashEscaped(text, i) && strings.HasPrefix(text[i:], "<!--") {
+			if end, ok := htmlCommentEnd(text, i); ok {
+				writeBlankPreservingNewlines(&b, text[i:end])
+				i = end
 
-			continue
+				continue
+			}
 		}
 
 		if text[i] != '`' || isBackslashEscaped(text, i) {
@@ -354,21 +388,37 @@ func stripInlineCodeAndHTMLComments(text string) string {
 // htmlCommentEnd returns the exclusive end byte offset of the HTML comment
 // starting with "<!--" at text[start:], supporting CommonMark/HTML5 abrupt
 // closing forms "<!-->" and "<!--->" as well as standard "<!-- ... -->".
-func htmlCommentEnd(text string, start int) int {
+// An unclosed "<!--" extends to EOF only when it begins a CommonMark Type 2
+// HTML block (0-3 leading spaces at line start); unclosed mid-line "<!--"
+// stays literal text.
+func htmlCommentEnd(text string, start int) (int, bool) {
 	afterOpen := start + len("<!--")
 	if afterOpen < len(text) && text[afterOpen] == '>' {
-		return afterOpen + 1
+		return afterOpen + 1, true
 	}
 
 	if afterOpen+1 < len(text) && text[afterOpen] == '-' && text[afterOpen+1] == '>' {
-		return afterOpen + 2
+		return afterOpen + 2, true
 	}
 
 	if closeRel := strings.Index(text[afterOpen:], "-->"); closeRel >= 0 {
-		return afterOpen + closeRel + len("-->")
+		return afterOpen + closeRel + len("-->"), true
 	}
 
-	return len(text)
+	if isLineStartHTMLComment(text, start) {
+		return len(text), true
+	}
+
+	return 0, false
+}
+
+// isLineStartHTMLComment reports whether start is preceded on its line by at
+// most 3 ASCII spaces (CommonMark Type 2 HTML block start condition).
+func isLineStartHTMLComment(text string, start int) bool {
+	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
+	prefix := text[lineStart:start]
+
+	return len(prefix) <= 3 && strings.TrimLeft(prefix, " ") == ""
 }
 
 // writeBlankPreservingNewlines writes spaces for a stripped span while keeping

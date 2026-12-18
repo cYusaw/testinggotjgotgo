@@ -1199,7 +1199,7 @@ func nextQuotedContinuationLine(
 			continue
 		}
 
-		if err := checkNoTabIndent(cur); err != nil {
+		if err := checkBlockScalarIndent(cur, parentIndent, 0); err != nil {
 			return 0, 0, err
 		}
 

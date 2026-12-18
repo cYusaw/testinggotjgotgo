@@ -82,7 +82,7 @@ func GlobalFlagDefs() []FlagDef {
 		{Long: "home", Kind: FlagString, Usage: "Override ~/.ars library directory"},
 		{Long: "cwd", Short: "C", Kind: FlagString, Usage: "Run as if started in directory"},
 		{Long: cmdHelpName, Short: "h", Kind: FlagBool, Usage: "Show help"},
-		{Long: "version", Short: "V", Kind: FlagBool, Usage: "Print version"},
+		{Long: cmdVersionName, Short: "V", Kind: FlagBool, Usage: "Print version"},
 	}
 }
 
@@ -90,6 +90,13 @@ func GlobalFlagDefs() []FlagDef {
 // variables, validating mutually exclusive flags such as -q and -v. The --home
 // flag takes precedence over ARS_HOME; Cwd has no environment fallback.
 func ResolveGlobalOptions(parsed *ParsedFlags) (GlobalOptions, error) {
+	if home, ok := parsed.Strings["home"]; ok && strings.TrimSpace(home) == "" {
+		return GlobalOptions{}, &UsageError{
+			Message: "--home cannot be empty",
+			Hint:    "Pass a non-empty directory path or omit --home.",
+		}
+	}
+
 	opts := GlobalOptions{
 		DryRun:  parsed.Bools["dry-run"],
 		JSON:    parsed.Bools["json"],
@@ -100,7 +107,7 @@ func ResolveGlobalOptions(parsed *ParsedFlags) (GlobalOptions, error) {
 		Home:    cmp.Or(parsed.Strings["home"], os.Getenv("ARS_HOME")),
 		Cwd:     parsed.Strings["cwd"],
 		Help:    parsed.Bools[cmdHelpName],
-		Version: parsed.Bools["version"],
+		Version: parsed.Bools[cmdVersionName],
 	}
 
 	if opts.Quiet && opts.Verbose {

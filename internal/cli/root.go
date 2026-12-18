@@ -25,6 +25,8 @@ import (
 // Version is overridden at build time via ldflags.
 var Version = "0.1.0-dev"
 
+const cmdVersionName = "version"
+
 // commandSpec registers a top-level subcommand, its help metadata, and handler.
 type commandSpec struct {
 	name    string
@@ -127,8 +129,8 @@ func defaultRegistry() map[string]commandSpec {
 			usage:   "ars help [command]",
 			run:     runHelp,
 		},
-		"version": {
-			name:    "version",
+		cmdVersionName: {
+			name:    cmdVersionName,
 			summary: "Print the ars version",
 			usage:   "ars version [--json]",
 			run:     runVersion,
@@ -174,11 +176,11 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 
 	// --help short-circuits before spec.run and still rejects --json for
 	// consistency with "ars help --json".
-	if global.Help && spec.name != cmdHelpName {
+	if global.Help {
 		return dispatchCommandHelp(ctx, env, spec, global.JSON)
 	}
 
-	if global.Version {
+	if global.Version && spec.name != cmdVersionName {
 		if err := writeVersionOutput(env); err != nil {
 			return handleCommandError(ctx, env, err, global.JSON)
 		}
@@ -226,6 +228,10 @@ func dispatchNoCommand(ctx context.Context, env *runEnv, args []string) int {
 
 	env.global = global
 
+	if global.Help {
+		return dispatchRootHelp(ctx, env, global.JSON)
+	}
+
 	if global.Version {
 		if err := runVersion(ctx, env, parsed); err != nil {
 			return handleCommandError(ctx, env, err, global.JSON)
@@ -238,7 +244,12 @@ func dispatchNoCommand(ctx context.Context, env *runEnv, args []string) int {
 		return dispatchUnknownCommand(ctx, env, parsed.Positionals[0], args)
 	}
 
-	if global.JSON {
+	return dispatchRootHelp(ctx, env, global.JSON)
+}
+
+// dispatchRootHelp prints root usage or rejects --json for help.
+func dispatchRootHelp(ctx context.Context, env *runEnv, jsonMode bool) int {
+	if jsonMode {
 		return handleCommandError(
 			ctx,
 			env,
@@ -257,7 +268,15 @@ func dispatchNoCommand(ctx context.Context, env *runEnv, args []string) int {
 // dispatchUnknownCommand reports an unknown subcommand with up to three
 // spelling suggestions from the command registry.
 func dispatchUnknownCommand(ctx context.Context, env *runEnv, cmdName string, args []string) int {
-	candidates := registeredCommandNames(env.registry)
+	allNames := registeredCommandNames(env.registry)
+	candidates := make([]string, 0, len(allNames))
+
+	for _, name := range allNames {
+		if name != cmdName {
+			candidates = append(candidates, name)
+		}
+	}
+
 	err := &UsageError{
 		Message:     fmt.Sprintf("unknown command %q", cmdName),
 		Suggestions: naming.Suggest(cmdName, candidates, 3),

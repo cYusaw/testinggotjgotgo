@@ -499,3 +499,95 @@ func TestGlobalVersionFlagWithSubcommands(t *testing.T) {
 		})
 	}
 }
+
+func TestHelpVersionPrecedenceEmptyHomeAndDoubleDashUnknown(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name          string
+		args          []string
+		wantCode      int
+		wantStdout    string
+		wantStderr    string
+		wantNotStderr string
+	}{
+		{
+			name:       "root --help wins over --version",
+			args:       []string{testHelpArg, testFlagVersion},
+			wantCode:   ExitOK,
+			wantStdout: "Usage: ars <command> [flags]",
+		},
+		{
+			name:       "root --help --version --json rejects json for help",
+			args:       []string{testHelpArg, testFlagVersion, testFlagJSON},
+			wantCode:   ExitUsage,
+			wantStderr: `command "help" does not support --json`,
+		},
+		{
+			name:       "root --help wins over post-double-dash positional",
+			args:       []string{testHelpArg, "--", "badcmd"},
+			wantCode:   ExitOK,
+			wantStdout: "Usage: ars <command> [flags]",
+		},
+		{
+			name:       "help --help prints help command usage",
+			args:       []string{"help", testHelpArg},
+			wantCode:   ExitOK,
+			wantStdout: "Usage: ars help [command]",
+		},
+		{
+			name:       "help --help --version prints help command usage",
+			args:       []string{"help", testHelpArg, testFlagVersion},
+			wantCode:   ExitOK,
+			wantStdout: "Usage: ars help [command]",
+		},
+		{
+			name:       "version --version extra rejects positional argument",
+			args:       []string{testCmdVersion, testFlagVersion, "extra"},
+			wantCode:   ExitUsage,
+			wantStderr: "version does not accept positional arguments",
+		},
+		{
+			name:          "double dash before valid command does not self-suggest",
+			args:          []string{"--", testCmdLint},
+			wantCode:      ExitUsage,
+			wantStderr:    `unknown command "lint"`,
+			wantNotStderr: "Did you mean: lint?",
+		},
+		{
+			name:       "explicit empty --home returns usage error",
+			args:       []string{"--home", "", testCmdVersion},
+			wantCode:   ExitUsage,
+			wantStderr: "--home cannot be empty",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout, stderr bytes.Buffer
+
+			code := runWithOptions(t.Context(), tc.args, runOptions{
+				stdin:  strings.NewReader(""),
+				stdout: &stdout,
+				stderr: &stderr,
+			})
+			if code != tc.wantCode {
+				t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", code, tc.wantCode, stdout.String(), stderr.String())
+			}
+
+			if tc.wantStdout != "" && !strings.Contains(stdout.String(), tc.wantStdout) {
+				t.Errorf("stdout = %q, want %q", stdout.String(), tc.wantStdout)
+			}
+
+			if tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tc.wantStderr)
+			}
+
+			if tc.wantNotStderr != "" && strings.Contains(stderr.String(), tc.wantNotStderr) {
+				t.Errorf("stderr = %q, must not contain %q", stderr.String(), tc.wantNotStderr)
+			}
+		})
+	}
+}

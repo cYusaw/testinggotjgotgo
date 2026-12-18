@@ -67,9 +67,9 @@ func formatYAMLScalar(s string) string {
 }
 
 // needsYAMLQuoting reports whether s requires quoting to round-trip safely
-// through ParseSkillMD.
+// through ParseSkillMD and standard YAML 1.2 Core Schema parsers.
 func needsYAMLQuoting(s string) bool {
-	if s == "" || strings.TrimSpace(s) != s || isYAMLReservedLiteral(s) {
+	if s == "" || strings.TrimSpace(s) != s || isYAMLReservedLiteral(s) || isYAMLNumericLiteral(s) {
 		return true
 	}
 
@@ -100,4 +100,105 @@ func isYAMLReservedLiteral(s string) bool {
 	default:
 		return false
 	}
+}
+
+// isYAMLNumericLiteral reports whether s matches a YAML 1.2 Core Schema
+// integer, floating-point, infinity, or NaN literal.
+func isYAMLNumericLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	switch strings.ToLower(s) {
+	case ".inf", "+.inf", "-.inf", ".nan":
+		return true
+	}
+
+	if strings.HasPrefix(s, "0x") && len(s) > 2 && isAllHexDigits(s[2:]) {
+		return true
+	}
+
+	if strings.HasPrefix(s, "0o") && len(s) > 2 && isAllOctalDigits(s[2:]) {
+		return true
+	}
+
+	return isYAMLDecimalNumber(s)
+}
+
+// isYAMLDecimalNumber reports whether s matches a YAML 1.2 decimal integer or
+// floating-point literal: [+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?.
+func isYAMLDecimalNumber(s string) bool {
+	i := skipOptionalSign(s, 0)
+	if i >= len(s) {
+		return false
+	}
+
+	i, digitsBefore := skipASCIIDigits(s, i)
+	digitsAfter := 0
+
+	if i < len(s) && s[i] == '.' {
+		i, digitsAfter = skipASCIIDigits(s, i+1)
+	}
+
+	if digitsBefore == 0 && digitsAfter == 0 {
+		return false
+	}
+
+	if i == len(s) {
+		return true
+	}
+
+	return isYAMLExponent(s[i:])
+}
+
+func skipOptionalSign(s string, i int) int {
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		return i + 1
+	}
+
+	return i
+}
+
+func skipASCIIDigits(s string, i int) (int, int) {
+	start := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+
+	return i, i - start
+}
+
+func isYAMLExponent(s string) bool {
+	if len(s) < 2 || (s[0] != 'e' && s[0] != 'E') {
+		return false
+	}
+
+	i := skipOptionalSign(s, 1)
+	end, digits := skipASCIIDigits(s, i)
+
+	return digits > 0 && end == len(s)
+}
+
+func isAllHexDigits(s string) bool {
+	for i := range len(s) {
+		ch := s[i]
+		isDigit := ch >= '0' && ch <= '9'
+		isHex := (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+
+		if !isDigit && !isHex {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isAllOctalDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '7' {
+			return false
+		}
+	}
+
+	return true
 }

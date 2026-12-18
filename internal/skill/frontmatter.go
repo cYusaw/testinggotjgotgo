@@ -390,34 +390,41 @@ func parseEntryValue(lines []sourceLine, idx int, rawVal string) (string, bool, 
 func parseInlineEntryValue(lines []sourceLine, idx int, rawVal string, lineNum int) (string, bool, int, error) {
 	switch rawVal[0] {
 	case '"':
-		val, err := parseDoubleQuoted(rawVal, lineNum)
+		val, nextIdx, err := parseMultilineDoubleQuoted(lines, idx, rawVal, 0)
 
-		return val, err == nil, idx + 1, err
+		return val, err == nil, nextIdx, err
 	case '\'':
-		val, err := parseSingleQuoted(rawVal, lineNum)
+		val, nextIdx, err := parseMultilineSingleQuoted(lines, idx, rawVal, 0)
 
-		return val, err == nil, idx + 1, err
+		return val, err == nil, nextIdx, err
 	case '[', '{':
 		nextIdx, err := consumeFlowCollection(lines, idx, rawVal)
 
 		return "", false, nextIdx, err
 	}
 
-	val, err := parsePlainScalar(rawVal, lineNum)
+	val, hasComment, err := parsePlainScalar(rawVal, lineNum)
 	if err != nil {
 		return "", false, 0, err
 	}
 
-	fullVal, nextIdx, hasCont, err := consumePlainContinuation(lines, idx, val)
-	if err != nil {
-		return "", false, 0, err
+	nextIdx := idx + 1
+	hasCont := false
+
+	if !hasComment {
+		var contErr error
+
+		val, nextIdx, hasCont, contErr = consumePlainContinuation(lines, idx, 0, val)
+		if contErr != nil {
+			return "", false, 0, contErr
+		}
 	}
 
-	if !hasCont && isYAMLNullLiteral(fullVal) {
+	if !hasCont && isYAMLNullLiteral(val) {
 		return "", false, nextIdx, nil
 	}
 
-	return fullVal, true, nextIdx, nil
+	return val, true, nextIdx, nil
 }
 
 // blockScalarHeader holds parsed options from a | or > block scalar header.
@@ -481,12 +488,19 @@ func parseBlockScalar(lines []sourceLine, idx int, rawHeader string) (string, in
 
 	blockIndent := hdr.explicitInd
 	nextIdx := idx + 1
+	maxLeadingBlankSpaces := 0
+	maxLeadingBlankLine := 0
 
 	var rawLines []string
 
 	for nextIdx < len(lines) {
 		cur := lines[nextIdx]
-		if strings.TrimSpace(cur.text) == "" {
+		if isSpaceOnlyLine(cur.text) {
+			if blockIndent == 0 && len(cur.text) > maxLeadingBlankSpaces {
+				maxLeadingBlankSpaces = len(cur.text)
+				maxLeadingBlankLine = cur.lineNum
+			}
+
 			rawLines = append(rawLines, cur.text)
 			nextIdx++
 
@@ -503,6 +517,13 @@ func parseBlockScalar(lines []sourceLine, idx int, rawHeader string) (string, in
 		}
 
 		if blockIndent == 0 {
+			if maxLeadingBlankSpaces > indent {
+				return "", 0, &FrontmatterError{
+					Line:    maxLeadingBlankLine,
+					Message: "leading blank line in block scalar exceeds block indentation",
+				}
+			}
+
 			blockIndent = indent
 		}
 
@@ -837,21 +858,31 @@ func validateQuotedTrailing(rest string, lineNum int) error {
 
 // parsePlainScalar parses an unquoted YAML scalar, stripping any
 // whitespace-preceded inline # comment and rejecting unclosed flow delimiters.
-func parsePlainScalar(raw string, lineNum int) (string, error) {
+// The second return value reports whether an inline # comment was present,
+// which terminates the plain scalar under YAML 1.2.
+func parsePlainScalar(raw string, lineNum int) (string, bool, error) {
 	val := raw
+	hasComment := false
 
 	quoteAware := len(val) > 0 && (val[0] == '[' || val[0] == '{')
 	if commentIdx := findInlineComment(val, quoteAware); commentIdx >= 0 {
 		val = val[:commentIdx]
+		hasComment = true
 	}
 
 	val = strings.TrimSpace(val)
 
 	if err := checkBalancedFlow(val, lineNum); err != nil {
-		return "", err
+		return "", false, err
 	}
 
-	return val, nil
+	return val, hasComment, nil
+}
+
+// isSpaceOnlyLine reports whether line contains zero or more ASCII spaces and
+// no other characters (tabs are non-empty content in YAML block scalars).
+func isSpaceOnlyLine(line string) bool {
+	return strings.TrimLeft(line, " ") == ""
 }
 
 // checkBlockScalarIndent rejects tab indentation before blockIndent while
@@ -877,8 +908,9 @@ func checkBlockScalarIndent(line sourceLine, parentIndent, blockIndent int) erro
 }
 
 // consumePlainContinuation reads indented continuation lines following a
-// top-level plain scalar and folds them according to YAML plain-scalar rules.
-func consumePlainContinuation(lines []sourceLine, idx int, firstVal string) (string, int, bool, error) {
+// plain scalar at parentIndent and folds them according to YAML plain-scalar
+// rules, stopping at comments or lines not more indented than parentIndent.
+func consumePlainContinuation(lines []sourceLine, idx, parentIndent int, firstVal string) (string, int, bool, error) {
 	nextIdx := idx + 1
 	blankRun := 0
 	hasCont := false
@@ -902,37 +934,291 @@ func consumePlainContinuation(lines []sourceLine, idx int, firstVal string) (str
 			return "", 0, false, err
 		}
 
-		if leadingSpaces(cur.text) == 0 {
+		if leadingSpaces(cur.text) <= parentIndent || strings.HasPrefix(trimmed, "#") {
 			break
 		}
 
-		if strings.HasPrefix(trimmed, "#") {
-			nextIdx++
-
-			continue
-		}
-
 		part := trimmed
+		terminatedByComment := false
+
 		if commentIdx := findInlineComment(part, false); commentIdx >= 0 {
 			part = strings.TrimSpace(part[:commentIdx])
+			terminatedByComment = true
 		}
 
-		if blankRun > 0 {
-			for range blankRun {
-				b.WriteByte('\n')
-			}
-		} else {
-			b.WriteByte(' ')
-		}
-
+		appendFoldedLineBreak(&b, blankRun)
 		b.WriteString(part)
 
 		hasCont = true
 		blankRun = 0
 		nextIdx++
+
+		if terminatedByComment {
+			break
+		}
 	}
 
 	return b.String(), nextIdx - blankRun, hasCont, nil
+}
+
+// appendFoldedLineBreak writes a YAML folded line break: a single space when
+// blankRun is zero, or blankRun newlines when blank lines separated the lines.
+func appendFoldedLineBreak(b *strings.Builder, blankRun int) {
+	if blankRun == 0 {
+		b.WriteByte(' ')
+
+		return
+	}
+
+	for range blankRun {
+		b.WriteByte('\n')
+	}
+}
+
+// parseMultilineDoubleQuoted parses a YAML double-quoted scalar that may span
+// multiple indented lines starting at lines[idx].
+func parseMultilineDoubleQuoted(lines []sourceLine, idx int, rawVal string, parentIndent int) (string, int, error) {
+	if val, err := parseDoubleQuoted(rawVal, lines[idx].lineNum); err == nil {
+		return val, idx + 1, nil
+	} else if !isUnterminatedQuoteErr(err) {
+		return "", 0, err
+	}
+
+	return scanMultilineDoubleQuoted(lines, idx, rawVal, parentIndent)
+}
+
+// isUnterminatedQuoteErr reports whether err indicates a quoted scalar did not
+// close on its starting line.
+func isUnterminatedQuoteErr(err error) bool {
+	var fmErr *FrontmatterError
+	if !errors.As(err, &fmErr) {
+		return false
+	}
+
+	return fmErr.Message == "unterminated double-quoted string" ||
+		fmErr.Message == "unterminated single-quoted string" ||
+		fmErr.Message == "unterminated escape sequence in double-quoted string"
+}
+
+// scanMultilineDoubleQuoted walks continuation lines of a double-quoted scalar,
+// applying YAML 1.2 line-folding and escaped-newline rules.
+func scanMultilineDoubleQuoted(lines []sourceLine, idx int, rawVal string, parentIndent int) (string, int, error) {
+	var b strings.Builder
+
+	curIdx := idx
+	curText := rawVal[1:]
+	curLineNum := lines[idx].lineNum
+	startLineNum := curLineNum
+
+	for {
+		valDone, escapedNL, err := scanDoubleQuotedLine(&b, curText, curLineNum)
+		if err != nil {
+			return "", 0, err
+		}
+
+		if valDone {
+			return b.String(), curIdx + 1, nil
+		}
+
+		var blankRun int
+
+		curIdx, blankRun, err = nextQuotedContinuationLine(lines, curIdx, startLineNum, parentIndent, escapedNL, "double")
+		if err != nil {
+			return "", 0, err
+		}
+
+		if !escapedNL {
+			appendFoldedLineBreak(&b, blankRun)
+		}
+
+		cur := lines[curIdx]
+		curLineNum = cur.lineNum
+		curText = strings.TrimLeft(cur.text, " \t")
+	}
+}
+
+// scanDoubleQuotedLine decodes one line of a multiline double-quoted scalar.
+// Returns (closed, escapedNewline, err).
+func scanDoubleQuotedLine(b *strings.Builder, text string, lineNum int) (bool, bool, error) {
+	var lineBuf strings.Builder
+
+	lastNonWS := 0
+	i := 0
+
+	for i < len(text) {
+		ch := text[i]
+		if ch == '"' {
+			if err := validateQuotedTrailing(text[i+1:], lineNum); err != nil {
+				return false, false, err
+			}
+
+			b.WriteString(lineBuf.String())
+
+			return true, false, nil
+		}
+
+		if ch != '\\' {
+			lineBuf.WriteByte(ch)
+
+			if ch != ' ' && ch != '\t' {
+				lastNonWS = lineBuf.Len()
+			}
+
+			i++
+
+			continue
+		}
+
+		if i+1 == len(text) {
+			// Trailing backslash escapes the line break and preserves preceding whitespace.
+			b.WriteString(lineBuf.String())
+
+			return false, true, nil
+		}
+
+		esc, advance, err := decodeDoubleQuotedEscape(text, i, lineNum)
+		if err != nil {
+			return false, false, err
+		}
+
+		lineBuf.WriteString(esc)
+		lastNonWS = lineBuf.Len()
+		i += advance
+	}
+
+	// Trim unescaped trailing horizontal whitespace before folding the line break.
+	b.WriteString(lineBuf.String()[:lastNonWS])
+
+	return false, false, nil
+}
+
+// parseMultilineSingleQuoted parses a YAML single-quoted scalar that may span
+// multiple indented lines starting at lines[idx].
+func parseMultilineSingleQuoted(lines []sourceLine, idx int, rawVal string, parentIndent int) (string, int, error) {
+	if val, err := parseSingleQuoted(rawVal, lines[idx].lineNum); err == nil {
+		return val, idx + 1, nil
+	} else if !isUnterminatedQuoteErr(err) {
+		return "", 0, err
+	}
+
+	var b strings.Builder
+
+	curIdx := idx
+	curText := rawVal[1:]
+	curLineNum := lines[idx].lineNum
+	startLineNum := curLineNum
+
+	for {
+		closed, err := scanSingleQuotedLine(&b, curText, curLineNum)
+		if err != nil {
+			return "", 0, err
+		}
+
+		if closed {
+			return b.String(), curIdx + 1, nil
+		}
+
+		var blankRun int
+
+		curIdx, blankRun, err = nextQuotedContinuationLine(lines, curIdx, startLineNum, parentIndent, false, "single")
+		if err != nil {
+			return "", 0, err
+		}
+
+		appendFoldedLineBreak(&b, blankRun)
+
+		cur := lines[curIdx]
+		curLineNum = cur.lineNum
+		curText = strings.TrimLeft(cur.text, " \t")
+	}
+}
+
+// scanSingleQuotedLine decodes one line of a multiline single-quoted scalar.
+func scanSingleQuotedLine(b *strings.Builder, text string, lineNum int) (bool, error) {
+	var lineBuf strings.Builder
+
+	lastNonWS := 0
+	i := 0
+
+	for i < len(text) {
+		if text[i] == '\'' {
+			if i+1 < len(text) && text[i+1] == '\'' {
+				lineBuf.WriteByte('\'')
+				lastNonWS = lineBuf.Len()
+				i += 2
+
+				continue
+			}
+
+			if err := validateQuotedTrailing(text[i+1:], lineNum); err != nil {
+				return false, err
+			}
+
+			b.WriteString(lineBuf.String())
+
+			return true, nil
+		}
+
+		lineBuf.WriteByte(text[i])
+
+		if text[i] != ' ' && text[i] != '\t' {
+			lastNonWS = lineBuf.Len()
+		}
+
+		i++
+	}
+
+	b.WriteString(lineBuf.String()[:lastNonWS])
+
+	return false, nil
+}
+
+// nextQuotedContinuationLine advances from curIdx to the next non-empty line
+// of a multiline quoted scalar, counting intervening blank lines and validating
+// indentation against parentIndent.
+func nextQuotedContinuationLine(
+	lines []sourceLine,
+	curIdx, startLineNum, parentIndent int,
+	escapedNL bool,
+	kind string,
+) (int, int, error) {
+	nextIdx := curIdx + 1
+	blankRun := 0
+
+	for nextIdx < len(lines) {
+		cur := lines[nextIdx]
+		if strings.TrimSpace(cur.text) == "" {
+			if escapedNL {
+				// Escaped newline consumes only the immediate line break;
+				// subsequent empty lines fold normally if needed.
+				escapedNL = false
+			} else {
+				blankRun++
+			}
+
+			nextIdx++
+
+			continue
+		}
+
+		if err := checkNoTabIndent(cur); err != nil {
+			return 0, 0, err
+		}
+
+		if leadingSpaces(cur.text) <= parentIndent {
+			return 0, 0, &FrontmatterError{
+				Line:    cur.lineNum,
+				Message: fmt.Sprintf("insufficient indentation in multiline %s-quoted string", kind),
+			}
+		}
+
+		return nextIdx, blankRun, nil
+	}
+
+	return 0, 0, &FrontmatterError{
+		Line:    startLineNum,
+		Message: fmt.Sprintf("unterminated %s-quoted string", kind),
+	}
 }
 
 // consumeFlowCollection validates a single-line or multi-line YAML flow
@@ -1216,23 +1502,41 @@ func advanceNestedLine(lines []sourceLine, idx, parentIndent int) (int, bool, er
 	return nextIdx, false, err
 }
 
-// consumeNestedValue validates a single nested line value (block scalar, flow
-// collection, or inline scalar) and returns the next line index.
+// consumeNestedValue validates a nested line value (block scalar, flow
+// collection, quoted scalar, or multiline plain scalar) and returns the next
+// line index.
 func consumeNestedValue(lines []sourceLine, idx, indent int, val string, lineNum int) (int, error) {
-	if len(val) > 0 {
-		switch val[0] {
-		case '|', '>':
-			return skipNestedBlockScalar(lines, idx, indent, val)
-		case '[', '{':
-			return consumeFlowCollection(lines, idx, val)
-		}
+	if val == "" || strings.HasPrefix(val, "#") {
+		return idx + 1, nil
 	}
 
-	if err := validateInlineValue(val, lineNum); err != nil {
+	switch val[0] {
+	case '|', '>':
+		return skipNestedBlockScalar(lines, idx, indent, val)
+	case '[', '{':
+		return consumeFlowCollection(lines, idx, val)
+	case '"':
+		_, nextIdx, err := parseMultilineDoubleQuoted(lines, idx, val, indent)
+
+		return nextIdx, err
+	case '\'':
+		_, nextIdx, err := parseMultilineSingleQuoted(lines, idx, val, indent)
+
+		return nextIdx, err
+	}
+
+	parsed, hasComment, err := parsePlainScalar(val, lineNum)
+	if err != nil {
 		return 0, err
 	}
 
-	return idx + 1, nil
+	if hasComment {
+		return idx + 1, nil
+	}
+
+	_, nextIdx, _, err := consumePlainContinuation(lines, idx, indent, parsed)
+
+	return nextIdx, err
 }
 
 // isSequenceLine reports whether trimmed begins with a YAML block sequence
@@ -1293,10 +1597,18 @@ func skipNestedBlockScalar(lines []sourceLine, idx, parentIndent int, rawHeader 
 		blockIndent = parentIndent + hdr.explicitInd
 	}
 
+	maxLeadingBlankSpaces := 0
+	maxLeadingBlankLine := 0
+
 	i := idx + 1
 	for i < len(lines) {
 		cur := lines[i]
-		if strings.TrimSpace(cur.text) == "" {
+		if isSpaceOnlyLine(cur.text) {
+			if blockIndent == 0 && len(cur.text) > maxLeadingBlankSpaces {
+				maxLeadingBlankSpaces = len(cur.text)
+				maxLeadingBlankLine = cur.lineNum
+			}
+
 			i++
 
 			continue
@@ -1312,6 +1624,13 @@ func skipNestedBlockScalar(lines []sourceLine, idx, parentIndent int, rawHeader 
 		}
 
 		if blockIndent == 0 {
+			if maxLeadingBlankSpaces > indent {
+				return 0, &FrontmatterError{
+					Line:    maxLeadingBlankLine,
+					Message: "leading blank line in block scalar exceeds block indentation",
+				}
+			}
+
 			blockIndent = indent
 		}
 
@@ -1323,29 +1642,6 @@ func skipNestedBlockScalar(lines []sourceLine, idx, parentIndent int, rawHeader 
 	}
 
 	return i, nil
-}
-
-// validateInlineValue checks quoted or flow values inside a nested block.
-func validateInlineValue(val string, lineNum int) error {
-	if val == "" || strings.HasPrefix(val, "#") {
-		return nil
-	}
-
-	if val[0] == '"' {
-		_, err := parseDoubleQuoted(val, lineNum)
-
-		return err
-	}
-
-	if val[0] == '\'' {
-		_, err := parseSingleQuoted(val, lineNum)
-
-		return err
-	}
-
-	_, err := parsePlainScalar(val, lineNum)
-
-	return err
 }
 
 // isFlowTokenStart reports whether position i in a flow-collection line starts

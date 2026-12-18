@@ -632,3 +632,90 @@ func TestParseSkillMDExplicitIndentSeqBlockAndNullWithComment(t *testing.T) {
 		t.Errorf("unexpected parsed result for null+comment: %+v", got)
 	}
 }
+
+func TestParseSkillMDMultilineQuotedAndNestedPlainScalars(t *testing.T) {
+	t.Parallel()
+
+	input := "---\n" +
+		"name: \"my-\\\n" +
+		"  skill\"\n" +
+		"description: \"First line\n" +
+		"  second line\n" +
+		"\n" +
+		"  third paragraph\" # trailing comment\n" +
+		"single: 'Line one\n" +
+		"  line ''two'''\n" +
+		"metadata:\n" +
+		"  notes: first nested line\n" +
+		"    second nested line\n" +
+		"  quoted: \"nested\n" +
+		"    multiline\"\n" +
+		"items:\n" +
+		"  - seq first line\n" +
+		"    seq second line\n" +
+		"  - 'seq single\n" +
+		"    quoted'\n" +
+		"---\nBody\n"
+
+	got, err := ParseSkillMD([]byte(input))
+	if err != nil {
+		t.Fatalf("ParseSkillMD() error = %v", err)
+	}
+
+	if got.Name != "my-skill" {
+		t.Errorf("Name = %q, want %q", got.Name, "my-skill")
+	}
+
+	wantDesc := "First line second line\nthird paragraph"
+	if got.Description != wantDesc {
+		t.Errorf("Description = %q, want %q", got.Description, wantDesc)
+	}
+}
+
+func TestParseSkillMDCommentTerminatesPlainAndBlockLeadingBlanks(t *testing.T) {
+	t.Parallel()
+
+	invalidCases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "inline comment terminates plain scalar",
+			input: "---\nname: my-skill\ndescription: First line # comment\n  bogus: invalid\n---\n",
+		},
+		{
+			name:  "indented comment terminates plain scalar",
+			input: "---\nname: my-skill\ndescription: First line\n  # comment\n  second line\n---\n",
+		},
+		{
+			name:  "leading over-indented blank line in top-level block scalar",
+			input: "---\nname: my-skill\ndescription: |\n    \n  hello\n---\n",
+		},
+		{
+			name:  "leading tab-only line before explicit block indent",
+			input: "---\nname: my-skill\ndescription: |2\n\t\n  hello\n---\n",
+		},
+		{
+			name:  "leading over-indented blank line in nested block scalar",
+			input: "---\nname: my-skill\ndescription: Valid\nmeta:\n  notes: |\n      \n    hello\n---\n",
+		},
+		{
+			name:  "leading tab-only line before nested explicit block indent",
+			input: "---\nname: my-skill\ndescription: Valid\nmeta:\n  notes: |2\n  \t\n    hello\n---\n",
+		},
+		{
+			name:  "unterminated multiline double-quoted scalar with insufficient indent",
+			input: "---\nname: my-skill\ndescription: \"first\nsecond\"\n---\n",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := ParseSkillMD([]byte(tc.input)); err == nil {
+				t.Errorf("ParseSkillMD(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -42,7 +43,12 @@ func GitTimeout() (time.Duration, error) {
 
 	d, err := time.ParseDuration(raw)
 	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("%w: %s=%q must be a positive duration", ErrInvalidTimeout, EnvGitTimeout, raw)
+		return 0, fmt.Errorf(
+			"%w: %s=%q must be a positive duration",
+			ErrInvalidTimeout,
+			EnvGitTimeout,
+			raw,
+		)
 	}
 
 	return d, nil
@@ -56,7 +62,15 @@ func DefaultBranch(ctx context.Context, repoURL string) (string, bool) {
 		return "", false
 	}
 
-	stdout, _, err := runGit(ctx, "", "ls-remote", "--symref", "--", repoURL, "HEAD")
+	stdout, _, err := runGit(
+		ctx,
+		"",
+		"ls-remote",
+		"--symref",
+		"--",
+		repoURL,
+		"HEAD",
+	)
 	if err != nil {
 		return "", false
 	}
@@ -103,10 +117,20 @@ func Fetch(ctx context.Context, repoURL, ref, destDir string) (string, string, e
 	}
 
 	if isFullCommitSHA(ref) {
-		return fetchCommitSHA(ctx, repoURL, ref, destDir)
+		return fetchCommitSHA(
+			ctx,
+			repoURL,
+			ref,
+			destDir,
+		)
 	}
 
-	return fetchShallowBranchOrTag(ctx, repoURL, ref, destDir)
+	return fetchShallowBranchOrTag(
+		ctx,
+		repoURL,
+		ref,
+		destDir,
+	)
 }
 
 // fetchShallowBranchOrTag performs a shallow clone of a branch, tag, or remote
@@ -123,7 +147,12 @@ func fetchShallowBranchOrTag(ctx context.Context, repoURL, ref, destDir string) 
 		return "", "", err
 	}
 
-	commitOut, _, err := runGit(ctx, destDir, "rev-parse", "HEAD")
+	commitOut, _, err := runGit(
+		ctx,
+		destDir,
+		"rev-parse",
+		"HEAD",
+	)
 	if err != nil {
 		return "", "", err
 	}
@@ -133,7 +162,13 @@ func fetchShallowBranchOrTag(ctx context.Context, repoURL, ref, destDir string) 
 		return ref, resolvedCommit, nil
 	}
 
-	branchOut, _, err := runGit(ctx, destDir, "symbolic-ref", "--short", "HEAD")
+	branchOut, _, err := runGit(
+		ctx,
+		destDir,
+		"symbolic-ref",
+		"--short",
+		"HEAD",
+	)
 	if err == nil {
 		if branch := strings.TrimSpace(branchOut); branch != "" {
 			return branch, resolvedCommit, nil
@@ -143,36 +178,75 @@ func fetchShallowBranchOrTag(ctx context.Context, repoURL, ref, destDir string) 
 	return resolvedCommit, resolvedCommit, nil
 }
 
-// fetchCommitSHA initializes destDir and fetches an exact 40- or 64-char hex
-// commit SHA, falling back to an unshallowed fetch if the remote rejects direct
-// shallow SHA fetch.
+// fetchCommitSHA initializes an empty destDir and fetches an exact 40- or
+// 64-char hex commit SHA, falling back to an unshallowed fetch (including tags)
+// if the remote rejects direct shallow SHA fetch.
 func fetchCommitSHA(ctx context.Context, repoURL, sha, destDir string) (string, string, error) {
-	if err := os.MkdirAll(destDir, stagingDirPerms); err != nil {
-		return "", "", fmt.Errorf("create staging directory %s: %w", destDir, err)
+	if err := ensureEmptyDestDir(destDir); err != nil {
+		return "", "", err
 	}
 
 	if _, _, err := runGit(ctx, destDir, "init"); err != nil {
 		return "", "", err
 	}
 
-	if _, _, err := runGit(ctx, destDir, "remote", "add", "origin", "--", repoURL); err != nil {
+	if _, _, err := runGit(
+		ctx,
+		destDir,
+		"remote",
+		"add",
+		"origin",
+		"--",
+		repoURL,
+	); err != nil {
 		return "", "", err
 	}
 
-	if _, _, err := runGit(ctx, destDir, "fetch", "--depth", "1", "origin", "--", sha); err != nil {
-		// Fall back to an unshallowed fetch when the remote disallows direct
-		// shallow fetch by commit OID.
-		if _, _, fallbackErr := runGit(ctx, destDir, "fetch", "--no-tags", "origin"); fallbackErr != nil {
+	if _, _, err := runGit(
+		ctx,
+		destDir,
+		"fetch",
+		"--depth",
+		"1",
+		"origin",
+		"--",
+		sha,
+	); err != nil {
+		if isContextError(err) {
+			return "", "", err
+		}
+
+		// Fall back to an unshallowed fetch (including tags) when the remote
+		// disallows direct shallow fetch by commit OID.
+		if _, _, fallbackErr := runGit(
+			ctx,
+			destDir,
+			"fetch",
+			"--tags",
+			"origin",
+		); fallbackErr != nil {
 			return "", "", err
 		}
 	}
 
 	// sha is validated as a 40- or 64-char hex OID, so it cannot start with '-'.
-	if _, _, err := runGit(ctx, destDir, "checkout", "--detach", sha, "--"); err != nil {
+	if _, _, err := runGit(
+		ctx,
+		destDir,
+		"checkout",
+		"--detach",
+		sha,
+		"--",
+	); err != nil {
 		return "", "", err
 	}
 
-	commitOut, _, err := runGit(ctx, destDir, "rev-parse", "HEAD")
+	commitOut, _, err := runGit(
+		ctx,
+		destDir,
+		"rev-parse",
+		"HEAD",
+	)
 	if err != nil {
 		return "", "", err
 	}
@@ -180,10 +254,44 @@ func fetchCommitSHA(ctx context.Context, repoURL, sha, destDir string) (string, 
 	return sha, strings.TrimSpace(commitOut), nil
 }
 
+// ensureEmptyDestDir creates destDir if missing and fails if it already
+// contains entries, matching git clone's non-empty destination guard.
+func ensureEmptyDestDir(destDir string) error {
+	entries, err := os.ReadDir(destDir)
+	if err == nil {
+		if len(entries) > 0 {
+			return fmt.Errorf("%w: destination directory %q is not empty", ErrGitFailed, destDir)
+		}
+
+		return nil
+	}
+
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect staging directory %s: %w", destDir, err)
+	}
+
+	if mkErr := os.MkdirAll(destDir, stagingDirPerms); mkErr != nil {
+		return fmt.Errorf("create staging directory %s: %w", destDir, mkErr)
+	}
+
+	return nil
+}
+
+// isContextError reports whether err was caused by context cancellation or
+// deadline expiration.
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 // RepoRoot resolves the enclosing Git working tree root for dir. Returns
 // ("", false) when dir is not inside a Git repository.
 func RepoRoot(ctx context.Context, dir string) (string, bool) {
-	stdout, _, err := runGit(ctx, dir, "rev-parse", "--show-toplevel")
+	stdout, _, err := runGit(
+		ctx,
+		dir,
+		"rev-parse",
+		"--show-toplevel",
+	)
 	if err == nil {
 		if root := strings.TrimSpace(stdout); root != "" {
 			return filepath.Clean(root), true
@@ -203,12 +311,20 @@ func RepoRoot(ctx context.Context, dir string) (string, bool) {
 // and commondir pointers. Outside a Git repository it returns
 // inGit=false with a nil error.
 func ExcludeInfo(ctx context.Context, dir string) (string, bool, bool, error) {
-	stdout, _, err := runGit(ctx, dir, "rev-parse", "--git-dir", "--git-common-dir", "--git-path", "info/exclude")
+	stdout, _, err := runGit(
+		ctx,
+		dir,
+		"rev-parse",
+		"--git-dir",
+		"--git-common-dir",
+		"--git-path",
+		"info/exclude",
+	)
 	if err == nil {
 		return parseRevParseExcludeInfo(dir, stdout)
 	}
 
-	if errors.Is(err, ErrInvalidTimeout) {
+	if errors.Is(err, ErrInvalidTimeout) || isContextError(err) {
 		return "", false, false, err
 	}
 
@@ -263,9 +379,19 @@ func excludeInfoByWalk(dir string) (string, bool, bool, error) {
 
 	commonDir := readCommonDir(gitDir)
 	isLinked := canonicalPathForCompare(gitDir) != canonicalPathForCompare(commonDir) ||
-		strings.Contains(filepath.ToSlash(gitDir), "/worktrees/")
+		isWorktreeGitDir(gitDir)
 
 	return filepath.Join(commonDir, gitInfoDir, gitExcludeFile), isLinked, true, nil
+}
+
+// isWorktreeGitDir reports whether gitDir has the canonical Git linked-worktree
+// layout "<repo>/.git/worktrees/<name>" (avoiding false positives on submodules
+// residing under an unrelated parent directory named "worktrees").
+func isWorktreeGitDir(gitDir string) bool {
+	parent := filepath.Dir(filepath.Clean(gitDir))
+	grandParent := filepath.Dir(parent)
+
+	return filepath.Base(parent) == "worktrees" && filepath.Base(grandParent) == dotGitName
 }
 
 // readGitDirFile parses a ".git" file containing a "gitdir: <path>" pointer.
@@ -320,8 +446,14 @@ func TrackedPaths(ctx context.Context, repoRoot string, relPaths []string) ([]st
 		return []string{}, nil
 	}
 
-	args := make([]string, 0, 3+len(relPaths))
-	args = append(args, "ls-files", "-z", "--")
+	args := make([]string, 0, 4+len(relPaths))
+	args = append(
+		args,
+		"--literal-pathspecs",
+		"ls-files",
+		"-z",
+		"--",
+	)
 
 	for _, p := range relPaths {
 		if strings.HasPrefix(p, "-") {
@@ -366,7 +498,7 @@ func matchTrackedPaths(relPaths []string, lsFilesOutput string) []string {
 			continue
 		}
 
-		normRel := strings.Trim(filepath.ToSlash(rel), "/")
+		normRel := path.Clean(filepath.ToSlash(rel))
 		if isRelPathTracked(normRel, trackedFiles) {
 			seen[rel] = struct{}{}
 			matched = append(matched, rel)
@@ -377,8 +509,12 @@ func matchTrackedPaths(relPaths []string, lsFilesOutput string) []string {
 }
 
 // isRelPathTracked reports whether any tracked file equals normRel or lies
-// beneath normRel/.
+// beneath normRel/. A cleaned "." matches any tracked file in the repository.
 func isRelPathTracked(normRel string, trackedFiles []string) bool {
+	if normRel == "." {
+		return len(trackedFiles) > 0
+	}
+
 	prefix := normRel + "/"
 	for _, f := range trackedFiles {
 		if f == normRel || strings.HasPrefix(f, prefix) {
@@ -408,13 +544,17 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 	fullArgs := make([]string, 0, 6+len(args))
 	fullArgs = append(
 		fullArgs,
-		"-c", "protocol.ext.allow=never",
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "submodule.recurse=false",
+		"-c",
+		"protocol.ext.allow=never",
+		"-c",
+		"core.hooksPath=/dev/null",
+		"-c",
+		"submodule.recurse=false",
 	)
 	fullArgs = append(fullArgs, args...)
 
-	cmd := exec.CommandContext(runCtx, gitPath, fullArgs...) //nolint:gosec // gitPath comes from LookPath and args are hardened
+	//nolint:gosec // gitPath comes from LookPath and args are hardened
+	cmd := exec.CommandContext(runCtx, gitPath, fullArgs...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -427,28 +567,52 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return stdout.String(), stderr.String(), fmt.Errorf("%w: git timed out after %s", ErrGitFailed, timeout)
-		}
-
-		if ctx.Err() != nil {
-			return stdout.String(), stderr.String(), fmt.Errorf("%w: %w", ErrGitFailed, ctx.Err())
-		}
-
-		errMsg := strings.TrimSpace(stderr.String())
-		if errMsg != "" {
-			return stdout.String(), stderr.String(), fmt.Errorf("%w: %s", ErrGitFailed, errMsg)
-		}
-
-		return stdout.String(), stderr.String(), fmt.Errorf("%w: %w", ErrGitFailed, err)
+		return stdout.String(), stderr.String(), formatGitRunError(
+			ctx,
+			runCtx,
+			timeout,
+			stderr.String(),
+			err,
+		)
 	}
 
 	return stdout.String(), stderr.String(), nil
 }
 
+// formatGitRunError classifies a failed git subprocess into caller cancellation,
+// per-invocation timeout, or stderr-backed execution error.
+func formatGitRunError(
+	parentCtx context.Context,
+	runCtx context.Context,
+	timeout time.Duration,
+	stderrText string,
+	runErr error,
+) error {
+	if parentCtx.Err() != nil {
+		return fmt.Errorf("%w: %w", ErrGitFailed, parentCtx.Err())
+	}
+
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf(
+			"%w: git timed out after %s: %w",
+			ErrGitFailed,
+			timeout,
+			runCtx.Err(),
+		)
+	}
+
+	errMsg := strings.TrimSpace(stderrText)
+	if errMsg != "" {
+		return fmt.Errorf("%w: %s", ErrGitFailed, errMsg)
+	}
+
+	return fmt.Errorf("%w: %w", ErrGitFailed, runErr)
+}
+
 // validateGitRemoteArg validates a remote repository argument before passing it
-// to git, blocking option injection, ext:: transport, control chars, and unsafe
-// URL/SCP hostnames while allowing local filesystem paths for offline tests.
+// to git, blocking option injection, remote-helper syntax ("::"), disallowed
+// schemes (such as git+ssh://, http://, file://), and non-git@ SCP remotes
+// while allowing explicit local filesystem paths for offline tests.
 func validateGitRemoteArg(repoURL string) error {
 	if repoURL == "" {
 		return newSourceError("repository URL must not be empty", "")
@@ -462,20 +626,34 @@ func validateGitRemoteArg(repoURL string) error {
 		return newSourceError(fmt.Sprintf("repository URL %q contains control characters", repoURL), "")
 	}
 
-	lower := strings.ToLower(repoURL)
-	if strings.HasPrefix(lower, "ext::") {
-		return newSourceError(fmt.Sprintf("disallowed git ext:: transport in %q", repoURL), "")
+	if strings.Contains(repoURL, "::") {
+		return newSourceError(fmt.Sprintf("disallowed git remote-helper transport in %q", repoURL), "")
+	}
+
+	if strings.Contains(repoURL, "://") {
+		lower := strings.ToLower(repoURL)
+		if !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "ssh://") {
+			return newSourceError(fmt.Sprintf("disallowed URL scheme in %q", repoURL), "")
+		}
+
+		return validateRemoteURL(repoURL, false)
+	}
+
+	if isExplicitLocalRepoPath(repoURL) {
+		return nil
 	}
 
 	if strings.HasPrefix(repoURL, scpPrefix) {
 		return validateSCPURL(repoURL)
 	}
 
-	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "ssh://") {
-		return validateRemoteURL(repoURL, false)
-	}
+	return newSourceError(fmt.Sprintf("unsupported remote repository %q", repoURL), "")
+}
 
-	return nil
+// isExplicitLocalRepoPath reports whether p is an explicit local filesystem
+// path (absolute or ./ / ../ prefixed) suitable for offline local bare repos.
+func isExplicitLocalRepoPath(p string) bool {
+	return filepath.IsAbs(p) || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../")
 }
 
 // isFullCommitSHA reports whether ref is a 40-char SHA-1 or 64-char SHA-256
@@ -533,10 +711,10 @@ func resolveAgainstDir(base, target string) string {
 
 // canonicalPathForCompare resolves symlinks when possible so equivalent paths
 // compare equal across platforms.
-func canonicalPathForCompare(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+func canonicalPathForCompare(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		return filepath.Clean(resolved)
 	}
 
-	return filepath.Clean(path)
+	return filepath.Clean(p)
 }

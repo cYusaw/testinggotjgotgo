@@ -53,7 +53,12 @@ func TestParseSource_LocalPaths(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := gitx.ParseSource(tt.raw, "", "", cwd)
+			got, err := gitx.ParseSource(
+				tt.raw,
+				"",
+				"",
+				cwd,
+			)
 			if err != nil {
 				t.Fatalf("ParseSource(%q) unexpected error: %v", tt.raw, err)
 			}
@@ -73,7 +78,12 @@ func TestParseSource_LocalTildeExpansion(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	got, err := gitx.ParseSource("~/skills/demo", "", "", t.TempDir())
+	got, err := gitx.ParseSource(
+		"~/skills/demo",
+		"",
+		"",
+		t.TempDir(),
+	)
 	if err != nil {
 		t.Fatalf("ParseSource tilde error: %v", err)
 	}
@@ -100,7 +110,12 @@ func TestParseSource_LocalRejectsRefAndSubpath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := gitx.ParseSource("./local-skill", tc.ref, tc.subpath, cwd)
+			_, err := gitx.ParseSource(
+				"./local-skill",
+				tc.ref,
+				tc.subpath,
+				cwd,
+			)
 			if !errors.Is(err, gitx.ErrInvalidSource) {
 				t.Fatalf("expected ErrInvalidSource, got %v", err)
 			}
@@ -112,7 +127,10 @@ func TestParseSource_SchemelessHostGuard(t *testing.T) {
 	t.Parallel()
 
 	cwd := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(cwd, "github.com", "acme", "local-dir"), 0o750); err != nil {
+	if err := os.MkdirAll(
+		filepath.Join(cwd, "github.com", "acme", "local-dir"),
+		0o750,
+	); err != nil {
 		t.Fatalf("mkdir local dir: %v", err)
 	}
 
@@ -162,7 +180,12 @@ func TestParseSource_SchemelessHostGuard(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := gitx.ParseSource(tt.raw, "", "", cwd)
+			_, err := gitx.ParseSource(
+				tt.raw,
+				"",
+				"",
+				cwd,
+			)
 			if !errors.Is(err, gitx.ErrInvalidSource) {
 				t.Fatalf("ParseSource(%q) err = %v, want ErrInvalidSource", tt.raw, err)
 			}
@@ -236,7 +259,12 @@ func TestParseSource_SkillsShValid(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := gitx.ParseSource(tt.raw, tt.flagRef, tt.flagSubpath, "")
+			got, err := gitx.ParseSource(
+				tt.raw,
+				tt.flagRef,
+				tt.flagSubpath,
+				"",
+			)
 			if err != nil {
 				t.Fatalf("ParseSource(%q) unexpected error: %v", tt.raw, err)
 			}
@@ -300,7 +328,12 @@ func TestParseSource_SkillsShInvalid(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := gitx.ParseSource(tt.raw, "", tt.flagSubpath, "")
+			_, err := gitx.ParseSource(
+				tt.raw,
+				"",
+				tt.flagSubpath,
+				"",
+			)
 			if !errors.Is(err, gitx.ErrInvalidSource) {
 				t.Fatalf("ParseSource(%q) err = %v, want ErrInvalidSource", tt.raw, err)
 			}
@@ -358,6 +391,15 @@ func TestParseSource_WebURLs(t *testing.T) {
 			wantNotes: 1,
 		},
 		{
+			name:      "github blob with tree directory in subpath",
+			raw:       "https://github.com/acme/skills/blob/main/foo/tree/bar/SKILL.md",
+			wantRepo:  testAcmeSkillsURL,
+			wantRef:   testMainBranch,
+			wantSub:   "foo/tree/bar",
+			wantCheck: true,
+			wantNotes: 1,
+		},
+		{
 			name:      "gitlab tree with subgroup",
 			raw:       "https://gitlab.com/org/sub/skills/-/tree/v2.0/foo",
 			wantRepo:  "https://gitlab.com/org/sub/skills.git",
@@ -380,7 +422,12 @@ func TestParseSource_WebURLs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := gitx.ParseSource(tt.raw, tt.flagRef, tt.flagSubpath, "")
+			got, err := gitx.ParseSource(
+				tt.raw,
+				tt.flagRef,
+				tt.flagSubpath,
+				"",
+			)
 			if err != nil {
 				t.Fatalf("ParseSource(%q) unexpected error: %v", tt.raw, err)
 			}
@@ -408,13 +455,45 @@ func TestParseSource_WebURLs(t *testing.T) {
 	}
 }
 
+func TestParseSource_WebURLBareQueryAndFragment(t *testing.T) {
+	t.Parallel()
+
+	for _, raw := range []string{
+		"https://github.com/acme/skills?",
+		"https://github.com/acme/skills#",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := gitx.ParseSource(
+				raw,
+				"",
+				"",
+				"",
+			)
+			if err != nil {
+				t.Fatalf("ParseSource(%q) unexpected error: %v", raw, err)
+			}
+
+			if got.RepoURL != testAcmeSkillsURL || got.NeedsDefaultBranchCheck {
+				t.Errorf("got %+v, want repo=%q NeedsDefaultBranchCheck=false", got, testAcmeSkillsURL)
+			}
+		})
+	}
+}
+
 func TestParseSource_WebURLRejections(t *testing.T) {
 	t.Parallel()
 
 	t.Run("blob not ending in SKILL.md includes tree hint", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := gitx.ParseSource("https://github.com/acme/skills/blob/main/skills/foo/README.md", "", "", "")
+		_, err := gitx.ParseSource(
+			"https://github.com/acme/skills/blob/main/skills/foo/README.md",
+			"",
+			"",
+			"",
+		)
 		if !errors.Is(err, gitx.ErrInvalidSource) {
 			t.Fatalf("expected ErrInvalidSource, got %v", err)
 		}
@@ -429,23 +508,55 @@ func TestParseSource_WebURLRejections(t *testing.T) {
 		}
 	})
 
-	t.Run("conflicting --ref with web URL", func(t *testing.T) {
-		t.Parallel()
+	rejectCases := []struct {
+		name    string
+		raw     string
+		ref     string
+		subpath string
+	}{
+		{
+			name: "blob with tree in subpath but not SKILL.md",
+			raw:  "https://github.com/acme/skills/blob/main/foo/tree/README.md",
+		},
+		{
+			name: "trailing /tree/ missing ref",
+			raw:  "https://github.com/acme/skills/tree/",
+		},
+		{
+			name: "trailing /blob/ missing ref",
+			raw:  "https://github.com/acme/skills/blob/",
+		},
+		{
+			name: "incomplete repo path before /tree/",
+			raw:  "https://github.com/acme/tree/main",
+		},
+		{
+			name: "conflicting --ref with web URL",
+			raw:  "https://github.com/acme/skills/tree/main/foo",
+			ref:  "v1.0",
+		},
+		{
+			name:    "conflicting --subpath with web URL",
+			raw:     "https://github.com/acme/skills/tree/main/foo",
+			subpath: "bar",
+		},
+	}
 
-		_, err := gitx.ParseSource("https://github.com/acme/skills/tree/main/foo", "v1.0", "", "")
-		if !errors.Is(err, gitx.ErrInvalidSource) {
-			t.Fatalf("expected ErrInvalidSource, got %v", err)
-		}
-	})
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	t.Run("conflicting --subpath with web URL", func(t *testing.T) {
-		t.Parallel()
-
-		_, err := gitx.ParseSource("https://github.com/acme/skills/tree/main/foo", "", "bar", "")
-		if !errors.Is(err, gitx.ErrInvalidSource) {
-			t.Fatalf("expected ErrInvalidSource, got %v", err)
-		}
-	})
+			_, err := gitx.ParseSource(
+				tc.raw,
+				tc.ref,
+				tc.subpath,
+				"",
+			)
+			if !errors.Is(err, gitx.ErrInvalidSource) {
+				t.Fatalf("ParseSource(%q) err = %v, want ErrInvalidSource", tc.raw, err)
+			}
+		})
+	}
 }
 
 func TestParseSource_Shorthand(t *testing.T) {
@@ -459,12 +570,21 @@ func TestParseSource_Shorthand(t *testing.T) {
 	t.Run("shorthand with subpath and @ref", func(t *testing.T) {
 		t.Parallel()
 
-		got, err := gitx.ParseSource("acme/skills/dir/sub@v1.2.3", "", "", cwd)
+		got, err := gitx.ParseSource(
+			"acme/skills/dir/sub@v1.2.3",
+			"",
+			"",
+			cwd,
+		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		if got.RepoURL != testAcmeSkillsURL || got.Subpath != "dir/sub" || got.Ref != "v1.2.3" || !got.Pinned {
+		matched := got.RepoURL == testAcmeSkillsURL &&
+			got.Subpath == "dir/sub" &&
+			got.Ref == "v1.2.3" &&
+			got.Pinned
+		if !matched {
 			t.Errorf("got %+v", got)
 		}
 	})
@@ -472,7 +592,12 @@ func TestParseSource_Shorthand(t *testing.T) {
 	t.Run("shorthand matching local dir emits note", func(t *testing.T) {
 		t.Parallel()
 
-		got, err := gitx.ParseSource("acme/local-repo", "", "", cwd)
+		got, err := gitx.ParseSource(
+			"acme/local-repo",
+			"",
+			"",
+			cwd,
+		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -489,7 +614,12 @@ func TestParseSource_Shorthand(t *testing.T) {
 	t.Run("conflicting inline @ref and --ref", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := gitx.ParseSource("acme/skills@v1.0", "v2.0", "", cwd)
+		_, err := gitx.ParseSource(
+			"acme/skills@v1.0",
+			"v2.0",
+			"",
+			cwd,
+		)
 		if !errors.Is(err, gitx.ErrInvalidSource) {
 			t.Fatalf("expected ErrInvalidSource, got %v", err)
 		}
@@ -498,7 +628,12 @@ func TestParseSource_Shorthand(t *testing.T) {
 	t.Run("conflicting inline subpath and --subpath", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := gitx.ParseSource("acme/skills/sub1", "", "sub2", cwd)
+		_, err := gitx.ParseSource(
+			"acme/skills/sub1",
+			"",
+			"sub2",
+			cwd,
+		)
 		if !errors.Is(err, gitx.ErrInvalidSource) {
 			t.Fatalf("expected ErrInvalidSource, got %v", err)
 		}
@@ -518,12 +653,21 @@ func TestParseSource_FullGitURLs(t *testing.T) {
 		t.Run(raw, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := gitx.ParseSource(raw, "v2.0", "skills/a", "")
+			got, err := gitx.ParseSource(
+				raw,
+				"v2.0",
+				"skills/a",
+				"",
+			)
 			if err != nil {
 				t.Fatalf("ParseSource(%q) unexpected error: %v", raw, err)
 			}
 
-			if got.RepoURL != raw || got.Ref != "v2.0" || got.Subpath != "skills/a" || !got.Pinned {
+			matched := got.RepoURL == raw &&
+				got.Ref == "v2.0" &&
+				got.Subpath == "skills/a" &&
+				got.Pinned
+			if !matched {
 				t.Errorf("ParseSource(%q) = %+v", raw, got)
 			}
 		})
@@ -544,10 +688,12 @@ func TestSecurityHardening_ParseSourceAndManifest(t *testing.T) {
 		{name: "leading hyphen subpath", source: testAcmeRepo, subpath: "-rf"},
 		{name: "scp ssh option injection", source: "git@-oProxyCommand=id:acme/repo.git"},
 		{name: "ssh URL leading hyphen host", source: "ssh://-oProxyCommand=id/acme/repo.git"},
+		{name: "ssh URL leading hyphen user", source: "ssh://-evil@example.com/acme/repo.git"},
 		{name: "ext transport", source: "ext::sh -c id"},
 		{name: "http transport", source: "http://github.com/acme/repo.git"},
 		{name: "file transport", source: "file:///tmp/repo"},
 		{name: "https embedded creds", source: "https://token@github.com/acme/repo.git"},
+		{name: "percent-encoded traversal", source: "https://github.com/acme/%2e%2e/repo.git"},
 		{name: "traversal in subpath", source: testAcmeRepo, subpath: "../escape"},
 		{name: "traversal in ref", source: testAcmeRepo, ref: "main..HEAD"},
 	}
@@ -556,7 +702,12 @@ func TestSecurityHardening_ParseSourceAndManifest(t *testing.T) {
 		t.Run("ParseSource/"+tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := gitx.ParseSource(tt.source, tt.ref, tt.subpath, "")
+			_, err := gitx.ParseSource(
+				tt.source,
+				tt.ref,
+				tt.subpath,
+				"",
+			)
 			if !errors.Is(err, gitx.ErrInvalidSource) {
 				t.Fatalf("ParseSource(%q, %q, %q) err = %v, want ErrInvalidSource", tt.source, tt.ref, tt.subpath, err)
 			}
@@ -569,6 +720,9 @@ func TestSecurityHardening_ParseSourceAndManifest(t *testing.T) {
 		"http://github.com/acme/repo.git",
 		"file:///tmp/repo",
 		"ext::sh -c id",
+		"ssh://skills.sh/acme/repo",
+		"https://skills.sh:8443/acme/repo",
+		"https://skills.sh/only-owner",
 		"./local/skill",
 		"/abs/local/skill",
 		"~/home/skill",
@@ -607,24 +761,58 @@ func TestSecurityHardening_ParseSourceAndManifest(t *testing.T) {
 func TestCanonicalRepoURL(t *testing.T) {
 	t.Parallel()
 
-	inputs := []string{
+	githubInputs := []string{
 		"acme/skills",
 		"Acme/Skills",
+		"acme/skills.GIT",
 		"https://github.com/acme/skills",
 		testAcmeSkillsURL,
 		"https://github.com/Acme/Skills/",
+		"https://github.com/acme/skills.GIT",
 		"https://www.github.com/acme/skills.git",
+		"https://skills.sh/acme/skills",
+		"https://skills.sh/acme/skills/pr-review",
+		"https://github.com/acme/skills/tree/main/skills/foo",
 		"git@github.com:acme/skills.git",
+		"GIT@github.com:acme/skills.GIT",
 		"ssh://git@github.com/acme/skills.git",
 		"ssh://git@github.com:22/acme/skills",
 	}
 
-	for _, in := range inputs {
+	for _, in := range githubInputs {
 		t.Run(in, func(t *testing.T) {
 			t.Parallel()
 
 			if got := gitx.CanonicalRepoURL(in); got != testAcmeSkillsURL {
 				t.Errorf("CanonicalRepoURL(%q) = %q, want %q", in, got, testAcmeSkillsURL)
+			}
+		})
+	}
+
+	otherCases := []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   "https://[::1]:8443/Team/Repo.git",
+			want: "https://[::1]:8443/Team/Repo.git",
+		},
+		{
+			in:   "https://[::1]/Team/Repo",
+			want: "https://[::1]/Team/Repo.git",
+		},
+		{
+			in:   "ssh://git@git.example.com:2222/Team/Repo",
+			want: "https://git.example.com:2222/Team/Repo.git",
+		},
+	}
+
+	for _, tc := range otherCases {
+		t.Run(tc.in, func(t *testing.T) {
+			t.Parallel()
+
+			if got := gitx.CanonicalRepoURL(tc.in); got != tc.want {
+				t.Errorf("CanonicalRepoURL(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}

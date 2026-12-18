@@ -1,0 +1,358 @@
+package library
+
+import (
+	"ars/internal/fsx"
+	"ars/internal/schema"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+const (
+	testLibSkillAlpha = "alpha"
+	testLibHashABC    = "sha256:abc"
+	testLibTimeStr    = "2026-12-17T10:00:00Z"
+)
+
+// writeTestSkillDir creates a minimal valid skill directory with SKILL.md and
+// optional extra files for library tests.
+func writeTestSkillDir(t *testing.T, dir, name, body string) {
+	t.Helper()
+
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir %q: %v", dir, err)
+	}
+
+	content := "---\nname: " + name + "\ndescription: Test skill for " + name + "\n---\n\n" + body + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+}
+
+func TestNewStageDir_LocksAndCleansUp(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	stage, err := NewStageDir(homeDir)
+	if err != nil {
+		t.Fatalf("NewStageDir: %v", err)
+	}
+
+	if _, err := os.Stat(stage.Path); err != nil {
+		t.Fatalf("staging dir missing: %v", err)
+	}
+
+	// Sibling lock must prevent a concurrent non-blocking TryLock (e.g. doctor --fix).
+	otherLock, acquired, err := fsx.TryLock(stage.LockPath())
+	if err != nil {
+		t.Fatalf("TryLock on active staging lock: %v", err)
+	}
+
+	if acquired {
+		_ = otherLock.Unlock()
+
+		t.Fatalf("expected active staging lock %q to be busy", stage.LockPath())
+	}
+
+	if err := stage.Cleanup(); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+
+	// Idempotent second Cleanup must succeed.
+	if err := stage.Cleanup(); err != nil {
+		t.Fatalf("second Cleanup: %v", err)
+	}
+
+	if _, err := os.Stat(stage.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected staging dir removed, got err=%v", err)
+	}
+
+	if _, err := os.Stat(stage.LockPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected staging lock removed, got err=%v", err)
+	}
+}
+
+func TestVerifyStoreSnapshot_DetectsConcurrentDrift(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	storePath := SkillStorePath(homeDir, skill)
+	writeTestSkillDir(t, storePath, skill, "v1")
+
+	h1, err := fsx.HashSkillDir(storePath)
+	if err != nil {
+		t.Fatalf("HashSkillDir: %v", err)
+	}
+
+	lf := schema.NewLockFile()
+	lf.Skills[skill] = schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: h1,
+		InstalledAt: testLibTimeStr,
+		UpdatedAt:   testLibTimeStr,
+	}
+
+	snap, err := CaptureStoreSnapshot(homeDir, skill, lf, true)
+	if err != nil {
+		t.Fatalf("CaptureStoreSnapshot: %v", err)
+	}
+
+	if err := VerifyStoreSnapshot(homeDir, lf, snap); err != nil {
+		t.Fatalf("expected clean verification, got: %v", err)
+	}
+
+	t.Run("lock entry modified", func(t *testing.T) {
+		t.Parallel()
+
+		driftedLF := schema.NewLockFile()
+		entry := lf.Skills[skill]
+		entry.ContentHash = "sha256:deadbeef"
+		driftedLF.Skills[skill] = entry
+
+		err := VerifyStoreSnapshot(homeDir, driftedLF, snap)
+		if !errors.Is(err, ErrLockDrift) {
+			t.Fatalf("expected ErrLockDrift, got %v", err)
+		}
+	})
+
+	t.Run("lock entry removed", func(t *testing.T) {
+		t.Parallel()
+
+		emptyLF := schema.NewLockFile()
+
+		err := VerifyStoreSnapshot(homeDir, emptyLF, snap)
+		if !errors.Is(err, ErrLockDrift) {
+			t.Fatalf("expected ErrLockDrift, got %v", err)
+		}
+	})
+
+	t.Run("disk content modified", func(t *testing.T) {
+		t.Parallel()
+
+		dir2 := t.TempDir()
+		sPath := SkillStorePath(dir2, skill)
+		writeTestSkillDir(t, sPath, skill, "v1")
+
+		lf2 := schema.NewLockFile()
+		lf2.Skills[skill] = lf.Skills[skill]
+
+		snap2, err := CaptureStoreSnapshot(dir2, skill, lf2, true)
+		if err != nil {
+			t.Fatalf("CaptureStoreSnapshot: %v", err)
+		}
+
+		writeTestSkillDir(t, sPath, skill, "v2-concurrent-edit")
+
+		err = VerifyStoreSnapshot(dir2, lf2, snap2)
+		if !errors.Is(err, ErrLockDrift) {
+			t.Fatalf("expected ErrLockDrift on disk change, got %v", err)
+		}
+	})
+}
+
+func TestSwapStoreEntry_RollbackOnInstallFailure(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	storePath := SkillStorePath(homeDir, skill)
+	writeTestSkillDir(t, storePath, skill, "original-body")
+
+	lf := schema.NewLockFile()
+	origEntry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: "sha256:orig",
+		InstalledAt: testLibTimeStr,
+		UpdatedAt:   testLibTimeStr,
+	}
+	lf.Skills[skill] = origEntry
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
+	// Pass a non-existent StagedDir so step 2 fails after step 1 moves storePath to backup.
+	_, err := SwapStoreEntry(SwapRequest{
+		HomeDir:       homeDir,
+		Skill:         skill,
+		StagedDir:     filepath.Join(homeDir, ".staging", "does-not-exist"),
+		TargetKind:    schema.KindAuthored,
+		BackupReason:  schema.ReasonPreRestore,
+		ExistingEntry: &origEntry,
+		NewEntry: schema.LockEntry{
+			Kind:        schema.KindAuthored,
+			ContentHash: "sha256:new",
+			InstalledAt: testLibTimeStr,
+			UpdatedAt:   "2026-12-17T11:00:00Z",
+		},
+		Now: time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC),
+	}, lf)
+	if err == nil {
+		t.Fatalf("expected SwapStoreEntry to fail on missing staged dir")
+	}
+
+	// Step 1 must be rolled back: original SKILL.md still in store and no leftover backup.
+	data, readErr := fsx.ReadFileContained(storePath, "SKILL.md")
+	if readErr != nil {
+		t.Fatalf("original store dir was not rolled back: %v", readErr)
+	}
+
+	if string(data) == "" || filepath.Base(storePath) != skill {
+		t.Fatalf("unexpected rolled-back content: %q", string(data))
+	}
+
+	backups, _, listErr := ListBackups(homeDir, skill)
+	if listErr != nil {
+		t.Fatalf("ListBackups: %v", listErr)
+	}
+
+	if len(backups) != 0 {
+		t.Fatalf("expected rolled-back backup removed, found %d", len(backups))
+	}
+}
+
+func TestSwapStoreEntry_LinkedStoreNeverTouchesExternalTarget(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	externalDir := filepath.Join(t.TempDir(), "external-skill")
+	writeTestSkillDir(t, externalDir, "linked-skill", "precious-external-content")
+
+	skill := "linked-skill"
+	storePath := SkillStorePath(homeDir, skill)
+
+	if err := os.MkdirAll(StoreDir(homeDir), 0o700); err != nil {
+		t.Fatalf("mkdir store: %v", err)
+	}
+
+	if err := os.Symlink(externalDir, storePath); err != nil {
+		t.Fatalf("symlink store: %v", err)
+	}
+
+	stage, err := NewStageDir(homeDir)
+	if err != nil {
+		t.Fatalf("NewStageDir: %v", err)
+	}
+
+	defer func() { _ = stage.Cleanup() }()
+
+	stagedSkill := filepath.Join(stage.Path, "skill")
+	writeTestSkillDir(t, stagedSkill, skill, "restored-regular-copy")
+
+	lf := schema.NewLockFile()
+	existing := schema.LockEntry{
+		Kind:        schema.KindLinked,
+		Path:        externalDir,
+		InstalledAt: "2026-12-17T09:00:00Z",
+	}
+	lf.Skills[skill] = existing
+
+	res, err := SwapStoreEntry(SwapRequest{
+		HomeDir:       homeDir,
+		Skill:         skill,
+		StagedDir:     stagedSkill,
+		TargetKind:    schema.KindAuthored,
+		BackupReason:  schema.ReasonPreRestore,
+		ExistingEntry: &existing,
+		NewEntry: schema.LockEntry{
+			Kind:        schema.KindAuthored,
+			ContentHash: "sha256:restored",
+			InstalledAt: testLibTimeStr,
+			UpdatedAt:   testLibTimeStr,
+		},
+		Now: time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC),
+	}, lf)
+	if err != nil {
+		t.Fatalf("SwapStoreEntry: %v", err)
+	}
+
+	// External working directory must remain completely untouched.
+	extData, err := fsx.ReadFileContained(externalDir, "SKILL.md")
+	if err != nil {
+		t.Fatalf("external target was damaged: %v", err)
+	}
+
+	if len(extData) == 0 {
+		t.Fatalf("external SKILL.md unexpectedly empty")
+	}
+
+	// Linked backup must omit content/.
+	if _, err := os.Stat(filepath.Join(res.BackupDir, backupContent)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("linked backup should omit content/, got err=%v", err)
+	}
+
+	// Store entry must now be a real directory, not a symlink.
+	info, err := os.Lstat(storePath)
+	if err != nil {
+		t.Fatalf("lstat store: %v", err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		t.Fatalf("expected regular directory at store path, got mode %v", info.Mode())
+	}
+}
+
+func TestSwapStoreEntry_AutoPrunesBeyondRetention5(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	storePath := SkillStorePath(homeDir, skill)
+	writeTestSkillDir(t, storePath, skill, "v0")
+
+	lf := schema.NewLockFile()
+	lf.Skills[skill] = schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: "sha256:v0",
+		InstalledAt: testLibTimeStr,
+		UpdatedAt:   testLibTimeStr,
+	}
+
+	baseTime := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	for i := range 7 {
+		stage, err := NewStageDir(homeDir)
+		if err != nil {
+			t.Fatalf("NewStageDir %d: %v", i, err)
+		}
+
+		stagedSkill := filepath.Join(stage.Path, "skill")
+		writeTestSkillDir(t, stagedSkill, skill, "v-next")
+
+		existing := lf.Skills[skill]
+
+		_, err = SwapStoreEntry(SwapRequest{
+			HomeDir:       homeDir,
+			Skill:         skill,
+			StagedDir:     stagedSkill,
+			TargetKind:    schema.KindAuthored,
+			BackupReason:  schema.ReasonUpdate,
+			ExistingEntry: &existing,
+			NewEntry: schema.LockEntry{
+				Kind:        schema.KindAuthored,
+				ContentHash: "sha256:v-next",
+				InstalledAt: testLibTimeStr,
+				UpdatedAt:   baseTime.Add(time.Duration(i+1) * time.Minute).Format(time.RFC3339),
+			},
+			Now: baseTime.Add(time.Duration(i+1) * time.Minute),
+		}, lf)
+		_ = stage.Cleanup()
+
+		if err != nil {
+			t.Fatalf("SwapStoreEntry %d: %v", i, err)
+		}
+	}
+
+	backups, _, err := ListBackups(homeDir, skill)
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+
+	if len(backups) != DefaultBackupRetention {
+		t.Fatalf("expected %d retained backups after auto-prune, got %d", DefaultBackupRetention, len(backups))
+	}
+}

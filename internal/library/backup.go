@@ -1,0 +1,592 @@
+// File backup.go implements skill backup directory allocation, inspection,
+// newest-first sorting, selector resolution, retention auto-pruning, and
+// user-invoked pruning under <homeDir>/backups/skills/.
+
+package library
+
+import (
+	"ars/internal/naming"
+	"ars/internal/schema"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	// DefaultBackupRetention is the default number of backups retained per skill.
+	DefaultBackupRetention = 5
+
+	backupTimeLayout = "20060102T150405Z"
+)
+
+var (
+	backupDirNameRE  = regexp.MustCompile(`^([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z(?:-\d+)?)$`)
+	backupSelectorRE = regexp.MustCompile(`^[0-9TZ-]+$`)
+)
+
+// BackupRecord describes a single saved skill backup under
+// <homeDir>/backups/skills/<skill>-<timestamp>/.
+type BackupRecord struct {
+	Skill      string
+	Timestamp  string
+	DirName    string
+	DirPath    string
+	Reason     schema.BackupReason
+	Kind       schema.SkillKind
+	Ref        string
+	BackedUpAt string
+	FileCount  int
+	SizeBytes  int64
+	Entry      schema.LockEntry
+}
+
+// PruneOptions configures PruneBackups.
+type PruneOptions struct {
+	HomeDir string
+	Skill   string
+	Keep    int
+	KeepSet bool
+	All     bool
+	DryRun  bool
+}
+
+// PruneResult summarizes a completed or dry-run backup prune operation.
+type PruneResult struct {
+	DryRun        bool
+	DeletedCount  int
+	FreedBytes    int64
+	Actions       []Action
+	Warnings      []string
+	EffectiveKeep int
+}
+
+// ParseBackupDirName splits a skill backup directory name of the form
+// "<skill>-<YYYYMMDDTHHMMSSZ>[-<N>]" into validated skill name and timestamp.
+func ParseBackupDirName(dirName string) (string, string, bool) {
+	matches := backupDirNameRE.FindStringSubmatch(dirName)
+	if matches == nil {
+		return "", "", false
+	}
+
+	skill := matches[1]
+	ts := matches[2]
+
+	if err := naming.ValidateSkillName(skill); err != nil {
+		return "", "", false
+	}
+
+	if _, _, err := naming.ParseBackupTimestamp(ts); err != nil {
+		return "", "", false
+	}
+
+	return skill, ts, true
+}
+
+// AllocateBackupDir atomically creates a new non-colliding backup directory
+// under <homeDir>/backups/skills/<skill>-<YYYYMMDDTHHMMSSZ>[-N], appending
+// "-2", "-3", ... on same-second collisions.
+func AllocateBackupDir(homeDir, skill string, now time.Time) (string, string, error) {
+	if err := naming.ValidateSkillName(skill); err != nil {
+		return "", "", &InvalidSkillNameError{Name: skill, Err: err}
+	}
+
+	backupsDir := SkillBackupsDir(homeDir)
+	if err := os.MkdirAll(backupsDir, libraryDirPerm); err != nil {
+		return "", "", fmt.Errorf("create skill backups directory %q: %w", backupsDir, err)
+	}
+
+	baseTS := now.UTC().Format(backupTimeLayout)
+
+	for attempt := 1; ; attempt++ {
+		ts := baseTS
+		if attempt > 1 {
+			ts = fmt.Sprintf("%s-%d", baseTS, attempt)
+		}
+
+		dirPath := filepath.Join(backupsDir, skill+"-"+ts)
+
+		err := os.Mkdir(dirPath, libraryDirPerm)
+		if err == nil {
+			return dirPath, ts, nil
+		}
+
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+
+		return "", "", fmt.Errorf("create backup directory %q: %w", dirPath, err)
+	}
+}
+
+// ListBackups enumerates saved skill backups under <homeDir>/backups/skills/
+// sorted newest-first by (backedUpAt, numericSuffix) descending. It never
+// inspects <homeDir>/backups/migrations/.
+func ListBackups(homeDir, skillFilter string) ([]BackupRecord, int64, error) {
+	if skillFilter != "" {
+		if err := naming.ValidateSkillName(skillFilter); err != nil {
+			return nil, 0, &InvalidSkillNameError{Name: skillFilter, Err: err}
+		}
+	}
+
+	backupsDir := SkillBackupsDir(homeDir)
+
+	entries, err := os.ReadDir(backupsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []BackupRecord{}, 0, nil
+		}
+
+		return nil, 0, fmt.Errorf("read skill backups directory %q: %w", backupsDir, err)
+	}
+
+	records := make([]BackupRecord, 0, len(entries))
+
+	var totalSize int64
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+
+		skill, ts, ok := ParseBackupDirName(entry.Name())
+		if !ok {
+			continue
+		}
+
+		if skillFilter != "" && skill != skillFilter {
+			continue
+		}
+
+		dirPath := filepath.Join(backupsDir, entry.Name())
+
+		rec, err := loadBackupRecord(dirPath, entry.Name(), skill, ts)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		records = append(records, rec)
+		totalSize += rec.SizeBytes
+	}
+
+	sortBackupRecords(records)
+
+	return records, totalSize, nil
+}
+
+// SkillsWithBackups returns the sorted unique list of skill names that have at
+// least one valid backup directory under <homeDir>/backups/skills/.
+func SkillsWithBackups(homeDir string) ([]string, error) {
+	backupsDir := SkillBackupsDir(homeDir)
+
+	entries, err := os.ReadDir(backupsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []string{}, nil
+		}
+
+		return nil, fmt.Errorf("read skill backups directory %q: %w", backupsDir, err)
+	}
+
+	seen := make(map[string]struct{})
+	skills := make([]string, 0, len(entries))
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+
+		skill, _, ok := ParseBackupDirName(entry.Name())
+		if !ok {
+			continue
+		}
+
+		if _, dup := seen[skill]; dup {
+			continue
+		}
+
+		seen[skill] = struct{}{}
+		skills = append(skills, skill)
+	}
+
+	slices.Sort(skills)
+
+	return skills, nil
+}
+
+// SelectBackup resolves a backup for skill matching selector ("", "latest", a
+// full timestamp, or an unambiguous timestamp prefix).
+func SelectBackup(homeDir, skill, selector string) (BackupRecord, error) {
+	if err := naming.ValidateSkillName(skill); err != nil {
+		return BackupRecord{}, &InvalidSkillNameError{Name: skill, Err: err}
+	}
+
+	if err := validateBackupSelector(skill, selector); err != nil {
+		return BackupRecord{}, err
+	}
+
+	records, _, err := ListBackups(homeDir, skill)
+	if err != nil {
+		return BackupRecord{}, err
+	}
+
+	if len(records) == 0 {
+		allSkills, listErr := SkillsWithBackups(homeDir)
+		if listErr != nil {
+			return BackupRecord{}, listErr
+		}
+
+		return BackupRecord{}, &NoBackupsError{
+			Skill:       skill,
+			Suggestions: naming.Suggest(skill, allSkills, 3),
+		}
+	}
+
+	return matchBackupSelector(skill, selector, records)
+}
+
+// matchBackupSelector resolves selector against a non-empty newest-first list
+// of backups for skill.
+func matchBackupSelector(skill, selector string, records []BackupRecord) (BackupRecord, error) {
+	if selector == "" || selector == "latest" {
+		return records[0], nil
+	}
+
+	for _, rec := range records {
+		if rec.Timestamp == selector {
+			return rec, nil
+		}
+	}
+
+	matches := make([]BackupRecord, 0, len(records))
+	for _, rec := range records {
+		if strings.HasPrefix(rec.Timestamp, selector) {
+			matches = append(matches, rec)
+		}
+	}
+
+	switch len(matches) {
+	case 0:
+		return BackupRecord{}, &InvalidBackupSelectorError{
+			Skill:    skill,
+			Selector: selector,
+		}
+	case 1:
+		return matches[0], nil
+	default:
+		candidates := make([]string, 0, len(matches))
+		for _, m := range matches {
+			candidates = append(candidates, m.Timestamp)
+		}
+
+		return BackupRecord{}, &AmbiguousBackupError{
+			Skill:      skill,
+			Selector:   selector,
+			Candidates: candidates,
+		}
+	}
+}
+
+// PruneBackups deletes excess skill backups beyond the configured retention
+// count. It never touches <homeDir>/backups/migrations/.
+func PruneBackups(ctx context.Context, opts PruneOptions) (PruneResult, error) {
+	keep, err := resolveKeepCount(opts)
+	if err != nil {
+		return PruneResult{}, err
+	}
+
+	if opts.Skill != "" {
+		if err := naming.ValidateSkillName(opts.Skill); err != nil {
+			return PruneResult{}, &InvalidSkillNameError{Name: opts.Skill, Err: err}
+		}
+	}
+
+	if opts.DryRun {
+		return planPruneBackups(opts.HomeDir, opts.Skill, keep)
+	}
+
+	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "backups prune")
+	if err != nil {
+		return PruneResult{}, err
+	}
+
+	defer func() {
+		_ = lock.Unlock()
+	}()
+
+	return executePruneBackupsLocked(opts.HomeDir, opts.Skill, keep)
+}
+
+// pruneSkillBackupsLocked removes excess backups for a single skill beyond keep
+// while the caller holds the library advisory lock.
+func pruneSkillBackupsLocked(homeDir, skill string, keep int) ([]string, int64, error) {
+	records, _, err := ListBackups(homeDir, skill)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	if keep >= len(records) {
+		return nil, 0, nil
+	}
+
+	pruned := make([]string, 0, len(records)-keep)
+
+	var freed int64
+
+	for _, rec := range records[keep:] {
+		if err := os.RemoveAll(rec.DirPath); err != nil {
+			return pruned, freed, fmt.Errorf("remove backup %q: %w", rec.DirPath, err)
+		}
+
+		pruned = append(pruned, rec.DirName)
+		freed += rec.SizeBytes
+	}
+
+	return pruned, freed, nil
+}
+
+// resolveKeepCount validates --keep and --all and returns the effective
+// retention count.
+func resolveKeepCount(opts PruneOptions) (int, error) {
+	if opts.KeepSet && opts.All {
+		return 0, &PruneFlagConflictError{}
+	}
+
+	if opts.All {
+		return 0, nil
+	}
+
+	keep := DefaultBackupRetention
+	if opts.KeepSet {
+		keep = opts.Keep
+	}
+
+	if keep < 0 {
+		return 0, &InvalidKeepError{Keep: keep}
+	}
+
+	return keep, nil
+}
+
+// planPruneBackups computes a read-only prune plan without acquiring locks or
+// modifying disk.
+func planPruneBackups(homeDir, skillFilter string, keep int) (PruneResult, error) {
+	victims, err := selectPruneVictims(homeDir, skillFilter, keep)
+	if err != nil {
+		return PruneResult{}, err
+	}
+
+	res := PruneResult{
+		DryRun:        true,
+		Actions:       make([]Action, 0, len(victims)),
+		Warnings:      []string{},
+		EffectiveKeep: keep,
+	}
+
+	for _, rec := range victims {
+		res.DeletedCount++
+		res.FreedBytes += rec.SizeBytes
+		res.Actions = append(res.Actions, Action{
+			Kind:   "prune",
+			Target: rec.DirName,
+			Detail: fmt.Sprintf("would remove backup %s (%d bytes)", rec.DirName, rec.SizeBytes),
+		})
+	}
+
+	return res, nil
+}
+
+// executePruneBackupsLocked deletes targeted backups while holding the library lock.
+func executePruneBackupsLocked(homeDir, skillFilter string, keep int) (PruneResult, error) {
+	victims, err := selectPruneVictims(homeDir, skillFilter, keep)
+	if err != nil {
+		return PruneResult{}, err
+	}
+
+	res := PruneResult{
+		DryRun:        false,
+		Actions:       make([]Action, 0, len(victims)),
+		Warnings:      []string{},
+		EffectiveKeep: keep,
+	}
+
+	for _, rec := range victims {
+		if err := os.RemoveAll(rec.DirPath); err != nil {
+			return res, fmt.Errorf("remove backup %q: %w", rec.DirPath, err)
+		}
+
+		res.DeletedCount++
+		res.FreedBytes += rec.SizeBytes
+		res.Actions = append(res.Actions, Action{
+			Kind:   "prune",
+			Target: rec.DirName,
+			Detail: fmt.Sprintf("removed backup %s (%d bytes)", rec.DirName, rec.SizeBytes),
+		})
+	}
+
+	return res, nil
+}
+
+// selectPruneVictims groups backups by skill (newest-first) and returns all
+// backups beyond keep in deterministic order.
+func selectPruneVictims(homeDir, skillFilter string, keep int) ([]BackupRecord, error) {
+	records, _, err := ListBackups(homeDir, skillFilter)
+	if err != nil {
+		return nil, err
+	}
+
+	bySkill := make(map[string][]BackupRecord)
+	skillOrder := make([]string, 0)
+
+	for _, rec := range records {
+		if _, exists := bySkill[rec.Skill]; !exists {
+			skillOrder = append(skillOrder, rec.Skill)
+		}
+
+		bySkill[rec.Skill] = append(bySkill[rec.Skill], rec)
+	}
+
+	slices.Sort(skillOrder)
+
+	victims := make([]BackupRecord, 0)
+
+	for _, skill := range skillOrder {
+		group := bySkill[skill]
+		if keep >= len(group) {
+			continue
+		}
+
+		victims = append(victims, group[keep:]...)
+	}
+
+	return victims, nil
+}
+
+// validateBackupSelector checks selector syntax and rejects path separators or
+// traversal segments.
+func validateBackupSelector(skill, selector string) error {
+	if selector == "" || selector == "latest" {
+		return nil
+	}
+
+	if strings.ContainsAny(selector, `/\`) || strings.Contains(selector, "..") {
+		return &InvalidBackupSelectorError{
+			Skill:    skill,
+			Selector: selector,
+			Reason:   "must not contain path separators or '..'",
+		}
+	}
+
+	if !backupSelectorRE.MatchString(selector) {
+		return &InvalidBackupSelectorError{
+			Skill:    skill,
+			Selector: selector,
+			Reason:   "expected 'latest', YYYYMMDDTHHMMSSZ[-N], or a timestamp prefix",
+		}
+	}
+
+	return nil
+}
+
+// loadBackupRecord reads lock-entry.json and computes file count and disk size
+// for a single backup directory.
+func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) {
+	entryPath := filepath.Join(dirPath, lockEntryName)
+
+	be, err := schema.LoadBackupEntry(entryPath)
+	if err != nil {
+		return BackupRecord{}, fmt.Errorf("load backup metadata %q: %w", entryPath, err)
+	}
+
+	fileCount, contentBytes, err := measureDir(filepath.Join(dirPath, backupContent))
+	if err != nil {
+		return BackupRecord{}, err
+	}
+
+	metaSize := int64(0)
+	if info, statErr := os.Lstat(entryPath); statErr == nil && info.Mode().IsRegular() {
+		metaSize = info.Size()
+	}
+
+	return BackupRecord{
+		Skill:      skill,
+		Timestamp:  ts,
+		DirName:    dirName,
+		DirPath:    dirPath,
+		Reason:     be.Reason,
+		Kind:       be.Entry.Kind,
+		Ref:        be.Entry.Ref,
+		BackedUpAt: be.BackedUpAt,
+		FileCount:  fileCount,
+		SizeBytes:  contentBytes + metaSize,
+		Entry:      be.Entry,
+	}, nil
+}
+
+// measureDir counts non-directory entries and sums regular file byte sizes
+// under dir, returning (0, 0, nil) when dir does not exist (as in linked backups).
+func measureDir(dir string) (int, int64, error) {
+	if _, err := os.Lstat(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+
+		return 0, 0, fmt.Errorf("stat backup content %q: %w", dir, err)
+	}
+
+	var (
+		count int
+		total int64
+	)
+
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+
+		if d.IsDir() {
+			return nil
+		}
+
+		count++
+
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+
+		if info.Mode().IsRegular() {
+			total += info.Size()
+		}
+
+		return nil
+	})
+	if err != nil {
+		return 0, 0, fmt.Errorf("walk backup content %q: %w", dir, err)
+	}
+
+	return count, total, nil
+}
+
+// sortBackupRecords orders backup records newest-first by (backedUpAt,
+// numericSuffix) descending, breaking ties by skill name and directory name.
+func sortBackupRecords(records []BackupRecord) {
+	slices.SortFunc(records, func(a, b BackupRecord) int {
+		if c := naming.CompareBackupDirs(a.Timestamp, b.Timestamp); c != 0 {
+			return c
+		}
+
+		if c := cmp.Compare(a.Skill, b.Skill); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(a.DirName, b.DirName)
+	})
+}

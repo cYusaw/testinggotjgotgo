@@ -80,6 +80,18 @@ func RunPicker(
 	items []PickerItem,
 	opts PickerOptions,
 ) ([]PickerSelection, error) {
+	return runPickerWithScanner(bufio.NewScanner(stdin), stderr, items, opts)
+}
+
+// runPickerWithScanner runs the interactive picker using a caller-owned
+// bufio.Scanner so subsequent prompts in the same command do not lose buffered
+// stdin lines.
+func runPickerWithScanner(
+	scanner *bufio.Scanner,
+	stderr io.Writer,
+	items []PickerItem,
+	opts PickerOptions,
+) ([]PickerSelection, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
@@ -91,7 +103,7 @@ func RunPicker(
 
 	state := &pickerState{
 		stderr:   stderr,
-		scanner:  bufio.NewScanner(stdin),
+		scanner:  scanner,
 		items:    items,
 		opts:     opts,
 		pageSize: pageSize,

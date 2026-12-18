@@ -1,0 +1,338 @@
+package cli
+
+import (
+	"ars/internal/library"
+	"ars/internal/schema"
+	"bytes"
+	json "encoding/json/v2"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	testCmdBackups = "backups"
+	testCmdRestore = "restore"
+	testHashV1     = "sha256:v1"
+)
+
+func seedCLIBackup(
+	t *testing.T,
+	homeDir, skill string,
+	now time.Time,
+	reason schema.BackupReason,
+	entry schema.LockEntry,
+	body string,
+) string {
+	t.Helper()
+
+	dirPath, ts, err := library.AllocateBackupDir(homeDir, skill, now)
+	if err != nil {
+		t.Fatalf("AllocateBackupDir: %v", err)
+	}
+
+	if err := schema.SaveBackupEntry(filepath.Join(dirPath, "lock-entry.json"), &schema.BackupEntry{
+		SchemaVersion: schema.CurrentSchemaVersion,
+		Skill:         skill,
+		Reason:        reason,
+		BackedUpAt:    now.UTC().Format(time.RFC3339),
+		Entry:         entry,
+	}); err != nil {
+		t.Fatalf("SaveBackupEntry: %v", err)
+	}
+
+	if entry.Kind != schema.KindLinked {
+		contentDir := filepath.Join(dirPath, "content")
+		if err := os.MkdirAll(contentDir, 0o750); err != nil {
+			t.Fatalf("mkdir content: %v", err)
+		}
+
+		md := "---\nname: " + skill + "\ndescription: Backup skill " + skill + "\n---\n\n" + body + "\n"
+		if err := os.WriteFile(filepath.Join(contentDir, "SKILL.md"), []byte(md), 0o600); err != nil {
+			t.Fatalf("write SKILL.md: %v", err)
+		}
+	}
+
+	return ts
+}
+
+func runTestCLITTY(t *testing.T, args []string, stdinText string) (int, string, string) {
+	t.Helper()
+
+	var stdout, stderr bytes.Buffer
+
+	code := runWithOptions(t.Context(), args, runOptions{
+		stdin:       strings.NewReader(stdinText),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		stdinIsTTY:  new(true),
+		stdoutIsTTY: new(false),
+	})
+
+	return code, stdout.String(), stderr.String()
+}
+
+func TestCLI_RestoreDiff_HumanAndJSON(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	writeCLISkill(t, library.StoreDir(homeDir), skill, "---\nname: alpha\ndescription: Desc\n---\n\ncurrent\n")
+	seedCLIBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "from-backup")
+
+	// Human --diff works in non-TTY without --force and makes zero writes.
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill, "--diff"}, "")
+	if code != ExitOK {
+		t.Fatalf("restore --diff exit=%d stderr=%s", code, stderr)
+	}
+
+	if !strings.Contains(stdout, "-current") || !strings.Contains(stdout, "+from-backup") {
+		t.Fatalf("unexpected diff output:\n%s", stdout)
+	}
+
+	// JSON --diff emits MutatingEnvelope with dryRun: true and populated diff.
+	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill, "--diff", testJSONArg}, "")
+	if code != ExitOK {
+		t.Fatalf("restore --diff --json exit=%d stderr=%s", code, stderr)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal json: %v\nraw: %s", err, stdout)
+	}
+
+	if !env.DryRun || env.Command != testCmdRestore || len(env.Actions) != 1 {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+
+	if !strings.Contains(env.Actions[0].Diff, "+from-backup") {
+		t.Fatalf("expected diff in action item, got %+v", env.Actions[0])
+	}
+}
+
+func TestCLI_Restore_TTYPickerAndConfirm(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	writeCLISkill(t, library.StoreDir(homeDir), skill, "---\nname: alpha\ndescription: Desc\n---\n\ncurrent\n")
+	seedCLIBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "restored-via-picker")
+
+	// Non-TTY without skill arg exits 2.
+	code, _, _ := runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore}, "")
+	if code != ExitUsage {
+		t.Fatalf("expected exit %d for missing skill in non-TTY, got %d", ExitUsage, code)
+	}
+
+	// TTY picker abort ('q') exits 3 and prints Aborted.
+	code, _, stderr := runTestCLITTY(t, []string{testFlagHome, homeDir, testCmdRestore}, "q\n")
+	if code != ExitFindings || !strings.Contains(stderr, "Aborted.") {
+		t.Fatalf("expected exit %d + Aborted., got code=%d stderr=%q", ExitFindings, code, stderr)
+	}
+
+	// TTY picker selects skill '1', then declines overwrite ('n') -> exit 3.
+	code, _, stderr = runTestCLITTY(t, []string{testFlagHome, homeDir, testCmdRestore}, "1\nn\n")
+	if code != ExitFindings || !strings.Contains(stderr, "Aborted.") {
+		t.Fatalf("expected exit %d + Aborted. on decline, got code=%d stderr=%q", ExitFindings, code, stderr)
+	}
+
+	// TTY picker selects skill '1', then confirms overwrite ('y') -> exit 0.
+	code, stdout, stderr := runTestCLITTY(t, []string{testFlagHome, homeDir, testCmdRestore}, "1\ny\n")
+	if code != ExitOK {
+		t.Fatalf("expected exit 0 on picker+confirm, got code=%d stderr=%q", code, stderr)
+	}
+
+	if !strings.Contains(stdout, "Restored alpha") {
+		t.Fatalf("unexpected stdout: %q", stdout)
+	}
+
+	data, err := os.ReadFile(filepath.Join(library.SkillStorePath(homeDir, skill), "SKILL.md"))
+	if err != nil || !strings.Contains(string(data), "restored-via-picker") {
+		t.Fatalf("store not restored: err=%v data=%q", err, string(data))
+	}
+}
+
+func TestCLI_Restore_NonTTYOverwriteGuardAndDryRun(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	writeCLISkill(t, library.StoreDir(homeDir), skill, "---\nname: alpha\ndescription: Desc\n---\n\ncurrent\n")
+	seedCLIBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "v1-body")
+
+	// Non-TTY without --force exits 2 with re-run hint.
+	code, _, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill}, "")
+	if code != ExitUsage || !strings.Contains(stderr, testFlagForce) {
+		t.Fatalf("expected exit %d with --force hint, got code=%d stderr=%q", ExitUsage, code, stderr)
+	}
+
+	// --dry-run succeeds without --force and leaves store untouched.
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill, testFlagDryRun}, "")
+	if code != ExitOK {
+		t.Fatalf("restore --dry-run exit=%d stderr=%q", code, stderr)
+	}
+
+	if !strings.Contains(stdout, "[dry-run]") {
+		t.Fatalf("expected [dry-run] output, got %q", stdout)
+	}
+
+	// --force succeeds in non-TTY.
+	code, _, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill, testFlagForce}, "")
+	if code != ExitOK {
+		t.Fatalf("restore --force exit=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestCLI_BackupsList_DefaultAliasAndJSON(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	seedCLIBackup(t, homeDir, "alpha", t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindGit,
+		Source:      "https://github.com/acme/skills.git",
+		Ref:         "main",
+		Commit:      "abcdef1234",
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "body")
+
+	// Bare "ars backups" defaults to list.
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups}, "")
+	if code != ExitOK {
+		t.Fatalf("bare backups exit=%d stderr=%q", code, stderr)
+	}
+
+	if !strings.Contains(stdout, "alpha") || !strings.Contains(stdout, "20261217T100000Z") {
+		t.Fatalf("unexpected backups list output: %q", stdout)
+	}
+
+	// Alias "backup list --json" matches schema.
+	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, "backup", "list", testJSONArg}, "")
+	if code != ExitOK {
+		t.Fatalf("backup list --json exit=%d stderr=%q", code, stderr)
+	}
+
+	var out BackupsListOutput
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("unmarshal BackupsListOutput: %v\nraw: %s", err, stdout)
+	}
+
+	if len(out.Backups) != 1 || out.Backups[0].Skill != "alpha" || out.Backups[0].Ref != "main" || out.TotalSizeBytes <= 0 {
+		t.Fatalf("unexpected BackupsListOutput: %+v", out)
+	}
+}
+
+func TestCLI_BackupsPrune_AllGuardAndMigrationsIsolation(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	// Seed migration backup that must never be touched.
+	migDir := filepath.Join(homeDir, testCmdBackups, "migrations")
+	if err := os.MkdirAll(migDir, 0o700); err != nil {
+		t.Fatalf("mkdir migrations: %v", err)
+	}
+
+	migFile := filepath.Join(migDir, "config-v0-20261217T100000Z.json")
+	if err := os.WriteFile(migFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write migration: %v", err)
+	}
+
+	seedCLIBackup(t, homeDir, "alpha", t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "body")
+
+	// --keep + --all conflict exits 2.
+	code, _, _ := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, "--keep", "2", testAllArg}, "")
+	if code != ExitUsage {
+		t.Fatalf("expected exit %d for --keep + --all, got %d", ExitUsage, code)
+	}
+
+	// --all in non-TTY without --yes/--force exits 2 and deletes nothing.
+	code, _, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testAllArg}, "")
+	if code != ExitUsage || !strings.Contains(stderr, "--yes") {
+		t.Fatalf("expected exit %d with --yes hint, got code=%d stderr=%q", ExitUsage, code, stderr)
+	}
+
+	// --all --dry-run succeeds without --yes/--force and deletes nothing.
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testAllArg, testFlagDryRun}, "")
+	if code != ExitOK || !strings.Contains(stdout, "[dry-run]") {
+		t.Fatalf("expected dry-run exit 0, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	if _, err := os.Stat(migFile); err != nil {
+		t.Fatalf("migration backup touched during guard checks: %v", err)
+	}
+}
+
+func TestCLI_BackupsPrune_AllYesPreservesMigrations(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	migDir := filepath.Join(homeDir, "backups", "migrations")
+	if err := os.MkdirAll(migDir, 0o700); err != nil {
+		t.Fatalf("mkdir migrations: %v", err)
+	}
+
+	migFile := filepath.Join(migDir, "config-v0-20261217T100000Z.json")
+	if err := os.WriteFile(migFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write migration: %v", err)
+	}
+
+	seedCLIBackup(t, homeDir, testSkillAlpha, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "body")
+
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testAllArg, "--yes", testJSONArg}, "")
+	if code != ExitOK {
+		t.Fatalf("prune --all --yes --json exit=%d stderr=%q", code, stderr)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal prune json: %v\nraw: %s", err, stdout)
+	}
+
+	if env.Command != "backups prune" || env.DryRun || len(env.Actions) != 1 {
+		t.Fatalf("unexpected prune envelope: %+v", env)
+	}
+
+	if _, err := os.Stat(migFile); err != nil {
+		t.Fatalf("migration backup deleted by prune --all: %v", err)
+	}
+}

@@ -1,0 +1,291 @@
+package library
+
+import (
+	"ars/internal/schema"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+)
+
+// seedBackup creates a synthetic skill backup directory with lock-entry.json
+// and optional content/ files.
+func seedBackup(
+	t *testing.T,
+	homeDir, skill string,
+	now time.Time,
+	reason schema.BackupReason,
+	entry schema.LockEntry,
+	body string,
+) (string, string) {
+	t.Helper()
+
+	dirPath, ts, err := AllocateBackupDir(homeDir, skill, now)
+	if err != nil {
+		t.Fatalf("AllocateBackupDir: %v", err)
+	}
+
+	be := &schema.BackupEntry{
+		SchemaVersion: schema.CurrentSchemaVersion,
+		Skill:         skill,
+		Reason:        reason,
+		BackedUpAt:    now.UTC().Format(time.RFC3339),
+		Entry:         entry,
+	}
+
+	if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), be); err != nil {
+		t.Fatalf("SaveBackupEntry: %v", err)
+	}
+
+	if entry.Kind != schema.KindLinked {
+		writeTestSkillDir(t, filepath.Join(dirPath, backupContent), skill, body)
+	}
+
+	return dirPath, ts
+}
+
+func TestAllocateBackupDir_SameSecondCollisionsAndSorting(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	fixedNow := time.Date(2026, 12, 17, 10, 15, 0, 0, time.UTC)
+
+	entry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: fixedNow.Format(time.RFC3339),
+		UpdatedAt:   fixedNow.Format(time.RFC3339),
+	}
+
+	// Create 10 backups within the same UTC second: base, -2, ..., -10.
+	createdTS := make([]string, 0, 10)
+
+	for range 10 {
+		_, ts := seedBackup(t, homeDir, "pr-review", fixedNow, schema.ReasonUpdate, entry, "body")
+		createdTS = append(createdTS, ts)
+	}
+
+	if createdTS[0] != "20261217T101500Z" || createdTS[1] != "20261217T101500Z-2" || createdTS[9] != "20261217T101500Z-10" {
+		t.Fatalf("unexpected collision timestamps: %v", createdTS)
+	}
+
+	records, _, err := ListBackups(homeDir, "pr-review")
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+
+	if len(records) != 10 {
+		t.Fatalf("expected 10 backups, got %d", len(records))
+	}
+
+	// -10 must sort newer than -2, and base timestamp must sort last.
+	if records[0].Timestamp != "20261217T101500Z-10" {
+		t.Fatalf("expected newest to be -10, got %q", records[0].Timestamp)
+	}
+
+	if records[8].Timestamp != "20261217T101500Z-2" {
+		t.Fatalf("expected -2 at index 8, got %q", records[8].Timestamp)
+	}
+
+	if records[9].Timestamp != "20261217T101500Z" {
+		t.Fatalf("expected base timestamp last, got %q", records[9].Timestamp)
+	}
+
+	latest, err := SelectBackup(homeDir, "pr-review", "latest")
+	if err != nil {
+		t.Fatalf("SelectBackup latest: %v", err)
+	}
+
+	if latest.Timestamp != "20261217T101500Z-10" {
+		t.Fatalf("expected latest to pick -10, got %q", latest.Timestamp)
+	}
+}
+
+func TestSelectBackup_PrefixAmbiguityAndInvalidSelectors(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t1 := time.Date(2026, 12, 17, 10, 15, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 17, 10, 16, 0, 0, time.UTC)
+
+	entry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}
+
+	seedBackup(t, homeDir, "pr-review", t1, schema.ReasonUpdate, entry, "v1")
+	seedBackup(t, homeDir, "pr-review", t2, schema.ReasonUpdate, entry, "v2")
+
+	// Unambiguous prefix matches exact backup.
+	rec, err := SelectBackup(homeDir, "pr-review", "20261217T1015")
+	if err != nil {
+		t.Fatalf("unambiguous prefix failed: %v", err)
+	}
+
+	if rec.Timestamp != "20261217T101500Z" {
+		t.Fatalf("got timestamp %q, want 20261217T101500Z", rec.Timestamp)
+	}
+
+	// Ambiguous prefix returns AmbiguousBackupError listing both candidates.
+	_, err = SelectBackup(homeDir, "pr-review", "20261217T101")
+
+	ambErr, ok := errors.AsType[*AmbiguousBackupError](err)
+	if !ok {
+		t.Fatalf("expected *AmbiguousBackupError, got %v", err)
+	}
+
+	if len(ambErr.Candidates) != 2 {
+		t.Fatalf("expected 2 candidates, got %v", ambErr.Candidates)
+	}
+
+	// Traversal and invalid selectors fail with InvalidBackupSelectorError.
+	for _, bad := range []string{"../other", "2026/12", `2026\12`, "not-a-ts"} {
+		_, err := SelectBackup(homeDir, "pr-review", bad)
+		if _, ok := errors.AsType[*InvalidBackupSelectorError](err); !ok {
+			t.Fatalf("selector %q: expected *InvalidBackupSelectorError, got %v", bad, err)
+		}
+	}
+
+	// Unknown skill returns NoBackupsError with fuzzy suggestions.
+	_, err = SelectBackup(homeDir, "pr-revew", "latest")
+
+	noBakErr, ok := errors.AsType[*NoBackupsError](err)
+	if !ok {
+		t.Fatalf("expected *NoBackupsError, got %v", err)
+	}
+
+	if !slices.Contains(noBakErr.Suggestions, "pr-review") {
+		t.Fatalf("expected fuzzy suggestion 'pr-review', got %v", noBakErr.Suggestions)
+	}
+}
+
+func TestBackups_MigrationsIsolation(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	// Seed a migration backup under backups/migrations/.
+	migrationsDir := filepath.Join(homeDir, "backups", "migrations")
+	if err := os.MkdirAll(migrationsDir, 0o700); err != nil {
+		t.Fatalf("mkdir migrations: %v", err)
+	}
+
+	migFile := filepath.Join(migrationsDir, "lock-v0-20261217T100000Z.json")
+	if err := os.WriteFile(migFile, []byte(`{"schemaVersion":0}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write migration backup: %v", err)
+	}
+
+	// Seed skill backups under backups/skills/.
+	entry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: now.Format(time.RFC3339),
+		UpdatedAt:   now.Format(time.RFC3339),
+	}
+	seedBackup(t, homeDir, "alpha", now, schema.ReasonUpdate, entry, "v1")
+	seedBackup(t, homeDir, "beta", now.Add(time.Minute), schema.ReasonUpdate, entry, "v1")
+
+	records, _, err := ListBackups(homeDir, "")
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+
+	if len(records) != 2 {
+		t.Fatalf("expected 2 skill backups (excluding migrations), got %d", len(records))
+	}
+
+	// Prune --all must empty backups/skills/ while leaving backups/migrations/ untouched.
+	res, err := PruneBackups(t.Context(), PruneOptions{
+		HomeDir: homeDir,
+		All:     true,
+	})
+	if err != nil {
+		t.Fatalf("PruneBackups --all: %v", err)
+	}
+
+	if res.DeletedCount != 2 {
+		t.Fatalf("expected 2 deleted backups, got %d", res.DeletedCount)
+	}
+
+	if _, err := os.Stat(migFile); err != nil {
+		t.Fatalf("migration backup was unexpectedly removed: %v", err)
+	}
+
+	remaining, _, err := ListBackups(homeDir, "")
+	if err != nil {
+		t.Fatalf("ListBackups after prune: %v", err)
+	}
+
+	if len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining skill backups, got %d", len(remaining))
+	}
+}
+
+func TestPruneBackups_DryRunKeepAndValidation(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	entry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: base.Format(time.RFC3339),
+		UpdatedAt:   base.Format(time.RFC3339),
+	}
+
+	for i := range 4 {
+		seedBackup(t, homeDir, "alpha", base.Add(time.Duration(i)*time.Minute), schema.ReasonUpdate, entry, "v")
+	}
+
+	// --keep + --all conflict.
+	if _, err := PruneBackups(t.Context(), PruneOptions{
+		HomeDir: homeDir,
+		Keep:    2,
+		KeepSet: true,
+		All:     true,
+	}); !errors.Is(err, err) || err == nil {
+		t.Fatalf("expected conflict error")
+	} else if _, ok := errors.AsType[*PruneFlagConflictError](err); !ok {
+		t.Fatalf("expected *PruneFlagConflictError, got %v", err)
+	}
+
+	// Negative --keep.
+	if _, err := PruneBackups(t.Context(), PruneOptions{
+		HomeDir: homeDir,
+		Keep:    -1,
+		KeepSet: true,
+	}); err == nil {
+		t.Fatalf("expected error for negative --keep")
+	} else if _, ok := errors.AsType[*InvalidKeepError](err); !ok {
+		t.Fatalf("expected *InvalidKeepError, got %v", err)
+	}
+
+	// Dry-run keep=2 reports 2 deletions without touching disk.
+	dryRes, err := PruneBackups(t.Context(), PruneOptions{
+		HomeDir: homeDir,
+		Keep:    2,
+		KeepSet: true,
+		DryRun:  true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run PruneBackups: %v", err)
+	}
+
+	if !dryRes.DryRun || dryRes.DeletedCount != 2 || dryRes.FreedBytes == 0 {
+		t.Fatalf("unexpected dry-run result: %+v", dryRes)
+	}
+
+	afterDry, _, err := ListBackups(homeDir, "alpha")
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+
+	if len(afterDry) != 4 {
+		t.Fatalf("dry-run mutated backups: expected 4, got %d", len(afterDry))
+	}
+}

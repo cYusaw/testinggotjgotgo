@@ -11,6 +11,7 @@ package cli
 
 import (
 	"ars/internal/naming"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -50,13 +51,25 @@ type runOptions struct {
 // runEnv carries resolved I/O streams, TTY state, global flags, and the command
 // registry for a single CLI invocation.
 type runEnv struct {
-	stdin       io.Reader
-	stdout      io.Writer
-	stderr      io.Writer
-	stdinIsTTY  bool
-	stdoutIsTTY bool
-	global      GlobalOptions
-	registry    map[string]commandSpec
+	stdin        io.Reader
+	stdinScanner *bufio.Scanner
+	stdout       io.Writer
+	stderr       io.Writer
+	stdinIsTTY   bool
+	stdoutIsTTY  bool
+	global       GlobalOptions
+	registry     map[string]commandSpec
+}
+
+// scanner returns a shared bufio.Scanner over e.stdin so sequential
+// interactive prompts (such as a picker followed by confirmation) do not lose
+// buffered input lines.
+func (e *runEnv) scanner() *bufio.Scanner {
+	if e.stdinScanner == nil {
+		e.stdinScanner = bufio.NewScanner(e.stdin)
+	}
+
+	return e.stdinScanner
 }
 
 // Run executes the ars CLI and returns a process exit code.
@@ -121,6 +134,7 @@ func resolveTTY(stream any, override *bool) bool {
 // defaultRegistry builds the built-in top-level command table.
 func defaultRegistry() map[string]commandSpec {
 	return map[string]commandSpec{
+		"backups": backupsCommandSpec(),
 		"budget":  budgetCommandSpec(),
 		"config":  configCommandSpec(),
 		"disable": disableCommandSpec(),
@@ -128,6 +142,7 @@ func defaultRegistry() map[string]commandSpec {
 		"init":    initCommandSpec(),
 		"lint":    lintCommandSpec(),
 		"profile": profileCommandSpec(),
+		"restore": restoreCommandSpec(),
 		"targets": targetsCommandSpec(),
 		cmdHelpName: {
 			name:    cmdHelpName,

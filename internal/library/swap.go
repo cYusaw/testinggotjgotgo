@@ -1,0 +1,328 @@
+// File swap.go implements the two-step same-filesystem store swap with
+// automatic rollback and retention pruning.
+
+package library
+
+import (
+	"ars/internal/fsx"
+	"ars/internal/naming"
+	"ars/internal/schema"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// SwapRequest describes a store replacement to execute while holding the
+// library advisory lock.
+type SwapRequest struct {
+	HomeDir       string
+	Skill         string
+	StagedDir     string
+	LinkTarget    string
+	TargetKind    schema.SkillKind
+	BackupReason  schema.BackupReason
+	ExistingEntry *schema.LockEntry
+	NewEntry      schema.LockEntry
+	Now           time.Time
+}
+
+// SwapResult reports the backup created and any excess backups pruned during
+// SwapStoreEntry.
+type SwapResult struct {
+	BackupDir       string
+	BackupTimestamp string
+	PrunedBackups   []string
+}
+
+// vacatedStore records how an existing store entry was moved aside in step 1 so
+// rollback can restore it cleanly if step 2 or lock.json commit fails.
+type vacatedStore struct {
+	existed       bool
+	wasSymlink    bool
+	oldLinkTarget string
+	movedTo       string
+	tempAside     bool
+	backupDir     string
+	backupTS      string
+}
+
+// SwapStoreEntry performs a two-step same-filesystem replacement of
+// <homeDir>/store/<skill> and commits the updated lock.json entry.
+//
+// The caller MUST hold the library advisory lock (<homeDir>/.lock) and have
+// already verified pre-lock preconditions via VerifyStoreSnapshot.
+//
+// Step 1 moves any existing regular store directory into its backup content/
+// path via os.Rename, or unlinks an existing store symlink via fsx.UnlinkOnly
+// (never touching or copying the external target). Step 2 renames StagedDir
+// into place (or creates a symlink to LinkTarget when TargetKind is linked).
+// Any error in step 2 or lock.json commit rolls back prior steps.
+func SwapStoreEntry(req SwapRequest, lf *schema.LockFile) (SwapResult, error) {
+	if err := naming.ValidateSkillName(req.Skill); err != nil {
+		return SwapResult{}, &InvalidSkillNameError{Name: req.Skill, Err: err}
+	}
+
+	if err := os.MkdirAll(StoreDir(req.HomeDir), libraryDirPerm); err != nil {
+		return SwapResult{}, fmt.Errorf("create store directory: %w", err)
+	}
+
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	storePath := SkillStorePath(req.HomeDir, req.Skill)
+
+	vacated, err := vacateExistingStore(req, storePath, now)
+	if err != nil {
+		return SwapResult{}, err
+	}
+
+	if err := installNewStore(req, storePath); err != nil {
+		rbErr := rollbackVacated(storePath, vacated)
+
+		return SwapResult{}, errors.Join(err, rbErr)
+	}
+
+	prevEntry, hadPrev := lf.Skills[req.Skill]
+	lf.Skills[req.Skill] = req.NewEntry
+
+	if err := schema.SaveLockFile(LockFilePath(req.HomeDir), lf); err != nil {
+		if hadPrev {
+			lf.Skills[req.Skill] = prevEntry
+		} else {
+			delete(lf.Skills, req.Skill)
+		}
+
+		rbErr := rollbackInstalledAndVacated(req, storePath, vacated)
+
+		return SwapResult{}, errors.Join(fmt.Errorf("commit lock.json: %w", err), rbErr)
+	}
+
+	if vacated.tempAside && vacated.movedTo != "" {
+		_ = os.RemoveAll(vacated.movedTo)
+	}
+
+	res := SwapResult{
+		BackupDir:       vacated.backupDir,
+		BackupTimestamp: vacated.backupTS,
+	}
+
+	if vacated.backupDir != "" {
+		pruned, _, pruneErr := pruneSkillBackupsLocked(req.HomeDir, req.Skill, DefaultBackupRetention)
+		if pruneErr != nil {
+			return res, fmt.Errorf("auto-prune backups for %q: %w", req.Skill, pruneErr)
+		}
+
+		res.PrunedBackups = pruned
+	}
+
+	return res, nil
+}
+
+// vacateExistingStore executes step 1 of the store swap: backing up and
+// vacating any existing store entry without modifying external symlink targets.
+func vacateExistingStore(req SwapRequest, storePath string, now time.Time) (vacatedStore, error) {
+	info, err := os.Lstat(storePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return vacatedStore{}, nil
+		}
+
+		return vacatedStore{}, fmt.Errorf("stat existing store entry %q: %w", storePath, err)
+	}
+
+	state := vacatedStore{
+		existed:    true,
+		wasSymlink: info.Mode()&os.ModeSymlink != 0,
+	}
+
+	if state.wasSymlink {
+		target, readErr := os.Readlink(storePath)
+		if readErr != nil {
+			return vacatedStore{}, fmt.Errorf("read existing store symlink %q: %w", storePath, readErr)
+		}
+
+		state.oldLinkTarget = target
+	}
+
+	if req.BackupReason != "" {
+		return backupAndVacate(req, storePath, state, now)
+	}
+
+	if state.wasSymlink {
+		if err := fsx.UnlinkOnly(storePath); err != nil {
+			return vacatedStore{}, fmt.Errorf("unlink existing store symlink %q: %w", storePath, err)
+		}
+
+		return state, nil
+	}
+
+	asideDir, err := os.MkdirTemp(StoreDir(req.HomeDir), ".swap-aside-*")
+	if err != nil {
+		return vacatedStore{}, fmt.Errorf("create swap-aside dir: %w", err)
+	}
+
+	// Remove the empty placeholder so os.Rename can atomically move storePath there.
+	if err := os.Remove(asideDir); err != nil {
+		return vacatedStore{}, fmt.Errorf("prepare swap-aside path: %w", err)
+	}
+
+	if err := os.Rename(storePath, asideDir); err != nil {
+		return vacatedStore{}, fmt.Errorf("move existing store dir aside: %w", err)
+	}
+
+	state.movedTo = asideDir
+	state.tempAside = true
+
+	return state, nil
+}
+
+// backupAndVacate creates the backup directory, writes lock-entry.json, and
+// moves a regular directory into backup content/ or unlinks a linked symlink.
+func backupAndVacate(req SwapRequest, storePath string, state vacatedStore, now time.Time) (vacatedStore, error) {
+	backupDir, ts, err := AllocateBackupDir(req.HomeDir, req.Skill, now)
+	if err != nil {
+		return vacatedStore{}, err
+	}
+
+	entry := resolveBackupLockEntry(req, state, now)
+	be := &schema.BackupEntry{
+		SchemaVersion: schema.CurrentSchemaVersion,
+		Skill:         req.Skill,
+		Reason:        req.BackupReason,
+		BackedUpAt:    now.UTC().Format(time.RFC3339),
+		Entry:         entry,
+	}
+
+	if err := schema.SaveBackupEntry(filepath.Join(backupDir, lockEntryName), be); err != nil {
+		_ = os.RemoveAll(backupDir)
+
+		return vacatedStore{}, fmt.Errorf("write backup lock-entry.json: %w", err)
+	}
+
+	state.backupDir = backupDir
+	state.backupTS = ts
+
+	if state.wasSymlink {
+		// Linked backups intentionally omit content/ and only unlink the store symlink.
+		if err := fsx.UnlinkOnly(storePath); err != nil {
+			_ = os.RemoveAll(backupDir)
+
+			return vacatedStore{}, fmt.Errorf("unlink existing store symlink %q: %w", storePath, err)
+		}
+
+		return state, nil
+	}
+
+	contentDst := filepath.Join(backupDir, backupContent)
+	if err := os.Rename(storePath, contentDst); err != nil {
+		_ = os.RemoveAll(backupDir)
+
+		return vacatedStore{}, fmt.Errorf("move store dir %q to backup %q: %w", storePath, contentDst, err)
+	}
+
+	state.movedTo = contentDst
+
+	return state, nil
+}
+
+// resolveBackupLockEntry chooses the LockEntry to record in lock-entry.json,
+// synthesizing a minimal fallback if a store entry existed without a lock entry.
+func resolveBackupLockEntry(req SwapRequest, state vacatedStore, now time.Time) schema.LockEntry {
+	if req.ExistingEntry != nil && schema.IsValidSkillKind(req.ExistingEntry.Kind) {
+		return *req.ExistingEntry
+	}
+
+	ts := now.UTC().Format(time.RFC3339)
+	if state.wasSymlink {
+		return schema.LockEntry{
+			Kind:        schema.KindLinked,
+			Path:        state.oldLinkTarget,
+			InstalledAt: ts,
+		}
+	}
+
+	return schema.LockEntry{
+		Kind:        schema.KindLocal,
+		InstalledAt: ts,
+		UpdatedAt:   ts,
+	}
+}
+
+// installNewStore executes step 2 of the store swap.
+func installNewStore(req SwapRequest, storePath string) error {
+	if req.TargetKind == schema.KindLinked {
+		if req.LinkTarget == "" {
+			return fmt.Errorf("linked target path for %q must not be empty", req.Skill)
+		}
+
+		if err := os.Symlink(req.LinkTarget, storePath); err != nil {
+			return fmt.Errorf("create store symlink %q -> %q: %w", storePath, req.LinkTarget, err)
+		}
+
+		return nil
+	}
+
+	if req.StagedDir == "" {
+		return fmt.Errorf("staged directory for %q must not be empty", req.Skill)
+	}
+
+	if err := os.Rename(req.StagedDir, storePath); err != nil {
+		return fmt.Errorf("move staged dir %q to store %q: %w", req.StagedDir, storePath, err)
+	}
+
+	return nil
+}
+
+// rollbackVacated restores the store entry vacated in step 1 and cleans up the
+// unused backup directory.
+func rollbackVacated(storePath string, state vacatedStore) error {
+	if !state.existed {
+		return nil
+	}
+
+	var errs []error
+
+	if state.wasSymlink {
+		if err := os.Symlink(state.oldLinkTarget, storePath); err != nil {
+			errs = append(errs, fmt.Errorf("rollback symlink %q -> %q: %w", storePath, state.oldLinkTarget, err))
+		}
+	} else if state.movedTo != "" {
+		if err := os.Rename(state.movedTo, storePath); err != nil {
+			errs = append(errs, fmt.Errorf("rollback store dir %q -> %q: %w", state.movedTo, storePath, err))
+		}
+	}
+
+	if state.backupDir != "" && len(errs) == 0 {
+		if err := os.RemoveAll(state.backupDir); err != nil {
+			errs = append(errs, fmt.Errorf("cleanup rolled-back backup %q: %w", state.backupDir, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// rollbackInstalledAndVacated reverses both step 2 and step 1 if lock.json
+// commit fails after the store swap succeeded.
+func rollbackInstalledAndVacated(req SwapRequest, storePath string, state vacatedStore) error {
+	var errs []error
+
+	if req.TargetKind == schema.KindLinked {
+		if err := fsx.UnlinkOnly(storePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("rollback installed symlink %q: %w", storePath, err))
+		}
+	} else if req.StagedDir != "" {
+		if err := os.Rename(storePath, req.StagedDir); err != nil {
+			errs = append(errs, fmt.Errorf("rollback installed store dir %q: %w", storePath, err))
+		}
+	}
+
+	if rbErr := rollbackVacated(storePath, state); rbErr != nil {
+		errs = append(errs, rbErr)
+	}
+
+	return errors.Join(errs...)
+}

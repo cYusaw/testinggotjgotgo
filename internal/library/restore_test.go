@@ -1,0 +1,438 @@
+package library
+
+import (
+	"ars/internal/fsx"
+	"ars/internal/project"
+	"ars/internal/schema"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestRestore_OverExistingStoreCreatesPreRestoreBackup(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+
+	// Current store holds v2.
+	storePath := SkillStorePath(homeDir, skill)
+	writeTestSkillDir(t, storePath, skill, "version-two")
+
+	h2, err := fsx.HashSkillDir(storePath)
+	if err != nil {
+		t.Fatalf("HashSkillDir: %v", err)
+	}
+
+	lf := schema.NewLockFile()
+	lf.Skills[skill] = schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: h2,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t2.Format(time.RFC3339),
+	}
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
+	// Backup holds v1.
+	bakEntry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: "sha256:v1hash",
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}
+	_, bakTS := seedBackup(t, homeDir, skill, t1, schema.ReasonUpdate, bakEntry, "version-one")
+
+	res, err := Restore(t.Context(), RestoreOptions{
+		HomeDir:        homeDir,
+		Skill:          skill,
+		BackupSelector: bakTS,
+		Now:            func() time.Time { return t2.Add(time.Minute) },
+	})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if res.PreRestoreBackup == "" {
+		t.Fatalf("expected pre-restore backup to be created")
+	}
+
+	// Store now contains version-one.
+	restoredData, err := fsx.ReadFileContained(storePath, "SKILL.md")
+	if err != nil {
+		t.Fatalf("read restored SKILL.md: %v", err)
+	}
+
+	if !strings.Contains(string(restoredData), "version-one") {
+		t.Fatalf("expected restored content 'version-one', got %q", string(restoredData))
+	}
+
+	// lock.json updated to backup entry.
+	updatedLF, err := schema.LoadLockFile(LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("LoadLockFile: %v", err)
+	}
+
+	if updatedLF.Skills[skill].ContentHash != "sha256:v1hash" {
+		t.Fatalf("lock.json not restored: got %+v", updatedLF.Skills[skill])
+	}
+
+	// pre-restore backup holds version-two and reason "pre-restore".
+	preRec, err := SelectBackup(homeDir, skill, res.PreRestoreBackup)
+	if err != nil {
+		t.Fatalf("SelectBackup pre-restore: %v", err)
+	}
+
+	if preRec.Reason != schema.ReasonPreRestore {
+		t.Fatalf("expected reason %q, got %q", schema.ReasonPreRestore, preRec.Reason)
+	}
+
+	preData, err := os.ReadFile(filepath.Join(preRec.DirPath, backupContent, "SKILL.md"))
+	if err != nil {
+		t.Fatalf("read pre-restore content: %v", err)
+	}
+
+	if !strings.Contains(string(preData), "version-two") {
+		t.Fatalf("expected pre-restore backup to preserve 'version-two', got %q", string(preData))
+	}
+}
+
+func TestRestore_WhenStoreMissing(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := "removed-skill"
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	bakEntry := schema.LockEntry{
+		Kind:        schema.KindLocal,
+		ContentHash: "sha256:v1",
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}
+	seedBackup(t, homeDir, skill, t1, schema.ReasonRemove, bakEntry, "recovered-body")
+
+	res, err := Restore(t.Context(), RestoreOptions{
+		HomeDir: homeDir,
+		Skill:   skill,
+	})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if res.PreRestoreBackup != "" {
+		t.Fatalf("expected no pre-restore backup when store was missing, got %q", res.PreRestoreBackup)
+	}
+
+	data, err := os.ReadFile(filepath.Join(SkillStorePath(homeDir, skill), "SKILL.md"))
+	if err != nil {
+		t.Fatalf("read restored SKILL.md: %v", err)
+	}
+
+	if !strings.Contains(string(data), "recovered-body") {
+		t.Fatalf("unexpected restored content: %q", string(data))
+	}
+}
+
+func TestRestore_OverLinkedSkillPreservesExternalDir(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := "dev-skill"
+	externalDir := filepath.Join(t.TempDir(), "external-dev")
+	writeTestSkillDir(t, externalDir, skill, "external-working-copy")
+
+	if err := os.MkdirAll(StoreDir(homeDir), 0o700); err != nil {
+		t.Fatalf("mkdir store: %v", err)
+	}
+
+	storePath := SkillStorePath(homeDir, skill)
+	if err := os.Symlink(externalDir, storePath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	t1 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	lf := schema.NewLockFile()
+	lf.Skills[skill] = schema.LockEntry{
+		Kind:        schema.KindLinked,
+		Path:        externalDir,
+		InstalledAt: t1.Format(time.RFC3339),
+	}
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonLinkReplace, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: "sha256:authored",
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "authored-backup")
+
+	res, err := Restore(t.Context(), RestoreOptions{
+		HomeDir: homeDir,
+		Skill:   skill,
+		Now:     func() time.Time { return t1.Add(time.Hour) },
+	})
+	if err != nil {
+		t.Fatalf("Restore over linked: %v", err)
+	}
+
+	// External directory must remain intact.
+	extData, err := fsx.ReadFileContained(externalDir, "SKILL.md")
+	if err != nil || !strings.Contains(string(extData), "external-working-copy") {
+		t.Fatalf("external directory damaged: err=%v data=%q", err, string(extData))
+	}
+
+	// Pre-restore backup of the linked skill must omit content/.
+	preRec, err := SelectBackup(homeDir, skill, res.PreRestoreBackup)
+	if err != nil {
+		t.Fatalf("SelectBackup pre-restore: %v", err)
+	}
+
+	if preRec.Kind != schema.KindLinked {
+		t.Fatalf("expected linked pre-restore backup, got %q", preRec.Kind)
+	}
+
+	if _, err := os.Stat(filepath.Join(preRec.DirPath, backupContent)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected linked pre-restore backup to omit content/, got err=%v", err)
+	}
+}
+
+func TestRestore_LinkedBackupMissingTargetWarnsDoctor(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := "ghost-link"
+	missingTarget := filepath.Join(t.TempDir(), "deleted-external")
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonRemove, schema.LockEntry{
+		Kind:        schema.KindLinked,
+		Path:        missingTarget,
+		InstalledAt: t1.Format(time.RFC3339),
+	}, "")
+
+	res, err := Restore(t.Context(), RestoreOptions{
+		HomeDir: homeDir,
+		Skill:   skill,
+	})
+	if err != nil {
+		t.Fatalf("Restore linked backup with missing target: %v", err)
+	}
+
+	target, err := os.Readlink(SkillStorePath(homeDir, skill))
+	if err != nil {
+		t.Fatalf("expected symlink recreated: %v", err)
+	}
+
+	if target != missingTarget {
+		t.Fatalf("symlink target = %q, want %q", target, missingTarget)
+	}
+
+	hasDoctorWarn := false
+
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "ars doctor") {
+			hasDoctorWarn = true
+		}
+	}
+
+	if !hasDoctorWarn {
+		t.Fatalf("expected warning pointing to 'ars doctor', got %v", res.Warnings)
+	}
+}
+
+func TestRestore_ConcurrentLockDriftAborts(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	storePath := SkillStorePath(homeDir, skill)
+	writeTestSkillDir(t, storePath, skill, "v2")
+
+	lf := schema.NewLockFile()
+	lf.Skills[skill] = schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: "sha256:v2",
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: "sha256:v1",
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "v1")
+
+	// Simulate another process updating lock.json right before Restore acquires .lock.
+	_, err := Restore(t.Context(), RestoreOptions{
+		HomeDir: homeDir,
+		Skill:   skill,
+		BeforeLockHook: func() error {
+			concurrentLF, loadErr := schema.LoadLockFile(LockFilePath(homeDir))
+			if loadErr != nil {
+				return loadErr
+			}
+
+			entry := concurrentLF.Skills[skill]
+			entry.ContentHash = "sha256:v3-concurrent"
+			concurrentLF.Skills[skill] = entry
+
+			return schema.SaveLockFile(LockFilePath(homeDir), concurrentLF)
+		},
+	})
+	if !errors.Is(err, ErrLockDrift) {
+		t.Fatalf("expected ErrLockDrift, got %v", err)
+	}
+
+	// Store must still hold v2 (uncorrupted).
+	data, readErr := fsx.ReadFileContained(storePath, "SKILL.md")
+	if readErr != nil || !strings.Contains(string(data), "v2") {
+		t.Fatalf("store corrupted after drift abort: err=%v data=%q", readErr, string(data))
+	}
+}
+
+func TestRestore_AffectedProjectsAndLintWarning(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := "broken-skill"
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	// Register a project referencing broken-skill.
+	projRoot := t.TempDir()
+	manifest := schema.NewManifest()
+	manifest.Enabled = []string{skill}
+
+	if err := schema.SaveManifest(filepath.Join(projRoot, project.ManifestFilename), homeDir, manifest); err != nil {
+		t.Fatalf("SaveManifest: %v", err)
+	}
+
+	if err := project.RegisterProject(homeDir, projRoot, t1); err != nil {
+		t.Fatalf("RegisterProject: %v", err)
+	}
+
+	// Seed a backup whose SKILL.md has invalid frontmatter (triggers lint error).
+	dirPath, _, err := AllocateBackupDir(homeDir, skill, t1)
+	if err != nil {
+		t.Fatalf("AllocateBackupDir: %v", err)
+	}
+
+	if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), &schema.BackupEntry{
+		SchemaVersion: schema.CurrentSchemaVersion,
+		Skill:         skill,
+		Reason:        schema.ReasonRemove,
+		BackedUpAt:    t1.Format(time.RFC3339),
+		Entry: schema.LockEntry{
+			Kind:        schema.KindAuthored,
+			ContentHash: "sha256:bad",
+			InstalledAt: t1.Format(time.RFC3339),
+			UpdatedAt:   t1.Format(time.RFC3339),
+		},
+	}); err != nil {
+		t.Fatalf("SaveBackupEntry: %v", err)
+	}
+
+	contentDir := filepath.Join(dirPath, backupContent)
+	if err := os.MkdirAll(contentDir, 0o750); err != nil {
+		t.Fatalf("mkdir content: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(contentDir, "SKILL.md"), []byte("no frontmatter at all\n"), 0o600); err != nil {
+		t.Fatalf("write bad SKILL.md: %v", err)
+	}
+
+	res, err := Restore(t.Context(), RestoreOptions{
+		HomeDir: homeDir,
+		Skill:   skill,
+	})
+	if err != nil {
+		t.Fatalf("Restore should succeed with non-blocking lint warning, got: %v", err)
+	}
+
+	if len(res.AffectedProjects) != 1 {
+		t.Fatalf("expected 1 affected project, got %v", res.AffectedProjects)
+	}
+
+	hasLintWarn := false
+
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "lint error") {
+			hasLintWarn = true
+		}
+	}
+
+	if !hasLintWarn {
+		t.Fatalf("expected non-blocking lint warning, got %v", res.Warnings)
+	}
+}
+
+func TestRestore_DiffAndDryRun(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	storePath := SkillStorePath(homeDir, skill)
+	writeTestSkillDir(t, storePath, skill, "current-line")
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: "sha256:v1",
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "backup-line")
+
+	diffRes, err := Restore(t.Context(), RestoreOptions{
+		HomeDir:  homeDir,
+		Skill:    skill,
+		DiffOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("Restore --diff: %v", err)
+	}
+
+	if !diffRes.DiffOnly || !diffRes.DryRun {
+		t.Fatalf("expected DiffOnly and DryRun true, got %+v", diffRes)
+	}
+
+	if !strings.Contains(diffRes.DiffText, "-current-line") || !strings.Contains(diffRes.DiffText, "+backup-line") {
+		t.Fatalf("unexpected diff output:\n%s", diffRes.DiffText)
+	}
+
+	dryRes, err := Restore(t.Context(), RestoreOptions{
+		HomeDir: homeDir,
+		Skill:   skill,
+		DryRun:  true,
+	})
+	if err != nil {
+		t.Fatalf("Restore --dry-run: %v", err)
+	}
+
+	if !dryRes.DryRun || len(dryRes.Actions) != 2 {
+		t.Fatalf("expected 2 planned actions (backup + restore), got %+v", dryRes.Actions)
+	}
+
+	// Store must still hold current-line.
+	data, err := fsx.ReadFileContained(storePath, "SKILL.md")
+	if err != nil || !strings.Contains(string(data), "current-line") {
+		t.Fatalf("diff/dry-run mutated store: err=%v data=%q", err, string(data))
+	}
+}

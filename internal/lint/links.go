@@ -51,7 +51,7 @@ func checkBrokenLinks(skillName, skillDir string, body []byte, bodyStartLine int
 // when an encoded relative path does not match a literal filename.
 func verifySkillLink(skillName string, root *os.Root, link markdownLink) (Finding, bool) {
 	cleanTarget := strings.ReplaceAll(link.target, "\\", "/")
-	if path.IsAbs(cleanTarget) || hasParentEscape(cleanTarget) {
+	if path.IsAbs(cleanTarget) || hasParentEscape(cleanTarget) || hasPercentDecodedEscape(cleanTarget) {
 		return escapedLinkFinding(skillName, link), true
 	}
 
@@ -100,6 +100,24 @@ func hasParentEscape(p string) bool {
 	cleaned := path.Clean(p)
 
 	return cleaned == ".." || strings.HasPrefix(cleaned, "../")
+}
+
+// hasPercentDecodedEscape reports whether URL percent-decoding cleanTarget
+// reveals an absolute path or parent-directory traversal (for example
+// "%2e%2e/.." or "%2e%2e/../SKILL.md") before path.Clean can collapse it.
+func hasPercentDecodedEscape(cleanTarget string) bool {
+	if !strings.ContainsRune(cleanTarget, '%') {
+		return false
+	}
+
+	unescaped, err := url.PathUnescape(cleanTarget)
+	if err != nil || unescaped == cleanTarget {
+		return false
+	}
+
+	unescaped = strings.ReplaceAll(unescaped, "\\", "/")
+
+	return path.IsAbs(unescaped) || hasParentEscape(unescaped)
 }
 
 // escapedLinkFinding constructs a broken-link finding for escaping link targets.

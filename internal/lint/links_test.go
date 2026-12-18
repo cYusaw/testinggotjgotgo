@@ -175,3 +175,26 @@ func TestExtractRelativeLinksParagraphBreakAndProseBrackets(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckBrokenLinksPercentEncodedTraversalBeforeClean(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: demo\ndescription: test\n---\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	body := []byte(
+		"Escape1: [a](%2e%2e/..)\n" +
+			"Escape2: [b](%2e%2e/../SKILL.md)\n",
+	)
+
+	findings, err := checkBrokenLinks("demo", dir, body, 5)
+	if err != nil {
+		t.Fatalf("checkBrokenLinks() error = %v", err)
+	}
+
+	if len(findings) != 2 {
+		t.Fatalf("expected 2 escape findings, got %+v", findings)
+	}
+}

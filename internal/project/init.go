@@ -112,11 +112,17 @@ func resolveInitRoot(ctx context.Context, workDir, dirFlag string) (string, erro
 
 		info, err := os.Stat(abs)
 		if err != nil {
-			return "", fmt.Errorf("stat --dir %q: %w", dirFlag, err)
+			return "", &InvalidDirError{
+				Dir:     dirFlag,
+				Message: fmt.Sprintf("invalid --dir directory %q: %v", dirFlag, err),
+			}
 		}
 
 		if !info.IsDir() {
-			return "", fmt.Errorf("--dir %q is not a directory", dirFlag)
+			return "", &InvalidDirError{
+				Dir:     dirFlag,
+				Message: fmt.Sprintf("--dir path %q is not a directory", dirFlag),
+			}
 		}
 
 		return filepath.Clean(abs), nil
@@ -174,8 +180,11 @@ func buildInitManifest(
 	}
 
 	UpdateProfileSnapshots(m, cfg)
+
 	resolved := ResolveActive(m, cfg)
-	SyncManifestSources(m, resolved.Active, lockFile)
+	if err := SyncManifestSources(m, resolved.Active, lockFile); err != nil {
+		return nil, nil, err
+	}
 
 	return m, resolved.Active, nil
 }
@@ -203,7 +212,13 @@ func applyInitMutations(
 		Detail:   "wrote " + res.ManifestPath,
 	})
 
-	linkRes, err := LinkSkillsToTargets(res.ProjectRoot, opts.HomeDir, manifest.Targets, active, opts.DryRun)
+	linkRes, err := LinkSkillsToTargets(
+		res.ProjectRoot,
+		opts.HomeDir,
+		manifest.Targets,
+		active,
+		opts.DryRun,
+	)
 	if err != nil {
 		return err
 	}
@@ -221,7 +236,12 @@ func applyInitMutations(
 	res.UnmanagedTargets = unmanagedTargets
 
 	if opts.Force {
-		stale, staleErr := HasStaleManagedSymlinks(res.ProjectRoot, opts.HomeDir, manifest.Targets, active)
+		stale, staleErr := HasStaleManagedSymlinks(
+			res.ProjectRoot,
+			opts.HomeDir,
+			manifest.Targets,
+			active,
+		)
 		if staleErr != nil {
 			return staleErr
 		}
@@ -231,7 +251,14 @@ func applyInitMutations(
 
 	effectiveMode, _ := ResolveIgnoreMode(manifest, cfg)
 
-	hygieneRes, err := RefreshGitHygiene(ctx, res.ProjectRoot, manifest.Targets, active, effectiveMode, opts.DryRun)
+	hygieneRes, err := RefreshGitHygiene(
+		ctx,
+		res.ProjectRoot,
+		manifest.Targets,
+		active,
+		effectiveMode,
+		opts.DryRun,
+	)
 	if err != nil {
 		return err
 	}

@@ -18,6 +18,7 @@ const (
 	testCmdTargets   = "targets"
 	testProjectArg   = "--project"
 	testTargetAgents = ".agents/skills"
+	testDirArg       = "--dir"
 )
 
 func initCLIGitRepo(t *testing.T, dir string) {
@@ -126,13 +127,13 @@ func TestInit_MissingProfileSkillAndFlagValidation(t *testing.T) {
 	projDir := t.TempDir()
 
 	// -C and --dir mutually exclusive -> exit 2.
-	code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdInit, "--dir", projDir}, "")
+	code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdInit, testDirArg, projDir}, "")
 	if code != ExitUsage {
 		t.Fatalf("-C + --dir exit = %d, want 2 (stderr=%q)", code, stderr)
 	}
 
 	// Missing profile skill warns with 'ars add' hint and exits 3.
-	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, testCmdInit, "--dir", projDir, "-p", testProfileCore}, "")
+	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, testCmdInit, testDirArg, projDir, "-p", testProfileCore}, "")
 	if code != ExitFindings {
 		t.Fatalf("init missing profile skill exit = %d, want 3 (stderr=%q)", code, stderr)
 	}
@@ -224,5 +225,41 @@ func TestProjectDefaultScope_LintAndBudget(t *testing.T) {
 
 	if !strings.Contains(stderr, "ars sync --fetch") {
 		t.Fatalf("budget stderr = %q, want 'ars sync --fetch' hint", stderr)
+	}
+}
+
+func TestInit_InvalidDirAndEmptyFlagsExit2WithoutMutatingHome(t *testing.T) {
+	t.Parallel()
+
+	projDir := t.TempDir()
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "nonexistent dir", args: []string{testCmdInit, testDirArg, missingDir}},
+		{name: "empty dir", args: []string{testCmdInit, testDirArg, ""}},
+		{name: "cwd with empty dir", args: []string{"-C", projDir, testCmdInit, testDirArg, ""}},
+		{name: "empty ignore", args: []string{"-C", projDir, testCmdInit, "--ignore", ""}},
+		{name: "empty targets", args: []string{"-C", projDir, testCmdInit, "--targets", ""}},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			freshHome := filepath.Join(t.TempDir(), "ars-home-uncreated")
+			args := append([]string{testHomeArg, freshHome}, tt.args...)
+
+			code, _, stderr := runTestCLI(t, args, "")
+			if code != ExitUsage {
+				t.Fatalf("exit = %d, want 2 (stderr=%q)", code, stderr)
+			}
+
+			if _, err := os.Stat(freshHome); !os.IsNotExist(err) {
+				t.Fatalf("expected %s not to be created on usage error", freshHome)
+			}
+		})
 	}
 }

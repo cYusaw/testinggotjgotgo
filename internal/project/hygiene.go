@@ -14,12 +14,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 const (
 	gitignoreFilename = ".gitignore"
-	worktreeHintText  = "git info/exclude is shared across linked worktrees; run 'ars config --project set ignoreMode gitignore' for per-worktree isolation"
+	worktreeHintText  = "git info/exclude is shared across linked worktrees; " +
+		"run 'ars config --project set ignoreMode gitignore' for per-worktree isolation"
 )
 
 // HygieneResult describes the ignore-file updates performed (or planned under
@@ -245,7 +247,7 @@ func applyIgnoreBlock(
 	active bool,
 	dryRun bool,
 ) (*SymlinkAction, error) {
-	existing, exists, err := readIgnoreFile(path)
+	existing, exists, err := readIgnoreFileNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +300,7 @@ func applyIgnoreBlock(
 // checkIgnoreFileStale checks whether path differs from its desired managed
 // block state without mutating disk.
 func checkIgnoreFileStale(path, relRoot string, entries []string, active bool) (bool, string, error) {
-	existing, exists, err := readIgnoreFile(path)
+	existing, exists, err := readIgnoreFileNoFollow(path)
 	if err != nil {
 		return false, "", err
 	}
@@ -324,14 +326,29 @@ func checkIgnoreFileStale(path, relRoot string, entries []string, active bool) (
 	return false, "", nil
 }
 
-// readIgnoreFile reads path, returning ("", false, nil) if it does not exist.
-func readIgnoreFile(path string) (string, bool, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // path is resolved .gitignore or git info/exclude
+// readIgnoreFileNoFollow reads path only if it is a regular file (never
+// following symlinks, so a committed symlinked .gitignore cannot exfiltrate
+// external files into the repository). A missing file returns ("", false, nil).
+func readIgnoreFileNoFollow(path string) (string, bool, error) {
+	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", false, nil
 		}
 
+		return "", false, fmt.Errorf("lstat %s: %w", path, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("%w: refusing to follow symlinked ignore file %s", fsx.ErrPathEscape, path)
+	}
+
+	if !info.Mode().IsRegular() {
+		return "", false, fmt.Errorf("%w: ignore file %s", fsx.ErrNotRegularFile, path)
+	}
+
+	data, err := os.ReadFile(path) //nolint:gosec // path verified regular non-symlink .gitignore or git info/exclude
+	if err != nil {
 		return "", false, fmt.Errorf("read %s: %w", path, err)
 	}
 
@@ -348,48 +365,130 @@ func blockEndMarker(relRoot string) string {
 	return "# <<< ars managed (root: " + relRoot + ") <<<"
 }
 
-// formatManagedBlock renders the delimited block lines for relRoot and entries.
-func formatManagedBlock(relRoot string, entries []string) []string {
-	lines := make([]string, 0, len(entries)+2)
-	lines = append(lines, blockStartMarker(relRoot))
-	lines = append(lines, entries...)
-	lines = append(lines, blockEndMarker(relRoot))
+// rawLine stores a single line's content without its trailing line ending plus
+// its original newline terminator ("\n", "\r\n", or "" for EOF without newline).
+type rawLine struct {
+	text string
+	eol  string
+}
+
+// splitRawLines splits content into lines while preserving each line's exact
+// line ending so surrounding user content is never altered.
+func splitRawLines(content string) []rawLine {
+	if content == "" {
+		return nil
+	}
+
+	var lines []rawLine
+
+	rest := content
+	for rest != "" {
+		idx := strings.IndexByte(rest, '\n')
+		if idx < 0 {
+			lines = append(lines, rawLine{text: rest, eol: ""})
+
+			break
+		}
+
+		segment := rest[:idx]
+		eol := "\n"
+
+		if strings.HasSuffix(segment, "\r") {
+			segment = segment[:len(segment)-1]
+			eol = "\r\n"
+		}
+
+		lines = append(lines, rawLine{text: segment, eol: eol})
+		rest = rest[idx+1:]
+	}
+
+	return lines
+}
+
+// joinRawLines concatenates rawLines preserving each line's original terminator.
+func joinRawLines(lines []rawLine) string {
+	if len(lines) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(l.text)
+		b.WriteString(l.eol)
+	}
+
+	return b.String()
+}
+
+// detectLineEnding returns "\r\n" when content contains CRLF lines, else "\n".
+func detectLineEnding(content string) string {
+	if strings.Contains(content, "\r\n") {
+		return "\r\n"
+	}
+
+	return "\n"
+}
+
+// formatManagedBlock renders the delimited block lines for relRoot and entries
+// using eol as the line terminator.
+func formatManagedBlock(relRoot string, entries []string, eol string) []rawLine {
+	lines := make([]rawLine, 0, len(entries)+2)
+	lines = append(lines, rawLine{text: blockStartMarker(relRoot), eol: eol})
+
+	for _, entry := range entries {
+		lines = append(lines, rawLine{text: entry, eol: eol})
+	}
+
+	lines = append(lines, rawLine{text: blockEndMarker(relRoot), eol: eol})
 
 	return lines
 }
 
 // upsertManagedBlock inserts or replaces the delimited block for relRoot in
-// content while leaving all surrounding lines untouched.
+// content while leaving all surrounding lines and their line endings untouched.
 func upsertManagedBlock(content, relRoot string, entries []string) (string, bool) {
-	blockLines := formatManagedBlock(relRoot, entries)
-	lines := splitLinesPreserve(content)
+	eol := detectLineEnding(content)
+	blockLines := formatManagedBlock(relRoot, entries, eol)
+	lines := splitRawLines(content)
 	startIdx, endIdx := findBlockRange(lines, relRoot)
 
-	var out []string
-
 	if startIdx >= 0 && endIdx >= startIdx {
-		out = make([]string, 0, len(lines)-(endIdx-startIdx+1)+len(blockLines))
+		out := make([]rawLine, 0, len(lines)-(endIdx-startIdx+1)+len(blockLines))
 		out = append(out, lines[:startIdx]...)
 		out = append(out, blockLines...)
 		out = append(out, lines[endIdx+1:]...)
-	} else {
-		out = append([]string(nil), lines...)
-		if len(out) > 0 && out[len(out)-1] != "" {
-			out = append(out, "")
-		}
+		updated := joinRawLines(out)
 
-		out = append(out, blockLines...)
+		return updated, updated != content
 	}
 
-	updated := joinLinesWithTrailingNewline(out)
+	out := appendManagedBlock(lines, blockLines, eol)
+	updated := joinRawLines(out)
 
 	return updated, updated != content
 }
 
+// appendManagedBlock appends blockLines to lines, ensuring a trailing newline
+// and single blank separator line when lines is non-empty.
+func appendManagedBlock(lines, blockLines []rawLine, eol string) []rawLine {
+	out := slices.Clone(lines)
+	if len(out) > 0 {
+		if out[len(out)-1].eol == "" {
+			out[len(out)-1].eol = eol
+		}
+
+		if out[len(out)-1].text != "" {
+			out = append(out, rawLine{text: "", eol: eol})
+		}
+	}
+
+	return append(out, blockLines...)
+}
+
 // removeManagedBlock removes the delimited block for relRoot from content
-// without modifying surrounding user content.
+// without modifying surrounding user content or line endings.
 func removeManagedBlock(content, relRoot string) (string, bool) {
-	lines := splitLinesPreserve(content)
+	lines := splitRawLines(content)
 	startIdx, endIdx := findBlockRange(lines, relRoot)
 
 	if startIdx < 0 || endIdx < startIdx {
@@ -401,62 +500,39 @@ func removeManagedBlock(content, relRoot string) (string, bool) {
 
 	// Trim a single separator blank line that ars inserted before the block
 	// when the block was at the end of the file or followed by another blank line.
-	if len(before) > 0 && before[len(before)-1] == "" && (len(after) == 0 || after[0] == "") {
+	if len(before) > 0 && before[len(before)-1].text == "" && (len(after) == 0 || after[0].text == "") {
 		before = before[:len(before)-1]
 	}
 
-	out := make([]string, 0, len(before)+len(after))
+	out := make([]rawLine, 0, len(before)+len(after))
 	out = append(out, before...)
 	out = append(out, after...)
 
-	updated := joinLinesWithTrailingNewline(out)
+	updated := joinRawLines(out)
 
 	return updated, updated != content
 }
 
 // findBlockRange locates the inclusive [start, end] line indices of the
 // delimited block for relRoot, or (-1, -1) if no complete block exists.
-func findBlockRange(lines []string, relRoot string) (int, int) {
+func findBlockRange(lines []rawLine, relRoot string) (int, int) {
 	startMarker := blockStartMarker(relRoot)
 	endMarker := blockEndMarker(relRoot)
 	startIdx := -1
 
 	for i, line := range lines {
 		if startIdx < 0 {
-			if line == startMarker {
+			if line.text == startMarker {
 				startIdx = i
 			}
 
 			continue
 		}
 
-		if line == endMarker {
+		if line.text == endMarker {
 			return startIdx, i
 		}
 	}
 
 	return -1, -1
-}
-
-// splitLinesPreserve splits content on "\n", normalizing CRLF and dropping a
-// single trailing empty element produced by a final newline.
-func splitLinesPreserve(content string) []string {
-	if content == "" {
-		return nil
-	}
-
-	normalized := strings.ReplaceAll(content, "\r\n", "\n")
-	normalized = strings.TrimSuffix(normalized, "\n")
-
-	return strings.Split(normalized, "\n")
-}
-
-// joinLinesWithTrailingNewline joins lines with "\n" and appends a trailing
-// newline when non-empty.
-func joinLinesWithTrailingNewline(lines []string) string {
-	if len(lines) == 0 {
-		return ""
-	}
-
-	return strings.Join(lines, "\n") + "\n"
 }

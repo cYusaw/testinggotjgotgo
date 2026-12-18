@@ -242,7 +242,9 @@ func writeTargetsMutationOutput(env *runEnv, cmdName string, res project.Targets
 	emitWorktreeWarning(env, res.WorktreeWarning)
 
 	if !env.global.Quiet {
-		writeTargetsHumanSummary(env, cmdName, res, warnings)
+		if err := writeTargetsHumanSummary(env, cmdName, res, warnings); err != nil {
+			return err
+		}
 	}
 
 	for _, msg := range errMsgs {
@@ -285,7 +287,7 @@ func collectTargetsDiagnostics(res project.TargetsResult) ([]string, []string) {
 
 // writeTargetsHumanSummary writes the human summary line and warnings for
 // targets add/rm.
-func writeTargetsHumanSummary(env *runEnv, cmdName string, res project.TargetsResult, warnings []string) {
+func writeTargetsHumanSummary(env *runEnv, cmdName string, res project.TargetsResult, warnings []string) error {
 	prefix := ""
 	if env.global.DryRun {
 		prefix = dryRunPrefix
@@ -294,15 +296,23 @@ func writeTargetsHumanSummary(env *runEnv, cmdName string, res project.TargetsRe
 	switch cmdName {
 	case "targets add":
 		if len(res.Added) == 0 {
-			_, _ = fmt.Fprintf(env.stdout, "%stargets unchanged\n", prefix)
+			if _, err := fmt.Fprintf(env.stdout, "%stargets unchanged\n", prefix); err != nil {
+				return fmt.Errorf("write targets output: %w", err)
+			}
 		} else {
-			_, _ = fmt.Fprintf(env.stdout, "%sAdded target(s): %s\n", prefix, strings.Join(res.Added, ", "))
+			if _, err := fmt.Fprintf(env.stdout, "%sAdded target(s): %s\n", prefix, strings.Join(res.Added, ", ")); err != nil {
+				return fmt.Errorf("write targets output: %w", err)
+			}
 		}
 	case "targets rm":
-		_, _ = fmt.Fprintf(env.stdout, "%sRemoved target(s): %s\n", prefix, strings.Join(res.Removed, ", "))
+		if _, err := fmt.Fprintf(env.stdout, "%sRemoved target(s): %s\n", prefix, strings.Join(res.Removed, ", ")); err != nil {
+			return fmt.Errorf("write targets output: %w", err)
+		}
 	}
 
 	for _, w := range warnings {
 		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 	}
+
+	return nil
 }

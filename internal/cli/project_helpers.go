@@ -98,6 +98,12 @@ func mapProjectError(err error) error {
 		}
 	}
 
+	if dirErr, ok := errors.AsType[*project.InvalidDirError](err); ok {
+		return &UsageError{
+			Message: dirErr.Error(),
+		}
+	}
+
 	if targetErr, ok := errors.AsType[*project.InvalidTargetError](err); ok {
 		return &UsageError{
 			Message: targetErr.Error(),
@@ -159,17 +165,15 @@ func emitVerboseSymlinkActions(env *runEnv, actions []project.SymlinkAction) {
 	}
 }
 
-// splitCommaFlags splits repeatable string-slice flags that may also contain
-// comma-separated items.
+// splitCommaFlags splits repeatable string-slice flags on commas without
+// trimming whitespace or dropping empty segments, so downstream target
+// validation rejects empty or whitespace-containing entries with exit 2.
 func splitCommaFlags(values []string) []string {
 	var out []string
 
 	for _, raw := range values {
 		for part := range strings.SplitSeq(raw, ",") {
-			trimmed := strings.TrimSpace(part)
-			if trimmed != "" {
-				out = append(out, trimmed)
-			}
+			out = append(out, part)
 		}
 	}
 

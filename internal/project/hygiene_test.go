@@ -1,7 +1,10 @@
 package project
 
 import (
+	"ars/internal/fsx"
 	"ars/internal/schema"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -142,5 +145,68 @@ func TestRefreshGitHygiene_NonGitDir(t *testing.T) {
 
 	if got := mustReadFile(t, filepath.Join(dir, ".gitignore")); !strings.Contains(got, "/.agents/skills/alpha\n") {
 		t.Fatalf(".gitignore = %q, want /.agents/skills/alpha", got)
+	}
+}
+
+func TestRefreshGitHygiene_RefusesSymlinkedGitignore(t *testing.T) {
+	t.Parallel()
+
+	projDir := t.TempDir()
+	secretPath := filepath.Join(t.TempDir(), "secret.txt")
+	mustWriteFile(t, secretPath, "TOP_SECRET=1\n")
+
+	giPath := filepath.Join(projDir, ".gitignore")
+	mustSymlink(t, secretPath, giPath)
+
+	_, err := RefreshGitHygiene(
+		t.Context(),
+		projDir,
+		[]string{testTargetAgents},
+		[]string{testSkillAlpha},
+		schema.IgnoreModeGitignore,
+		false,
+	)
+	if !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("RefreshGitHygiene on symlinked .gitignore err = %v, want ErrPathEscape", err)
+	}
+
+	info, lstatErr := os.Lstat(giPath)
+	if lstatErr != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf(".gitignore symlink should remain untouched: err=%v mode=%v", lstatErr, info.Mode())
+	}
+}
+
+func TestRefreshGitHygiene_PreservesCRLFOutsideBlock(t *testing.T) {
+	t.Parallel()
+
+	projDir := t.TempDir()
+	giPath := filepath.Join(projDir, ".gitignore")
+	mustWriteFile(t, giPath, "node_modules/\r\ndist/\r\n")
+
+	targets := []string{testTargetAgents}
+	skills := []string{testSkillAlpha}
+
+	if _, err := RefreshGitHygiene(
+		t.Context(),
+		projDir,
+		targets,
+		skills,
+		schema.IgnoreModeGitignore,
+		false,
+	); err != nil {
+		t.Fatalf("RefreshGitHygiene CRLF: %v", err)
+	}
+
+	got := mustReadFile(t, giPath)
+	if !strings.HasPrefix(got, "node_modules/\r\ndist/\r\n") {
+		t.Fatalf("CRLF lines outside managed block were modified: %q", got)
+	}
+
+	m := schema.NewManifest()
+	m.Targets = targets
+
+	stale, reason, err := IsGitHygieneStale(t.Context(), projDir, m, skills, schema.IgnoreModeGitignore)
+	if err != nil || stale {
+		t.Fatalf("IsGitHygieneStale on CRLF file = (%v, %q, %v), want (false, \"\", nil)", stale, reason, err)
 	}
 }

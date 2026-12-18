@@ -42,9 +42,9 @@ func RegisterProject(homeDir, projectRoot string, now time.Time) error {
 		now = time.Now().UTC()
 	}
 
-	pf.Projects[canonRoot] = schema.ProjectEntry{
-		LastSynced: now.UTC().Format(time.RFC3339),
-	}
+	entry := pf.Projects[canonRoot]
+	entry.LastSynced = now.UTC().Format(time.RFC3339)
+	pf.Projects[canonRoot] = entry
 
 	if err := schema.SaveProjectsFile(projectsPath, pf); err != nil {
 		return fmt.Errorf("save projects registry: %w", err)

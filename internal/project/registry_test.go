@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -115,5 +116,27 @@ func assertRegistryQueries(t *testing.T, homeDir, canonA, canonB string) {
 
 	if !slices.Equal(usingCore, []string{canonA}) {
 		t.Fatalf("ProjectsUsingProfile = %v, want [%s]", usingCore, canonA)
+	}
+}
+
+func TestRegisterProject_PreservesUnknownNestedFields(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	canon := mustCanonicalRoot(t, projDir)
+
+	seed := `{"schemaVersion":1,"projects":{"` + canon + `":{"lastSynced":"2026-01-01T00:00:00Z","futureField":"keep-me"}}}` + "\n"
+	projectsPath := filepath.Join(homeDir, ProjectsFilename)
+	mustWriteFile(t, projectsPath, seed)
+
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	if err := RegisterProject(homeDir, projDir, now); err != nil {
+		t.Fatalf("RegisterProject: %v", err)
+	}
+
+	got := mustReadFile(t, projectsPath)
+	if !strings.Contains(got, `"futureField": "keep-me"`) {
+		t.Fatalf("unknown nested field was lost:\n%s", got)
 	}
 }

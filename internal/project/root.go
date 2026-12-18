@@ -55,6 +55,18 @@ func (e *InvalidTargetError) Unwrap() error {
 	return e.Err
 }
 
+// InvalidDirError reports that an explicit --dir path does not exist or is not
+// a directory.
+type InvalidDirError struct {
+	Dir     string
+	Message string
+}
+
+// Error implements the error interface.
+func (e *InvalidDirError) Error() string {
+	return e.Message
+}
+
 // FindProjectRoot walks upward from startDir (or the current working directory
 // when startDir is empty) to find the nearest ancestor containing a regular
 // ars.json file. In monorepos, the nearest manifest wins.

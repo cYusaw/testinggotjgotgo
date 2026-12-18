@@ -113,7 +113,13 @@ func AddTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, error)
 		})
 	}
 
-	linkRes, err := LinkSkillsToTargets(opts.ProjectRoot, opts.HomeDir, added, resolved.Active, opts.DryRun)
+	linkRes, err := LinkSkillsToTargets(
+		opts.ProjectRoot,
+		opts.HomeDir,
+		added,
+		resolved.Active,
+		opts.DryRun,
+	)
 	if err != nil {
 		return TargetsResult{}, err
 	}
@@ -155,7 +161,12 @@ func RemoveTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, err
 	res := newTargetsResult(nil, matched, unknown)
 
 	for _, t := range matched {
-		rmActions, rmErr := RemoveTarget(opts.ProjectRoot, opts.HomeDir, t, opts.DryRun)
+		rmActions, rmErr := RemoveTarget(
+			opts.ProjectRoot,
+			opts.HomeDir,
+			t,
+			opts.DryRun,
+		)
 		if rmErr != nil {
 			return TargetsResult{}, rmErr
 		}
@@ -306,7 +317,14 @@ func finalizeTargetMutation(
 ) error {
 	effectiveMode, _ := ResolveIgnoreMode(m, cfg)
 
-	hygieneRes, err := RefreshGitHygiene(ctx, opts.ProjectRoot, m.Targets, active, effectiveMode, opts.DryRun)
+	hygieneRes, err := RefreshGitHygiene(
+		ctx,
+		opts.ProjectRoot,
+		m.Targets,
+		active,
+		effectiveMode,
+		opts.DryRun,
+	)
 	if err != nil {
 		return err
 	}

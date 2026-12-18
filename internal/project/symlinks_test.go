@@ -1,6 +1,8 @@
 package project
 
 import (
+	"ars/internal/fsx"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,5 +148,73 @@ func TestRemoveTarget_EmptyDeletedNonEmptyPreserved(t *testing.T) {
 
 	if _, statErr := os.Stat(keepPath); statErr != nil {
 		t.Fatalf("unmanaged file should be preserved: %v", statErr)
+	}
+}
+
+func TestLinkSkillsToTargets_RefusesTargetSymlinkEscape(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+	outsideDir := t.TempDir()
+
+	createTestStoreSkill(t, homeDir, testSkillAlpha)
+	mustSymlink(t, outsideDir, filepath.Join(projRoot, ".agents"))
+
+	_, err := LinkSkillsToTargets(
+		projRoot,
+		homeDir,
+		[]string{testTargetAgents},
+		[]string{testSkillAlpha},
+		false,
+	)
+	if !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("LinkSkillsToTargets escape err = %v, want ErrPathEscape", err)
+	}
+
+	_, err = RemoveTarget(projRoot, homeDir, testTargetAgents, false)
+	if !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("RemoveTarget escape err = %v, want ErrPathEscape", err)
+	}
+}
+
+func TestLinkSkillsToTargets_DanglingLinkedSkillIdempotent(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+
+	storeDir := filepath.Join(homeDir, StoreDirName)
+	mustMkdirAll(t, storeDir)
+	mustSymlink(t, filepath.Join(t.TempDir(), "missing-target"), filepath.Join(storeDir, "dangling-linked"))
+
+	res1, err := LinkSkillsToTargets(
+		projRoot,
+		homeDir,
+		[]string{testTargetAgents},
+		[]string{"dangling-linked"},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("first LinkSkillsToTargets: %v", err)
+	}
+
+	if len(res1.Actions) != 1 || res1.Actions[0].Kind != "link" {
+		t.Fatalf("first actions = %+v, want 1 link action", res1.Actions)
+	}
+
+	res2, err := LinkSkillsToTargets(
+		projRoot,
+		homeDir,
+		[]string{testTargetAgents},
+		[]string{"dangling-linked"},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("second LinkSkillsToTargets: %v", err)
+	}
+
+	if len(res2.Actions) != 0 {
+		t.Fatalf("second actions = %+v, want 0 (idempotent for dangling linked skill)", res2.Actions)
 	}
 }

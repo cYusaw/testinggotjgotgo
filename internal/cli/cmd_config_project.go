@@ -37,9 +37,13 @@ func runConfigProject(ctx context.Context, env *runEnv, homeDir, sub string, arg
 		return runConfigProjectPath(env, args)
 	default:
 		return &UsageError{
-			Message:     fmt.Sprintf("unknown config subcommand %q", sub),
-			Suggestions: naming.Suggest(sub, []string{configSubList, configSubGet, configSubSet, configSubUnset, configSubPath}, 3),
-			Hint:        "valid project config subcommands: list, get, set, unset, path",
+			Message: fmt.Sprintf("unknown config subcommand %q", sub),
+			Suggestions: naming.Suggest(
+				sub,
+				[]string{configSubList, configSubGet, configSubSet, configSubUnset, configSubPath},
+				3,
+			),
+			Hint: "valid project config subcommands: list, get, set, unset, path",
 		}
 	}
 }
@@ -284,7 +288,14 @@ func mutateProjectIgnoreMode(
 	resolved := project.ResolveActive(m, cfg)
 	effectiveMode, _ := project.ResolveIgnoreMode(m, cfg)
 
-	hygieneRes, err := project.RefreshGitHygiene(ctx, projectRoot, m.Targets, resolved.Active, effectiveMode, env.global.DryRun)
+	hygieneRes, err := project.RefreshGitHygiene(
+		ctx,
+		projectRoot,
+		m.Targets,
+		resolved.Active,
+		effectiveMode,
+		env.global.DryRun,
+	)
 	if err != nil {
 		return &RuntimeError{Message: err.Error(), Err: err}
 	}
@@ -305,7 +316,14 @@ func mutateProjectIgnoreMode(
 
 	emitWorktreeWarning(env, hygieneRes.WorktreeWarning)
 
-	return writeProjectConfigMutationOutput(env, cmdName, changed, action, hygieneRes.Actions, summary)
+	return writeProjectConfigMutationOutput(
+		env,
+		cmdName,
+		changed,
+		action,
+		hygieneRes.Actions,
+		summary,
+	)
 }
 
 // writeProjectConfigMutationOutput emits JSON or human output for a project
@@ -353,7 +371,11 @@ func validateProjectConfigKey(key string) error {
 	}
 
 	return &UsageError{
-		Message:     fmt.Sprintf("key %q is not supported with --project (only %q is project-scoped)", key, schema.KeyIgnoreMode),
+		Message: fmt.Sprintf(
+			"key %q is not supported with --project (only %q is project-scoped)",
+			key,
+			schema.KeyIgnoreMode,
+		),
 		Suggestions: naming.Suggest(key, []string{schema.KeyIgnoreMode}, 1),
 		Hint:        "Project config only supports ignoreMode.",
 	}

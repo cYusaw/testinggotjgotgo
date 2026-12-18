@@ -94,7 +94,9 @@ func TestSyncManifestSources(t *testing.T) {
 	lockFile.Skills["local-skill"] = schema.LockEntry{Kind: schema.KindLocal}
 
 	active := []string{"local-skill", "pinned-git", "uninstalled-remote", "unpinned-git"}
-	SyncManifestSources(m, active, lockFile)
+	if err := SyncManifestSources(m, active, lockFile); err != nil {
+		t.Fatalf("SyncManifestSources: %v", err)
+	}
 
 	if _, ok := m.Sources["stale-skill"]; ok {
 		t.Fatalf("stale-skill should have been pruned from sources")

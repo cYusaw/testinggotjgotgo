@@ -6,11 +6,14 @@ package cli
 
 import (
 	"ars/internal/fsx"
+	"ars/internal/naming"
 	"ars/internal/project"
 	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -29,7 +32,7 @@ func initCommandSpec() commandSpec {
 		summary: "Initialize ars.json in the current project",
 		usage:   "ars init [--targets <path>...] [--profile|-p <p>...] [--ignore <mode>] [--dir <path>] [--force|-f]",
 		flags: []FlagDef{
-			{Long: flagTargets, Kind: FlagStringSlice, Usage: "Target skill directory (repeatable or comma-separated)"},
+			{Long: flagTargets, Kind: FlagStringSlice, Usage: "Target skill directory (repeatable, comma-separated)"},
 			{Long: flagTarget, Kind: FlagStringSlice, Usage: "Alias for --targets"},
 			{Long: flagProfile, Short: "p", Kind: FlagStringSlice, Usage: "Attach a named profile and link its skills (repeatable)"},
 			{Long: flagIgnore, Kind: FlagString, Usage: "Project ignoreMode override (exclude, gitignore, none)"},
@@ -135,7 +138,8 @@ func executeInitWithLock(
 	return res, nil
 }
 
-// validateInitFlags checks init-specific flag combinations and argument counts.
+// validateInitFlags checks init-specific flag combinations, value validity,
+// and --dir existence before touching disk or acquiring the library lock.
 func validateInitFlags(env *runEnv, parsed *ParsedFlags) error {
 	if len(parsed.Positionals) > 0 {
 		return &UsageError{
@@ -144,19 +148,61 @@ func validateInitFlags(env *runEnv, parsed *ParsedFlags) error {
 		}
 	}
 
-	dirFlag := parsed.Strings[flagDir]
-	if env.global.Cwd != "" && dirFlag != "" {
+	if dirFlag, hasDir := parsed.Strings[flagDir]; hasDir {
+		if err := validateInitDirFlag(env.global.Cwd, dirFlag); err != nil {
+			return err
+		}
+	}
+
+	if mode, hasIgnore := parsed.Strings[flagIgnore]; hasIgnore && !schema.IsValidIgnoreMode(mode) {
+		return &UsageError{
+			Message: fmt.Sprintf("invalid --ignore value %q", mode),
+			Hint:    "Valid values: exclude, gitignore, none.",
+		}
+	}
+
+	rawTargets := append(
+		splitCommaFlags(parsed.StringSlices[flagTargets]),
+		splitCommaFlags(parsed.StringSlices[flagTarget])...,
+	)
+	for _, raw := range rawTargets {
+		if _, err := naming.NormalizeTargetPath(raw); err != nil {
+			return &UsageError{Message: fmt.Sprintf("invalid target path %q: %v", raw, err)}
+		}
+	}
+
+	return nil
+}
+
+// validateInitDirFlag validates --dir mutual exclusion with -C and verifies
+// that the path is non-empty and refers to an existing directory.
+func validateInitDirFlag(cwd, dirFlag string) error {
+	if cwd != "" {
 		return &UsageError{
 			Message: "flags --cwd (-C) and --dir are mutually exclusive",
 			Hint:    "Pass either -C/--cwd or --dir, not both.",
 		}
 	}
 
-	if mode := parsed.Strings[flagIgnore]; mode != "" && !schema.IsValidIgnoreMode(mode) {
+	if dirFlag == "" {
 		return &UsageError{
-			Message: fmt.Sprintf("invalid --ignore value %q", mode),
-			Hint:    "Valid values: exclude, gitignore, none.",
+			Message: "--dir cannot be empty",
+			Hint:    "Pass a non-empty directory path or omit --dir.",
 		}
+	}
+
+	abs, err := filepath.Abs(dirFlag)
+	if err != nil {
+		return &UsageError{Message: fmt.Sprintf("invalid --dir directory %q: %v", dirFlag, err)}
+	}
+
+	info, err := os.Stat(abs)
+	if err != nil {
+		return &UsageError{Message: fmt.Sprintf("invalid --dir directory %q: %v", dirFlag, err)}
+	}
+
+	if !info.IsDir() {
+		return &UsageError{Message: fmt.Sprintf("--dir path %q is not a directory", dirFlag)}
 	}
 
 	return nil
@@ -207,7 +253,9 @@ func writeInitOutput(env *runEnv, res project.InitResult) error {
 	emitWorktreeWarning(env, res.WorktreeWarning)
 
 	if !env.global.Quiet {
-		writeInitHumanSummary(env, res, warnings)
+		if err := writeInitHumanSummary(env, res, warnings); err != nil {
+			return err
+		}
 	}
 
 	for _, msg := range errMsgs {
@@ -269,15 +317,19 @@ func collectInitDiagnostics(res project.InitResult) ([]string, []string) {
 }
 
 // writeInitHumanSummary writes human-readable output and hints for "ars init".
-func writeInitHumanSummary(env *runEnv, res project.InitResult, warnings []string) {
+func writeInitHumanSummary(env *runEnv, res project.InitResult, warnings []string) error {
 	prefix := ""
 	if env.global.DryRun {
 		prefix = dryRunPrefix
 	}
 
-	_, _ = fmt.Fprintf(env.stdout, "%sInitialized %s\n", prefix, res.ManifestPath)
+	if _, err := fmt.Fprintf(env.stdout, "%sInitialized %s\n", prefix, res.ManifestPath); err != nil {
+		return fmt.Errorf("write init output: %w", err)
+	}
 
 	for _, w := range warnings {
 		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 	}
+
+	return nil
 }

@@ -6,6 +6,7 @@ package project
 
 import (
 	"ars/internal/schema"
+	"fmt"
 	"maps"
 	"slices"
 )
@@ -152,9 +153,9 @@ func computeProfileDrift(profileName string, localSkills, snapSkills []string) *
 // user-pinned ref recorded; local, linked, and authored skills are omitted;
 // active skills absent from lockFile preserve any existing m.Sources entry; and
 // entries outside active are pruned.
-func SyncManifestSources(m *schema.Manifest, active []string, lockFile *schema.LockFile) {
+func SyncManifestSources(m *schema.Manifest, active []string, lockFile *schema.LockFile) error {
 	if m == nil {
-		return
+		return nil
 	}
 
 	if m.Sources == nil {
@@ -170,7 +171,7 @@ func SyncManifestSources(m *schema.Manifest, active []string, lockFile *schema.L
 	}
 
 	if lockFile == nil || lockFile.Skills == nil {
-		return
+		return nil
 	}
 
 	for _, skill := range active {
@@ -185,20 +186,24 @@ func SyncManifestSources(m *schema.Manifest, active []string, lockFile *schema.L
 			continue
 		}
 
-		spec := schema.SourceEntry{
-			Source:  lockEntry.Source,
-			Subpath: lockEntry.Subpath,
-		}
+		spec := m.Sources[skill]
+		spec.Source = lockEntry.Source
+		spec.Subpath = lockEntry.Subpath
+		spec.Ref = ""
+
 		if lockEntry.Pinned {
 			spec.Ref = lockEntry.Ref
 		}
 
-		if normalized, err := schema.NormalizeSourceEntry(spec); err == nil {
-			spec = normalized
+		normalized, err := schema.NormalizeSourceEntry(spec)
+		if err != nil {
+			return fmt.Errorf("normalize source for %q: %w", skill, err)
 		}
 
-		m.Sources[skill] = spec
+		m.Sources[skill] = normalized
 	}
+
+	return nil
 }
 
 // UpdateProfileSnapshots refreshes m.ProfileSnapshots from cfg.Profiles for

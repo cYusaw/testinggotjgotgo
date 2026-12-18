@@ -603,3 +603,32 @@ func TestParseSkillMDCommentedColonContinuationBracketAndFlowApostrophe(t *testi
 		t.Errorf("Description = %q, want %q", got.Description, "See [guide](references/guide.md)")
 	}
 }
+
+func TestParseSkillMDExplicitIndentSeqBlockAndNullWithComment(t *testing.T) {
+	t.Parallel()
+
+	// Explicit-indent block scalar inside a sequence mapping must terminate at sibling key.
+	bad := "---\n" +
+		"name: " + testSkillName + "\n" +
+		"description: Test.\n" +
+		"items:\n" +
+		"  - key: |2\n" +
+		"      line 1\n" +
+		"    bad: \"unterminated\n" +
+		"---\n"
+	if _, err := ParseSkillMD([]byte(bad)); err == nil {
+		t.Error("expected error for unterminated sibling key after explicit-indent sequence block scalar")
+	}
+
+	// Unquoted null followed by an indented comment must still be absent (HasName == false).
+	nullWithComment := "---\nname: null\n  # comment\ndescription: valid\n---\n"
+
+	got, err := ParseSkillMD([]byte(nullWithComment))
+	if err != nil {
+		t.Fatalf("ParseSkillMD(null+comment) error = %v", err)
+	}
+
+	if got.HasName || !got.HasDescription || got.Description != "valid" {
+		t.Errorf("unexpected parsed result for null+comment: %+v", got)
+	}
+}

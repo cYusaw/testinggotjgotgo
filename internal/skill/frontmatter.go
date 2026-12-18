@@ -408,12 +408,12 @@ func parseInlineEntryValue(lines []sourceLine, idx int, rawVal string, lineNum i
 		return "", false, 0, err
 	}
 
-	fullVal, nextIdx, err := consumePlainContinuation(lines, idx, val)
+	fullVal, nextIdx, hasCont, err := consumePlainContinuation(lines, idx, val)
 	if err != nil {
 		return "", false, 0, err
 	}
 
-	if nextIdx == idx+1 && isYAMLNullLiteral(fullVal) {
+	if !hasCont && isYAMLNullLiteral(fullVal) {
 		return "", false, nextIdx, nil
 	}
 
@@ -878,9 +878,10 @@ func checkBlockScalarIndent(line sourceLine, parentIndent, blockIndent int) erro
 
 // consumePlainContinuation reads indented continuation lines following a
 // top-level plain scalar and folds them according to YAML plain-scalar rules.
-func consumePlainContinuation(lines []sourceLine, idx int, firstVal string) (string, int, error) {
+func consumePlainContinuation(lines []sourceLine, idx int, firstVal string) (string, int, bool, error) {
 	nextIdx := idx + 1
 	blankRun := 0
+	hasCont := false
 
 	var b strings.Builder
 
@@ -898,7 +899,7 @@ func consumePlainContinuation(lines []sourceLine, idx int, firstVal string) (str
 		}
 
 		if err := checkNoTabIndent(cur); err != nil {
-			return "", 0, err
+			return "", 0, false, err
 		}
 
 		if leadingSpaces(cur.text) == 0 {
@@ -926,11 +927,12 @@ func consumePlainContinuation(lines []sourceLine, idx int, firstVal string) (str
 
 		b.WriteString(part)
 
+		hasCont = true
 		blankRun = 0
 		nextIdx++
 	}
 
-	return b.String(), nextIdx - blankRun, nil
+	return b.String(), nextIdx - blankRun, hasCont, nil
 }
 
 // consumeFlowCollection validates a single-line or multi-line YAML flow
@@ -1204,12 +1206,12 @@ func advanceNestedLine(lines []sourceLine, idx, parentIndent int) (int, bool, er
 		return idx, true, nil
 	}
 
-	val, err := extractNestedValue(trimmed, line.lineNum)
+	val, colOffset, err := extractNestedValue(trimmed, line.lineNum)
 	if err != nil {
 		return 0, false, err
 	}
 
-	nextIdx, err := consumeNestedValue(lines, idx, indent, val, line.lineNum)
+	nextIdx, err := consumeNestedValue(lines, idx, indent+colOffset, val, line.lineNum)
 
 	return nextIdx, false, err
 }
@@ -1242,36 +1244,40 @@ func isSequenceLine(trimmed string) bool {
 // extractNestedValue validates a nested sequence item (including deeply nested
 // sequences and sequence-of-mappings) or mapping entry and returns its raw
 // inline value.
-func extractNestedValue(trimmed string, lineNum int) (string, error) {
+func extractNestedValue(trimmed string, lineNum int) (string, int, error) {
 	rest := trimmed
 	wasSeq := false
+	lastDashOffset := 0
 
 	for isSequenceLine(rest) {
 		wasSeq = true
+		lastDashOffset = len(trimmed) - len(rest)
 		rest = strings.TrimLeft(rest[1:], " \t")
 	}
 
+	afterSeqOffset := len(trimmed) - len(rest)
+
 	if wasSeq {
 		if rest == "" || rest[0] == '#' || rest[0] == '{' || rest[0] == '[' {
-			return rest, nil
+			return rest, lastDashOffset, nil
 		}
 
 		if colonIdx := findMappingColon(rest); colonIdx > 0 {
-			return strings.TrimLeft(rest[colonIdx+1:], " \t"), nil
+			return strings.TrimLeft(rest[colonIdx+1:], " \t"), afterSeqOffset, nil
 		}
 
-		return rest, nil
+		return rest, lastDashOffset, nil
 	}
 
 	colonIdx := findMappingColon(rest)
 	if colonIdx <= 0 {
-		return "", &FrontmatterError{
+		return "", 0, &FrontmatterError{
 			Line:    lineNum,
 			Message: "expected nested mapping entry or sequence item",
 		}
 	}
 
-	return strings.TrimLeft(rest[colonIdx+1:], " \t"), nil
+	return strings.TrimLeft(rest[colonIdx+1:], " \t"), 0, nil
 }
 
 // skipNestedBlockScalar validates a nested block scalar header and skips its

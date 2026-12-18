@@ -118,6 +118,18 @@ func mapProjectError(err error) error {
 		}
 	}
 
+	if skillErr, ok := errors.AsType[*project.InvalidSkillNameError](err); ok {
+		return &UsageError{Message: skillErr.Error()}
+	}
+
+	if profNameErr, ok := errors.AsType[*project.InvalidProfileNameError](err); ok {
+		return &UsageError{Message: profNameErr.Error()}
+	}
+
+	if allUnk, ok := errors.AsType[*project.AllUnknownActivateError](err); ok {
+		return mapAllUnknownActivateError(allUnk)
+	}
+
 	return &RuntimeError{
 		Message: err.Error(),
 		Err:     err,
@@ -193,4 +205,21 @@ func splitCommaFlags(values []string) []string {
 	}
 
 	return out
+}
+
+// mapAllUnknownActivateError translates AllUnknownActivateError into a
+// UsageError with the first available fuzzy suggestions and recovery hint.
+func mapAllUnknownActivateError(allUnk *project.AllUnknownActivateError) *UsageError {
+	usage := &UsageError{Message: allUnk.Error()}
+	for _, item := range allUnk.Items {
+		if len(usage.Suggestions) == 0 && len(item.Suggestions) > 0 {
+			usage.Suggestions = item.Suggestions
+		}
+
+		if usage.Hint == "" && item.Hint != "" {
+			usage.Hint = item.Hint
+		}
+	}
+
+	return usage
 }

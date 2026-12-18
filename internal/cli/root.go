@@ -123,8 +123,11 @@ func defaultRegistry() map[string]commandSpec {
 	return map[string]commandSpec{
 		"budget":  budgetCommandSpec(),
 		"config":  configCommandSpec(),
+		"disable": disableCommandSpec(),
+		"enable":  enableCommandSpec(),
 		"init":    initCommandSpec(),
 		"lint":    lintCommandSpec(),
+		"profile": profileCommandSpec(),
 		"targets": targetsCommandSpec(),
 		cmdHelpName: {
 			name:    cmdHelpName,

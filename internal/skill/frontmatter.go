@@ -327,7 +327,11 @@ func findMappingColon(s string) int {
 			continue
 		}
 
-		if ch == ':' && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
+		if isInlineCommentAt(s, i) {
+			return -1
+		}
+
+		if isMappingColonAt(s, i) {
 			return i
 		}
 	}
@@ -907,9 +911,9 @@ func consumePlainContinuation(lines []sourceLine, idx int, firstVal string) (str
 			continue
 		}
 
-		part, err := parsePlainScalar(trimmed, cur.lineNum)
-		if err != nil {
-			return "", 0, err
+		part := trimmed
+		if commentIdx := findInlineComment(part, false); commentIdx >= 0 {
+			part = strings.TrimSpace(part[:commentIdx])
 		}
 
 		if blankRun > 0 {
@@ -1005,7 +1009,7 @@ func scanFlowLine(stack []byte, text string, lineNum int) ([]byte, error) {
 			return stack, nil
 		}
 
-		if ch == '"' || ch == '\'' {
+		if (ch == '"' || ch == '\'') && isFlowTokenStart(text, i) {
 			end, err := scanFlowQuoted(text, i, lineNum)
 			if err != nil {
 				return nil, err
@@ -1336,4 +1340,29 @@ func validateInlineValue(val string, lineNum int) error {
 	_, err := parsePlainScalar(val, lineNum)
 
 	return err
+}
+
+// isFlowTokenStart reports whether position i in a flow-collection line starts
+// a new scalar token (so quotes inside unquoted words like "don't" stay literal).
+func isFlowTokenStart(text string, i int) bool {
+	if i == 0 {
+		return true
+	}
+
+	switch text[i-1] {
+	case ' ', '\t', '[', '{', ',', ':':
+		return true
+	default:
+		return false
+	}
+}
+
+// isInlineCommentAt reports whether s[i] begins an inline YAML comment.
+func isInlineCommentAt(s string, i int) bool {
+	return s[i] == '#' && i > 0 && (s[i-1] == ' ' || s[i-1] == '\t')
+}
+
+// isMappingColonAt reports whether s[i] is a YAML mapping separator colon.
+func isMappingColonAt(s string, i int) bool {
+	return s[i] == ':' && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t')
 }

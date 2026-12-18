@@ -318,10 +318,15 @@ func writeBlankPreservingNewlines(b *strings.Builder, span string) {
 }
 
 // findClosingBackticks finds the index of an exact run of count backticks in s
-// starting at from, returning -1 if no matching run exists.
+// starting at from within the same paragraph (stopping at blank lines),
+// returning -1 if no matching run exists.
 func findClosingBackticks(s string, from, count int) int {
 	i := from
 	for i < len(s) {
+		if s[i] == '\n' && isBlankLineAfter(s, i+1) {
+			return -1
+		}
+
 		if s[i] != '`' {
 			i++
 
@@ -372,19 +377,80 @@ func parseLinkRefDef(line string) (string, bool) {
 		return "", false
 	}
 
+	var dest, trailing string
+
 	if rest[0] == '<' {
 		closeAngle := findUnescapedByte(rest, 1, '>')
 		if closeAngle < 0 {
 			return "", false
 		}
 
-		return unescapeCommonMarkDest(strings.TrimSpace(rest[1:closeAngle])), true
+		dest = strings.TrimSpace(rest[1:closeAngle])
+		trailing = rest[closeAngle+1:]
+	} else {
+		sp := strings.IndexAny(rest, " \t")
+		if sp < 0 {
+			dest = rest
+		} else {
+			dest = rest[:sp]
+			trailing = rest[sp:]
+		}
 	}
 
-	dest, _, _ := strings.Cut(rest, " ")
-	dest, _, _ = strings.Cut(dest, "\t")
+	if dest == "" || !isValidLinkRefTrailing(trailing) {
+		return "", false
+	}
 
-	return unescapeCommonMarkDest(dest), dest != ""
+	return unescapeCommonMarkDest(dest), true
+}
+
+// isBlankLineAfter reports whether s starting at pos begins with an empty or
+// whitespace-only line followed by '\n' (or end of string).
+func isBlankLineAfter(s string, pos int) bool {
+	for i := pos; i < len(s); i++ {
+		if s[i] == '\n' {
+			return true
+		}
+
+		if s[i] != ' ' && s[i] != '\t' && s[i] != '\r' {
+			return false
+		}
+	}
+
+	return false
+}
+
+// isValidLinkRefTrailing verifies that trailing text after a link reference
+// destination is empty/whitespace or a single quoted/parenthesized title
+// followed only by whitespace (CommonMark §4.7).
+func isValidLinkRefTrailing(trailing string) bool {
+	trimmed := strings.TrimSpace(trailing)
+	if trimmed == "" {
+		return true
+	}
+
+	// A title must be separated from the destination by at least one space/tab.
+	if trailing[0] != ' ' && trailing[0] != '\t' {
+		return false
+	}
+
+	var closeDelim byte
+
+	switch trimmed[0] {
+	case '"', '\'':
+		closeDelim = trimmed[0]
+	case '(':
+		closeDelim = ')'
+	default:
+		return false
+	}
+
+	closeIdx := findUnescapedByte(trimmed, 1, closeDelim)
+	if closeIdx < 0 {
+		return false
+	}
+
+	return strings.TrimSpace(trimmed[closeIdx+1:]) == ""
 }
 
 // parseLineLinkDestinations extracts raw destinations from Markdown links

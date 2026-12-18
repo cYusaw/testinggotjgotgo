@@ -577,3 +577,29 @@ func TestParseSkillMDBlockScalarTabsAndMultilineValues(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSkillMDCommentedColonContinuationBracketAndFlowApostrophe(t *testing.T) {
+	t.Parallel()
+
+	// Commented colon after quoted key must fail (not parse as mapping entry).
+	if _, err := ParseSkillMD([]byte("---\n\"name\" # \"x\": hacked\n---\n")); err == nil {
+		t.Error("expected error for colon inside comment after quoted key")
+	}
+
+	// Continuation line starting with '[' or '{' and unquoted apostrophe in flow sequence.
+	input := "---\n" +
+		"name: " + testSkillName + "\n" +
+		"description: See\n" +
+		"  [guide](references/guide.md)\n" +
+		"tags: [don't, \"ok\"]\n" +
+		"---\nBody\n"
+
+	got, err := ParseSkillMD([]byte(input))
+	if err != nil {
+		t.Fatalf("ParseSkillMD() error = %v", err)
+	}
+
+	if got.Description != "See [guide](references/guide.md)" {
+		t.Errorf("Description = %q, want %q", got.Description, "See [guide](references/guide.md)")
+	}
+}

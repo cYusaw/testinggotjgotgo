@@ -147,3 +147,31 @@ func TestExtractRelativeLinksAdvancedCommonMark(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractRelativeLinksParagraphBreakAndProseBrackets(t *testing.T) {
+	t.Parallel()
+
+	body := "" +
+		"A literal ` backtick.\n" +
+		"\n" +
+		"See [broken](references/missing.md) and `code`.\n" +
+		"[Note]: See [guide](references/prose-link.md) for details.\n" +
+		"[g]: references/real-ref.md \"Guide Title\"\n"
+
+	got := extractRelativeLinks(body, 1)
+	want := []markdownLink{
+		{target: "references/missing.md", line: 3},
+		{target: "references/prose-link.md", line: 4},
+		{target: "references/real-ref.md", line: 5},
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("got %d links (%+v), want %d (%+v)", len(got), got, len(want), want)
+	}
+
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("link[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

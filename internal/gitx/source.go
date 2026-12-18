@@ -371,7 +371,9 @@ func isGuardedHost(host string) bool {
 // a trailing @ref into --ref <ref> so the suggested invocation is valid.
 func buildSchemelessSuggestion(raw string) string {
 	base, ref, hasAt := strings.CutLast(raw, "@")
-	if hasAt && base != "" && ref != "" {
+
+	hasSplitRef := hasAt && base != "" && ref != ""
+	if hasSplitRef {
 		return fmt.Sprintf("https://%s --ref %s", base, ref)
 	}
 
@@ -726,7 +728,7 @@ func buildMarkedWebSource(parts webURLParts, flagRef, normFlagSubpath string) (P
 		return ParsedSource{}, newSourceError(msg, "remove --subpath or pass the repository URL without a subpath")
 	}
 
-	repoURL := fmt.Sprintf("https://%s/%s.git", parts.hostPort, trimGitSuffixFold(parts.repoPath))
+	repoURL := formatHTTPSRepoURL(parts.hostPort, parts.repoPath)
 
 	return ParsedSource{
 		Kind:                    SourceKindGit,
@@ -752,7 +754,7 @@ func buildPlainWebRepoSource(
 		return ParsedSource{}, err
 	}
 
-	repoURL := fmt.Sprintf("https://%s/%s.git", parts.hostPort, trimGitSuffixFold(trimmedPath))
+	repoURL := formatHTTPSRepoURL(parts.hostPort, trimmedPath)
 
 	return ParsedSource{
 		Kind:    SourceKindGit,
@@ -782,10 +784,14 @@ func validateWebRepoPath(raw, repoPath string) error {
 			seg == "." ||
 			seg == ".." ||
 			strings.HasPrefix(seg, "-") ||
-			strings.ContainsAny(seg, "?#@")
+			strings.ContainsAny(seg, "?#@%")
 		if invalidSeg {
 			return newSourceError(fmt.Sprintf("invalid repository path segment %q in web URL %q", seg, raw), "")
 		}
+	}
+
+	if trimGitSuffixFold(segments[len(segments)-1]) == "" {
+		return newSourceError(fmt.Sprintf("invalid repository name in web URL %q", raw), "")
 	}
 
 	return nil
@@ -1182,6 +1188,10 @@ func hasEncodedPathDelimiter(escapedPath string) bool {
 // injection (leading "-" in host), skills.sh host misuse, traversal, query or
 // fragment suffixes, and nested transport schemes.
 func validateSCPURL(raw string) error {
+	if strings.Contains(raw, "::") {
+		return newSourceError(fmt.Sprintf("disallowed git remote-helper transport in %q", raw), "")
+	}
+
 	if containsControlOrSpace(raw) {
 		return newSourceError(fmt.Sprintf("SCP URL %q contains whitespace or control characters", raw), "")
 	}
@@ -1216,7 +1226,10 @@ func validateSCPURL(raw string) error {
 // option-like, contains query/fragment delimiters, uses a nested scheme/ext::,
 // or contains parent traversal.
 func isInvalidSCPRepoPath(repoPath string) bool {
-	if repoPath == "" || strings.HasPrefix(repoPath, "-") || strings.ContainsAny(repoPath, "?#") {
+	badPrefixOrDelim := repoPath == "" ||
+		strings.HasPrefix(repoPath, "-") ||
+		strings.ContainsAny(repoPath, "?#")
+	if badPrefixOrDelim {
 		return true
 	}
 
@@ -1270,7 +1283,7 @@ func canonicalizeSCPURL(raw string) string {
 		cleanPath = strings.ToLower(cleanPath)
 	}
 
-	return fmt.Sprintf("https://%s/%s.git", host, cleanPath)
+	return formatHTTPSRepoURL(host, cleanPath)
 }
 
 // canonicalizeStandardURL normalizes an https:// or ssh:// URL (including
@@ -1319,7 +1332,17 @@ func canonicalizeStandardURL(raw string) string {
 		cleanPath = strings.ToLower(cleanPath)
 	}
 
-	return fmt.Sprintf("https://%s/%s.git", hostPort, cleanPath)
+	return formatHTTPSRepoURL(hostPort, cleanPath)
+}
+
+// formatHTTPSRepoURL constructs a normalized https://<host>/<path>.git URL via
+// net/url so decoded path bytes are properly escaped rather than interpolated.
+func formatHTTPSRepoURL(hostPort, repoPath string) string {
+	return (&url.URL{
+		Scheme: schemeHTTPS,
+		Host:   hostPort,
+		Path:   "/" + trimGitSuffixFold(repoPath) + ".git",
+	}).String()
 }
 
 // formatHostPort formats host and optional non-default port, preserving IPv6

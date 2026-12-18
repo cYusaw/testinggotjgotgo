@@ -547,7 +547,12 @@ func TestMissingGitFallbacks(t *testing.T) {
 	subOK := err == nil && subInGit && !subLinked
 
 	if !subOK {
-		t.Errorf("submodule fallback = (inGit=%v, isLinked=%v, err=%v), want (true, false, nil)", subInGit, subLinked, err)
+		t.Errorf(
+			"submodule fallback = (inGit=%v, isLinked=%v, err=%v), want (true, false, nil)",
+			subInGit,
+			subLinked,
+			err,
+		)
 	}
 
 	if _, _, _, err := gitx.ExcludeInfo(t.Context(), danglingDir); err == nil {

@@ -803,6 +803,14 @@ func TestSecurityHardening_ParseSourceAndManifest(t *testing.T) {
 		{name: "scp ssh option injection", source: "git@-oProxyCommand=id:acme/repo.git"},
 		{name: "scp query suffix", source: "git@github.com:acme/skills.git?foo=1"},
 		{name: "scp fragment suffix", source: "git@github.com:acme/skills.git#frag"},
+		{name: "scp remote-helper ::", source: "git@host::foo"},
+		{name: "scp embedded ::", source: "git@github.com:acme/repo::bar"},
+		{name: "scp fd:: transport", source: "git@github.com:fd::17/repo"},
+		{name: "double-encoded slash in GitHub web URL", source: "https://github.com/acme/repo%252f/tree/main"},
+		{name: "double-encoded traversal in GitHub web URL", source: "https://github.com/acme/%252e%252e/repo"},
+		{name: "double-encoded percent in GitHub web URL", source: "https://github.com/acme/repo%25"},
+		{name: "bare .git repo in GitHub web URL", source: "https://github.com/acme/.git"},
+		{name: "bare .git repo in GitHub tree URL", source: "https://github.com/acme/.git/tree/main"},
 		{name: "ssh URL leading hyphen host", source: "ssh://-oProxyCommand=id/acme/repo.git"},
 		{name: "ssh URL leading hyphen user", source: "ssh://-evil@example.com/acme/repo.git"},
 		{name: "ext transport", source: "ext::sh -c id"},
@@ -827,7 +835,13 @@ func TestSecurityHardening_ParseSourceAndManifest(t *testing.T) {
 				"",
 			)
 			if !errors.Is(err, gitx.ErrInvalidSource) {
-				t.Fatalf("ParseSource(%q, %q, %q) err = %v, want ErrInvalidSource", tt.source, tt.ref, tt.subpath, err)
+				t.Fatalf(
+					"ParseSource(%q, %q, %q) err = %v, want ErrInvalidSource",
+					tt.source,
+					tt.ref,
+					tt.subpath,
+					err,
+				)
 			}
 		})
 	}
@@ -836,6 +850,9 @@ func TestSecurityHardening_ParseSourceAndManifest(t *testing.T) {
 		"--upload-pack=id",
 		"git@-oProxyCommand=id:acme/repo.git",
 		"git@github.com:acme/skills.git?x=1",
+		"git@host::foo",
+		"git@github.com:acme/repo::bar",
+		"git@github.com:fd::17/repo",
 		"http://github.com/acme/repo.git",
 		"file:///tmp/repo",
 		"ext::sh -c id",
@@ -937,5 +954,16 @@ func TestCanonicalRepoURL(t *testing.T) {
 				t.Errorf("CanonicalRepoURL(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCanonicalRepoURL_EscapesPercentInPath(t *testing.T) {
+	t.Parallel()
+
+	got := gitx.CanonicalRepoURL("https://github.com/acme/repo%252f")
+	want := "https://github.com/acme/repo%252f.git"
+
+	if got != want {
+		t.Errorf("CanonicalRepoURL(double-encoded) = %q, want %q", got, want)
 	}
 }

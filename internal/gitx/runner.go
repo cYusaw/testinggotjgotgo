@@ -626,17 +626,17 @@ func validateGitRemoteArg(repoURL string) error {
 		return newSourceError(fmt.Sprintf("repository URL %q contains control characters", repoURL), "")
 	}
 
+	lower := strings.ToLower(repoURL)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "ssh://") {
+		return validateRemoteURL(repoURL, false)
+	}
+
 	if strings.Contains(repoURL, "::") {
 		return newSourceError(fmt.Sprintf("disallowed git remote-helper transport in %q", repoURL), "")
 	}
 
 	if strings.Contains(repoURL, "://") {
-		lower := strings.ToLower(repoURL)
-		if !strings.HasPrefix(lower, "https://") && !strings.HasPrefix(lower, "ssh://") {
-			return newSourceError(fmt.Sprintf("disallowed URL scheme in %q", repoURL), "")
-		}
-
-		return validateRemoteURL(repoURL, false)
+		return newSourceError(fmt.Sprintf("disallowed URL scheme in %q", repoURL), "")
 	}
 
 	if isExplicitLocalRepoPath(repoURL) {

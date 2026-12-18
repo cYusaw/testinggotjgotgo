@@ -645,6 +645,9 @@ func TestParseSource_FullGitURLs(t *testing.T) {
 
 	urls := []string{
 		"https://git.example.com/team/repo.git",
+		"https://github.com/acme/tree",
+		"https://github.com/acme/blob",
+		"https://[::1]/team/repo.git",
 		"ssh://git@git.example.com:2222/team/repo.git",
 		"git@git.example.com:team/repo.git",
 	}

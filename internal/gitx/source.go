@@ -627,9 +627,14 @@ func hasWebMarkerOrTrailingMarker(trimmedPath string) bool {
 		}
 	}
 
-	trailing := []string{"/-/tree", "/-/blob", "/tree", "/blob"}
-	for _, suffix := range trailing {
-		if strings.HasSuffix(trimmedPath, suffix) {
+	return hasTrailingWebMarker(trimmedPath)
+}
+
+// hasTrailingWebMarker reports whether trimmedPath ends with a bare web marker
+// (/tree, /blob, /-/tree, /-/blob) preceded by at least <owner>/<repo>.
+func hasTrailingWebMarker(trimmedPath string) bool {
+	for _, suffix := range []string{"/-/tree", "/-/blob", "/tree", "/blob"} {
+		if before, ok := strings.CutSuffix(trimmedPath, suffix); ok && strings.Contains(before, "/") {
 			return true
 		}
 	}
@@ -802,10 +807,8 @@ func splitWebMarker(raw, hostPort, trimmedPath string) (webURLParts, bool, error
 		}, true, nil
 	}
 
-	for _, suffix := range []string{"/-/tree", "/-/blob", "/tree", "/blob"} {
-		if strings.HasSuffix(trimmedPath, suffix) {
-			return webURLParts{}, false, newSourceError(fmt.Sprintf("missing ref in web URL %q", raw), "")
-		}
+	if hasTrailingWebMarker(trimmedPath) {
+		return webURLParts{}, false, newSourceError(fmt.Sprintf("missing ref in web URL %q", raw), "")
 	}
 
 	return webURLParts{raw: raw, hostPort: hostPort}, false, nil

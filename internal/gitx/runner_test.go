@@ -724,3 +724,20 @@ func createSubmoduleUnderWorktreesParent(t *testing.T) string {
 
 	return subWorkDir
 }
+
+func TestFetch_AllowsCompressedIPv6URLValidation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, _, err := gitx.Fetch(
+		ctx,
+		"https://[::1]/team/repo.git",
+		"",
+		filepath.Join(t.TempDir(), "ipv6"),
+	)
+	if errors.Is(err, gitx.ErrInvalidSource) {
+		t.Fatalf("Fetch(compressed IPv6 URL) should not fail validation with ErrInvalidSource, got: %v", err)
+	}
+}

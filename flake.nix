@@ -36,8 +36,8 @@
             pname = "ars";
             inherit version;
             src = self;
-            # ars has zero external Go dependencies (standard library only).
-            vendorHash = null;
+            # Hash of Go module dependencies (go.yaml.in/yaml/v3, github.com/yuin/goldmark).
+            vendorHash = "sha256-frawx0ZMkxwRpMGVLF1fTIQlytIWZ6SJpf7DWx8K5lI=";
             subPackages = [ "cmd/ars" ];
             ldflags = [
               "-s"

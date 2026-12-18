@@ -131,7 +131,7 @@ func TestExtractRelativeLinksAdvancedCommonMark(t *testing.T) {
 	got := extractRelativeLinks(body, 5)
 	want := []markdownLink{
 		{target: "references/guide.md", line: 5},
-		{target: "references/missing-ref.md", line: 9},
+		{target: "references/missing-ref.md", line: 7},
 		{target: "references/after-tick.md", line: 10},
 		{target: "references/real.md", line: 13},
 		{target: "references/title-paren.md", line: 14},
@@ -157,13 +157,14 @@ func TestExtractRelativeLinksParagraphBreakAndProseBrackets(t *testing.T) {
 		"\n" +
 		"See [broken](references/missing.md) and `code`.\n" +
 		"[Note]: See [guide](references/prose-link.md) for details.\n" +
+		"\n" +
 		"[g]: references/real-ref.md \"Guide Title\"\n"
 
 	got := extractRelativeLinks(body, 1)
 	want := []markdownLink{
 		{target: "references/missing.md", line: 3},
 		{target: "references/prose-link.md", line: 4},
-		{target: "references/real-ref.md", line: 5},
+		{target: "references/real-ref.md", line: 6},
 	}
 
 	if len(got) != len(want) {
@@ -280,7 +281,7 @@ func TestCheckBrokenLinksTrailingSlashSymlinkDotDotAndHTMLComments(t *testing.T)
 			"[after-short-comment](missing1.md)\n" +
 			"<!--->\n" +
 			"[after-short-comment-2](missing2.md)\n" +
-			"<!-- ` --> [between-backtick-comments](missing3.md) <!-- ` -->\n" +
+			"Text <!-- ` --> [between-backtick-comments](missing3.md) <!-- ` -->\n" +
 			"`<!--` [after-code-comment](missing4.md)\n" +
 			"[trailing-slash-file](SKILL.md/)\n" +
 			"[trailing-dot-file](SKILL.md/.)\n" +

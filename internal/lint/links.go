@@ -1,17 +1,28 @@
 // File links.go extracts relative Markdown link targets from SKILL.md bodies
-// (skipping fenced code blocks and inline code spans) and verifies that each
-// target exists within the skill directory without escaping it.
+// using a CommonMark AST parser (skipping fenced/indented code blocks, inline
+// code spans, and HTML comments) and verifies that each target exists within
+// the skill directory without escaping it.
 
 package lint
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path"
 	"strings"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/text"
 )
+
+// markdownParser is a shared stateless CommonMark parser used to extract link
+// and image destinations from SKILL.md bodies.
+var markdownParser = goldmark.New().Parser()
 
 // markdownLink records a single extracted relative Markdown link destination
 // and its 1-indexed line number in SKILL.md.
@@ -154,7 +165,8 @@ func escapedLinkFinding(skillName string, link markdownLink) Finding {
 // verifyPercentDecodedLink retries link verification after URL percent-decoding
 // (for example, "references/my%20guide.md"). Returns (Finding{}, true) when the
 // decoded target exists, (escapeFinding, true) when decoding reveals a path
-// escape, or (Finding{}, false) to fall through to the missing-target finding.
+// escape or inaccessible symlink, or (Finding{}, false) to fall through to the
+// missing-target finding.
 func verifyPercentDecodedLink(skillName string, root *os.Root, link markdownLink, cleanTarget string) (Finding, bool) {
 	unescaped, err := url.PathUnescape(cleanTarget)
 	if err != nil || unescaped == cleanTarget {
@@ -178,662 +190,178 @@ func verifyPercentDecodedLink(skillName string, root *os.Root, link markdownLink
 	return Finding{}, false
 }
 
-// extractRelativeLinks scans Markdown body text, skipping fenced code blocks
-// (``` or ~~~) and inline code spans (including multi-line code spans), and
-// returns all relative inline and reference-definition link targets with their
-// 1-indexed line numbers.
+// extractRelativeLinks parses Markdown body text with goldmark and returns all
+// relative inline, image, and reference link targets with their 1-indexed line
+// numbers.
 func extractRelativeLinks(body string, startLine int) []markdownLink {
-	unfenced := blankFencedCodeBlocks(body)
-	cleaned := stripInlineCodeAndHTMLComments(unfenced)
+	source := []byte(body)
+	pc := parser.NewContext()
+	doc := markdownParser.Parse(text.NewReader(source), parser.WithContext(pc))
 
-	var links []markdownLink
+	var (
+		links    []markdownLink
+		seenDest = make(map[string]bool)
+	)
 
-	lineNum := startLine
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
 
-	for line := range strings.SplitSeq(cleaned, "\n") {
-		if dest, ok := parseLinkRefDef(line); ok {
-			if target, relOK := normalizeRelativeTarget(dest); relOK {
-				links = append(links, markdownLink{target: target, line: lineNum})
-			}
+		var dest []byte
 
-			lineNum++
+		switch node := n.(type) {
+		case *ast.Link:
+			dest = node.Destination
+		case *ast.Image:
+			dest = node.Destination
+		default:
+			return ast.WalkContinue, nil
+		}
 
+		if target, ok := normalizeRelativeTarget(string(dest)); ok {
+			seenDest[target] = true
+			links = append(links, markdownLink{
+				target: target,
+				line:   nodeLineNumber(n, source, startLine),
+			})
+		}
+
+		return ast.WalkContinue, nil
+	})
+
+	// Also validate unused CommonMark link reference definitions (e.g.
+	// "[ref]: missing.md" with no matching "[text][ref]" usage).
+	for _, ref := range pc.References() {
+		target, ok := normalizeRelativeTarget(string(ref.Destination()))
+		if !ok || seenDest[target] {
 			continue
 		}
 
-		for _, dest := range parseLineLinkDestinations(line) {
-			if target, ok := normalizeRelativeTarget(dest); ok {
-				links = append(links, markdownLink{target: target, line: lineNum})
+		links = append(links, markdownLink{
+			target: target,
+			line:   findRefDefLine(body, string(ref.Label()), startLine),
+		})
+	}
+
+	return links
+}
+
+// nodeLineNumber returns the 1-indexed line number in SKILL.md for an inline
+// AST node by locating its first text segment (or enclosing block line).
+func nodeLineNumber(n ast.Node, source []byte, startLine int) int {
+	if offset, ok := firstNodeOffset(n); ok && offset <= len(source) {
+		return startLine + bytes.Count(source[:offset], []byte{'\n'})
+	}
+
+	for parent := n.Parent(); parent != nil; parent = parent.Parent() {
+		if parent.Type() == ast.TypeBlock && parent.Lines().Len() > 0 {
+			offset := parent.Lines().At(0).Start
+			if offset <= len(source) {
+				return startLine + bytes.Count(source[:offset], []byte{'\n'})
+			}
+		}
+	}
+
+	return startLine
+}
+
+// firstNodeOffset finds the earliest source byte offset among n's descendant
+// text segments.
+func firstNodeOffset(n ast.Node) (int, bool) {
+	found := false
+	minOff := 0
+
+	_ = ast.Walk(n, func(cur ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+
+		if txt, ok := cur.(*ast.Text); ok {
+			if !found || txt.Segment.Start < minOff {
+				found = true
+				minOff = txt.Segment.Start
+			}
+		}
+
+		return ast.WalkContinue, nil
+	})
+
+	return minOff, found
+}
+
+// findRefDefLine locates the 1-indexed line number of a CommonMark link
+// reference definition matching label in body, falling back to startLine.
+func findRefDefLine(body, label string, startLine int) int {
+	wantLabel := strings.ToLower(strings.TrimSpace(label))
+	lineNum := startLine
+
+	for rawLine := range strings.SplitSeq(body, "\n") {
+		trimmed := strings.TrimLeft(strings.TrimSuffix(rawLine, "\r"), " ")
+		if strings.HasPrefix(trimmed, "[") {
+			if closeIdx := strings.Index(trimmed, "]:"); closeIdx > 1 {
+				gotLabel := strings.ToLower(strings.TrimSpace(trimmed[1:closeIdx]))
+				if gotLabel == wantLabel {
+					return lineNum
+				}
 			}
 		}
 
 		lineNum++
 	}
 
-	return links
+	return startLine
 }
 
-// blankFencedCodeBlocks replaces fenced code blocks and their delimiter lines
-// with empty lines while preserving exact newline counts for line numbering.
-func blankFencedCodeBlocks(body string) string {
-	var (
-		b             strings.Builder
-		inFence       bool
-		inHTMLComment bool
-		fenceChar     byte
-		fenceLen      int
-	)
-
-	b.Grow(len(body))
-
-	first := true
-
-	for rawLine := range strings.SplitSeq(body, "\n") {
-		if !first {
-			b.WriteByte('\n')
-		}
-
-		first = false
-		line := strings.TrimSuffix(rawLine, "\r")
-
-		if !inFence {
-			wasInHTMLComment := inHTMLComment
-			inHTMLComment = updateBlockHTMLCommentState(inHTMLComment, line)
-
-			if wasInHTMLComment || inHTMLComment {
-				b.WriteString(line)
-
-				continue
-			}
-		}
-
-		if ch, count, ok := detectFenceMarker(line, !inFence); ok {
-			if !inFence {
-				inFence = true
-				fenceChar = ch
-				fenceLen = count
-
-				continue
-			}
-
-			if ch == fenceChar && count >= fenceLen && isClosingFence(line, ch, count) {
-				inFence = false
-				fenceChar = 0
-				fenceLen = 0
-
-				continue
-			}
-		}
-
-		if !inFence {
-			b.WriteString(line)
-		}
+// normalizeRelativeTarget strips optional query/fragment suffixes and filters
+// out external URI schemes, protocol-relative URLs, and pure #anchor or ?query
+// references.
+func normalizeRelativeTarget(raw string) (string, bool) {
+	dest := unescapeMarkdownDest(strings.TrimSpace(raw))
+	if dest == "" {
+		return "", false
 	}
 
-	return b.String()
+	if strings.HasPrefix(dest, "#") || strings.HasPrefix(dest, "?") || strings.HasPrefix(dest, "//") {
+		return "", false
+	}
+
+	if hasURIScheme(dest) {
+		return "", false
+	}
+
+	if hashIdx := strings.IndexByte(dest, '#'); hashIdx >= 0 {
+		dest = dest[:hashIdx]
+	}
+
+	if queryIdx := strings.IndexByte(dest, '?'); queryIdx >= 0 {
+		dest = dest[:queryIdx]
+	}
+
+	dest = strings.TrimSpace(dest)
+	if dest == "" {
+		return "", false
+	}
+
+	return dest, true
 }
 
-// updateBlockHTMLCommentState tracks CommonMark Type 2 HTML comment blocks
-// (starting with 0-3 spaces + "<!--") so fence markers inside HTML comments do
-// not open fenced code blocks and swallow the closing "-->".
-func updateBlockHTMLCommentState(inComment bool, line string) bool {
-	if inComment {
-		return !strings.Contains(line, "-->")
-	}
-
-	trimmed := strings.TrimLeft(line, " ")
-	spaces := len(line) - len(trimmed)
-
-	if spaces > 3 || !strings.HasPrefix(trimmed, "<!--") {
+// hasURIScheme reports whether dest starts with an RFC 3986 URI scheme
+// ("scheme:", e.g. "https:", "mailto:", "tel:", "ftp:", "data:").
+func hasURIScheme(dest string) bool {
+	colonIdx := strings.IndexByte(dest, ':')
+	if colonIdx <= 0 {
 		return false
 	}
 
-	afterOpen := trimmed[len("<!--"):]
-	if strings.HasPrefix(afterOpen, ">") || strings.HasPrefix(afterOpen, "->") {
+	scheme := dest[:colonIdx]
+	if !isASCIIAlpha(scheme[0]) {
 		return false
 	}
 
-	return !strings.Contains(afterOpen, "-->")
-}
-
-// detectFenceMarker checks whether line starts with up to 3 leading spaces
-// followed by at least 3 backticks or 3 tildes. When opening is true, backtick
-// fences whose trailing info string contains a backtick are rejected so inline
-// multi-backtick code spans at line start are not mistaken for fenced blocks.
-func detectFenceMarker(line string, opening bool) (byte, int, bool) {
-	trimmed := strings.TrimLeft(line, " ")
-	spaces := len(line) - len(trimmed)
-
-	if spaces > 3 || trimmed == "" {
-		return 0, 0, false
-	}
-
-	ch := trimmed[0]
-	if ch != '`' && ch != '~' {
-		return 0, 0, false
-	}
-
-	rest := strings.TrimLeft(trimmed, string(ch))
-	count := len(trimmed) - len(rest)
-
-	if count < 3 {
-		return 0, 0, false
-	}
-
-	if opening && ch == '`' && strings.ContainsRune(rest, '`') {
-		return 0, 0, false
-	}
-
-	return ch, count, true
-}
-
-// isClosingFence reports whether a fence line contains only optional trailing
-// whitespace after the fence characters.
-func isClosingFence(line string, ch byte, count int) bool {
-	trimmed := strings.TrimLeft(line, " ")
-	rest := trimmed[count:]
-
-	return strings.TrimSpace(rest) == "" && strings.Repeat(string(ch), count) == trimmed[:count]
-}
-
-// stripInlineCodeAndHTMLComments replaces CommonMark inline backtick code spans
-// and HTML comments ("<!-- ... -->", including self-closing "<!-->" / "<!--->")
-// in a single left-to-right pass while preserving newlines so line numbers stay
-// exact. Single-pass scanning ensures backticks inside HTML comments do not
-// swallow links and "<!--" inside inline code spans stays literal.
-func stripInlineCodeAndHTMLComments(text string) string {
-	if !strings.ContainsRune(text, '`') && !strings.Contains(text, "<!--") {
-		return text
-	}
-
-	var b strings.Builder
-	b.Grow(len(text))
-
-	i := 0
-	for i < len(text) {
-		if text[i] == '<' && !isBackslashEscaped(text, i) && strings.HasPrefix(text[i:], "<!--") {
-			if end, ok := htmlCommentEnd(text, i); ok {
-				writeBlankPreservingNewlines(&b, text[i:end])
-				i = end
-
-				continue
-			}
-		}
-
-		if text[i] != '`' || isBackslashEscaped(text, i) {
-			b.WriteByte(text[i])
-			i++
-
-			continue
-		}
-
-		ticks := 0
-		for i+ticks < len(text) && text[i+ticks] == '`' {
-			ticks++
-		}
-
-		closePos := findClosingBackticks(text, i+ticks, ticks)
-		if closePos < 0 {
-			b.WriteString(text[i : i+ticks])
-			i += ticks
-
-			continue
-		}
-
-		writeBlankPreservingNewlines(&b, text[i:closePos+ticks])
-		i = closePos + ticks
-	}
-
-	return b.String()
-}
-
-// htmlCommentEnd returns the exclusive end byte offset of the HTML comment
-// starting with "<!--" at text[start:], supporting CommonMark/HTML5 abrupt
-// closing forms "<!-->" and "<!--->" as well as standard "<!-- ... -->".
-// An unclosed "<!--" extends to EOF only when it begins a CommonMark Type 2
-// HTML block (0-3 leading spaces at line start); unclosed mid-line "<!--"
-// stays literal text.
-func htmlCommentEnd(text string, start int) (int, bool) {
-	afterOpen := start + len("<!--")
-	if afterOpen < len(text) && text[afterOpen] == '>' {
-		return afterOpen + 1, true
-	}
-
-	if afterOpen+1 < len(text) && text[afterOpen] == '-' && text[afterOpen+1] == '>' {
-		return afterOpen + 2, true
-	}
-
-	isBlock := isLineStartHTMLComment(text, start)
-
-	searchEnd := len(text)
-	if !isBlock {
-		searchEnd = paragraphEnd(text, afterOpen)
-	}
-
-	if closeRel := strings.Index(text[afterOpen:searchEnd], "-->"); closeRel >= 0 {
-		return afterOpen + closeRel + len("-->"), true
-	}
-
-	if isBlock {
-		return len(text), true
-	}
-
-	return 0, false
-}
-
-// paragraphEnd returns the exclusive byte offset of the end of the paragraph
-// containing offset start (stopping at the first blank line).
-func paragraphEnd(text string, start int) int {
-	pos := start
-	for pos < len(text) {
-		nl := strings.IndexByte(text[pos:], '\n')
-		if nl < 0 {
-			return len(text)
-		}
-
-		nextLineStart := pos + nl + 1
-		nextNL := strings.IndexByte(text[nextLineStart:], '\n')
-
-		var nextLine string
-		if nextNL < 0 {
-			nextLine = text[nextLineStart:]
-		} else {
-			nextLine = text[nextLineStart : nextLineStart+nextNL]
-		}
-
-		if strings.TrimSpace(nextLine) == "" {
-			return nextLineStart
-		}
-
-		pos = nextLineStart
-	}
-
-	return len(text)
-}
-
-// isLineStartHTMLComment reports whether start is preceded on its line by at
-// most 3 ASCII spaces (CommonMark Type 2 HTML block start condition).
-func isLineStartHTMLComment(text string, start int) bool {
-	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
-	prefix := text[lineStart:start]
-
-	return len(prefix) <= 3 && strings.TrimLeft(prefix, " ") == ""
-}
-
-// writeBlankPreservingNewlines writes spaces for a stripped span while keeping
-// every newline byte so downstream line numbering remains exact.
-func writeBlankPreservingNewlines(b *strings.Builder, span string) {
-	b.WriteByte(' ')
-
-	for i := range len(span) {
-		if span[i] == '\n' {
-			b.WriteByte('\n')
-		}
-	}
-}
-
-// findClosingBackticks finds the index of an exact run of count backticks in s
-// starting at from within the same paragraph (stopping at blank lines),
-// returning -1 if no matching run exists.
-func findClosingBackticks(s string, from, count int) int {
-	i := from
-	for i < len(s) {
-		if s[i] == '\n' && isBlankLineAfter(s, i+1) {
-			return -1
-		}
-
-		if s[i] != '`' {
-			i++
-
-			continue
-		}
-
-		run := 0
-		for i+run < len(s) && s[i+run] == '`' {
-			run++
-		}
-
-		if run == count {
-			return i
-		}
-
-		i += run
-	}
-
-	return -1
-}
-
-// isBackslashEscaped reports whether the byte at pos in s is preceded by an
-// odd number of consecutive backslashes.
-func isBackslashEscaped(s string, pos int) bool {
-	count := 0
-	for i := pos - 1; i >= 0 && s[i] == '\\'; i-- {
-		count++
-	}
-
-	return count%2 == 1
-}
-
-// parseLinkRefDef extracts the destination from a CommonMark link reference
-// definition line ("[label]: destination [title]").
-func parseLinkRefDef(line string) (string, bool) {
-	trimmed := strings.TrimLeft(line, " ")
-	if len(line)-len(trimmed) > 3 || !strings.HasPrefix(trimmed, "[") {
-		return "", false
-	}
-
-	closeBracket := findMatchingCloseBracket(trimmed, 0)
-	if closeBracket <= 1 || closeBracket+1 >= len(trimmed) || trimmed[closeBracket+1] != ':' {
-		return "", false
-	}
-
-	rest := strings.TrimLeft(trimmed[closeBracket+2:], " \t")
-	if rest == "" {
-		return "", false
-	}
-
-	var dest, trailing string
-
-	if rest[0] == '<' {
-		closeAngle := findUnescapedByte(rest, 1, '>')
-		if closeAngle < 0 {
-			return "", false
-		}
-
-		dest = strings.TrimSpace(rest[1:closeAngle])
-		trailing = rest[closeAngle+1:]
-	} else {
-		sp := strings.IndexAny(rest, " \t")
-		if sp < 0 {
-			dest = rest
-		} else {
-			dest = rest[:sp]
-			trailing = rest[sp:]
-		}
-	}
-
-	if dest == "" || !isValidLinkRefTrailing(trailing) {
-		return "", false
-	}
-
-	return unescapeCommonMarkDest(dest), true
-}
-
-// isBlankLineAfter reports whether s starting at pos begins with an empty or
-// whitespace-only line followed by '\n' (or end of string).
-func isBlankLineAfter(s string, pos int) bool {
-	for i := pos; i < len(s); i++ {
-		if s[i] == '\n' {
-			return true
-		}
-
-		if s[i] != ' ' && s[i] != '\t' && s[i] != '\r' {
-			return false
-		}
-	}
-
-	return false
-}
-
-// isValidLinkRefTrailing verifies that trailing text after a link reference
-// destination is empty/whitespace or a single quoted/parenthesized title
-// followed only by whitespace (CommonMark §4.7).
-func isValidLinkRefTrailing(trailing string) bool {
-	trimmed := strings.TrimSpace(trailing)
-	if trimmed == "" {
-		return true
-	}
-
-	// A title must be separated from the destination by at least one space/tab.
-	if trailing[0] != ' ' && trailing[0] != '\t' {
-		return false
-	}
-
-	var closeDelim byte
-
-	switch trimmed[0] {
-	case '"', '\'':
-		closeDelim = trimmed[0]
-	case '(':
-		closeDelim = ')'
-	default:
-		return false
-	}
-
-	closeIdx := findUnescapedByte(trimmed, 1, closeDelim)
-	if closeIdx < 0 {
-		return false
-	}
-
-	return strings.TrimSpace(trimmed[closeIdx+1:]) == ""
-}
-
-// parseLineLinkDestinations extracts raw destinations from Markdown links
-// "[label](dest)" (including images "![alt](dest)") on a single line.
-func parseLineLinkDestinations(line string) []string {
-	var dests []string
-
-	i := 0
-	for i < len(line) {
-		openBracket := strings.IndexByte(line[i:], '[')
-		if openBracket < 0 {
-			break
-		}
-
-		pos := i + openBracket
-		if isBackslashEscaped(line, pos) {
-			i = pos + 1
-
-			continue
-		}
-
-		closeBracket := findMatchingCloseBracket(line, pos)
-		if closeBracket < 0 || closeBracket+1 >= len(line) || line[closeBracket+1] != '(' {
-			i = pos + 1
-
-			continue
-		}
-
-		dest, endParen, ok := parseParenDestination(line, closeBracket+2)
-		if !ok {
-			i = pos + 1
-
-			continue
-		}
-
-		if label := line[pos+1 : closeBracket]; strings.ContainsRune(label, '[') {
-			dests = append(dests, parseLineLinkDestinations(label)...)
-		}
-
-		dests = append(dests, dest)
-		i = endParen + 1
-	}
-
-	return dests
-}
-
-// findMatchingCloseBracket finds the closing ']' for '[' at start, handling
-// escaped brackets and nested brackets.
-func findMatchingCloseBracket(s string, start int) int {
-	depth := 0
-
-	for i := start; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
-
-			continue
-		}
-
-		switch s[i] {
-		case '[':
-			depth++
-		case ']':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-
-	return -1
-}
-
-// parseParenDestination extracts the destination portion inside "(...)"
-// starting after '(', supporting optional angle brackets "<...>" and optional
-// trailing link titles.
-func parseParenDestination(s string, start int) (string, int, bool) {
-	i := start
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		i++
-	}
-
-	if i >= len(s) {
-		return "", 0, false
-	}
-
-	if s[i] == '<' {
-		return parseAngleDestination(s, i)
-	}
-
-	end, ok := scanBalancedParenEnd(s, i)
-	if !ok {
-		return "", 0, false
-	}
-
-	raw := strings.TrimSpace(s[i:end])
-	if raw == "" {
-		return "", end, true
-	}
-
-	// Strip optional title following whitespace (e.g. "path.md \"Title\"").
-	dest, _, _ := strings.Cut(raw, " ")
-	dest, _, _ = strings.Cut(dest, "\t")
-
-	return unescapeCommonMarkDest(dest), end, true
-}
-
-// parseAngleDestination parses a "<destination>" inside "(...)", skipping any
-// optional quoted title before the closing ')'.
-func parseAngleDestination(s string, angleStart int) (string, int, bool) {
-	closeAngle := findUnescapedByte(s, angleStart+1, '>')
-	if closeAngle < 0 {
-		return "", 0, false
-	}
-
-	dest := s[angleStart+1 : closeAngle]
-
-	endParen, ok := scanBalancedParenEnd(s, closeAngle+1)
-	if !ok {
-		return "", 0, false
-	}
-
-	return unescapeCommonMarkDest(strings.TrimSpace(dest)), endParen, true
-}
-
-// findUnescapedByte returns the index of the first unescaped target byte in s
-// starting at from, or -1 if none is found.
-func findUnescapedByte(s string, from int, target byte) int {
-	for i := from; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
-
-			continue
-		}
-
-		if s[i] == target {
-			return i
-		}
-	}
-
-	return -1
-}
-
-// scanBalancedParenEnd scans from start until the matching ')' at paren depth 0,
-// ignoring parentheses inside quoted link titles ("..." or '...').
-func scanBalancedParenEnd(s string, start int) (int, bool) {
-	depth := 1
-	end := start
-
-	for end < len(s) && depth > 0 {
-		if s[end] == '\\' && end+1 < len(s) {
-			end += 2
-
-			continue
-		}
-
-		if nextEnd, skipped := skipQuotedTitle(s, start, end); skipped {
-			end = nextEnd
-
-			continue
-		}
-
-		switch s[end] {
-		case '(':
-			depth++
-		case ')':
-			depth--
-		}
-
-		if depth > 0 {
-			end++
-		}
-	}
-
-	return end, depth == 0
-}
-
-// normalizeRelativeTarget filters out external URLs, protocol-relative URLs,
-// and pure #anchor / ?query targets, and strips any #fragment or ?query suffix
-// from relative link destinations.
-func normalizeRelativeTarget(dest string) (string, bool) {
-	trimmed := strings.TrimSpace(dest)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
-		return "", false
-	}
-
-	if hasURIScheme(trimmed) {
-		return "", false
-	}
-
-	target, _, _ := strings.Cut(trimmed, "#")
-	target, _, _ = strings.Cut(target, "?")
-
-	if target == "" {
-		return "", false
-	}
-
-	return target, true
-}
-
-// skipQuotedTitle skips a quoted link title ("..." or '...') preceded by
-// whitespace inside a "(...)" destination so inner parentheses are ignored.
-func skipQuotedTitle(s string, start, pos int) (int, bool) {
-	if pos <= start || (s[pos] != '"' && s[pos] != '\'') {
-		return pos, false
-	}
-
-	if s[pos-1] != ' ' && s[pos-1] != '\t' {
-		return pos, false
-	}
-
-	closeQuote := findUnescapedByte(s, pos+1, s[pos])
-	if closeQuote < 0 {
-		return pos, false
-	}
-
-	return closeQuote + 1, true
-}
-
-// hasURIScheme reports whether s begins with an RFC 3986 URI scheme of length
-// >= 2 followed by ':' (for example "https:", "mailto:", "tel:", or "ftp:").
-func hasURIScheme(s string) bool {
-	colon := strings.IndexByte(s, ':')
-	if colon < 2 || !isASCIIAlpha(s[0]) {
-		return false
-	}
-
-	for i := 1; i < colon; i++ {
-		if !isURISchemeChar(s[i]) {
+	for i := 1; i < len(scheme); i++ {
+		ch := scheme[i]
+		if !isASCIIAlpha(ch) && (ch < '0' || ch > '9') && ch != '+' && ch != '-' && ch != '.' {
 			return false
 		}
 	}
@@ -841,45 +369,39 @@ func hasURIScheme(s string) bool {
 	return true
 }
 
-// isASCIIAlpha reports whether c is an ASCII letter.
-func isASCIIAlpha(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+// isASCIIAlpha reports whether ch is an ASCII letter.
+func isASCIIAlpha(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
 }
 
-// isURISchemeChar reports whether c is valid after the first byte of an RFC 3986 scheme.
-func isURISchemeChar(c byte) bool {
-	return isASCIIAlpha(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
-}
-
-// unescapeCommonMarkDest removes CommonMark backslash escapes before ASCII
-// punctuation characters (such as \(, \), and \ ) in link destinations.
-func unescapeCommonMarkDest(dest string) string {
-	if !strings.ContainsRune(dest, '\\') {
-		return dest
+// unescapeMarkdownDest unescapes CommonMark ASCII punctuation backslash
+// escapes (such as "\(" -> "(") in raw AST link destinations.
+func unescapeMarkdownDest(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
 	}
 
 	var b strings.Builder
+	b.Grow(len(s))
 
-	b.Grow(len(dest))
-
-	for i := 0; i < len(dest); i++ {
-		if dest[i] == '\\' && i+1 < len(dest) && isASCIIPunct(dest[i+1]) {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && isASCIIPunct(s[i+1]) {
+			b.WriteByte(s[i+1])
 			i++
-			b.WriteByte(dest[i])
 
 			continue
 		}
 
-		b.WriteByte(dest[i])
+		b.WriteByte(s[i])
 	}
 
 	return b.String()
 }
 
-// isASCIIPunct reports whether c is an ASCII punctuation character per CommonMark.
-func isASCIIPunct(c byte) bool {
-	return (c >= '!' && c <= '/') ||
-		(c >= ':' && c <= '@') ||
-		(c >= '[' && c <= '`') ||
-		(c >= '{' && c <= '~')
+// isASCIIPunct reports whether ch is a CommonMark ASCII punctuation character.
+func isASCIIPunct(ch byte) bool {
+	return (ch >= '!' && ch <= '/') ||
+		(ch >= ':' && ch <= '@') ||
+		(ch >= '[' && ch <= '`') ||
+		(ch >= '{' && ch <= '~')
 }

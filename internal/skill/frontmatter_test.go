@@ -285,7 +285,7 @@ func TestParseSkillMDErrors(t *testing.T) {
 		{
 			name:        "unclosed flow sequence rejected",
 			input:       "---\nname: bad\ntags: [a, b\n---\n",
-			wantErrLine: 3,
+			wantErrLine: 2,
 		},
 	}
 
@@ -704,8 +704,8 @@ func TestParseSkillMDCommentTerminatesPlainAndBlockLeadingBlanks(t *testing.T) {
 			input: "---\nname: my-skill\ndescription: Valid\nmeta:\n  notes: |2\n  \t\n    hello\n---\n",
 		},
 		{
-			name:  "unterminated multiline double-quoted scalar with insufficient indent",
-			input: "---\nname: my-skill\ndescription: \"first\nsecond\"\n---\n",
+			name:  "unterminated multiline double-quoted scalar",
+			input: "---\nname: my-skill\ndescription: \"first\n  second\n---\n",
 		},
 	}
 

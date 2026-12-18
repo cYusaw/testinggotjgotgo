@@ -122,13 +122,26 @@ func writeTargetsListHuman(env *runEnv, items []project.TargetInfo) error {
 		return nil
 	}
 
-	tw := tabwriter.NewWriter(env.stdout, 0, 0, 2, ' ', 0)
+	tw := tabwriter.NewWriter(
+		env.stdout,
+		0,
+		0,
+		2,
+		' ',
+		0,
+	)
 	if _, err := fmt.Fprintln(tw, "TARGET\tMANAGED\tUNMANAGED"); err != nil {
 		return fmt.Errorf("write targets header: %w", err)
 	}
 
 	for _, item := range items {
-		if _, err := fmt.Fprintf(tw, "%s\t%d\t%d\n", item.Path, item.Managed, item.Unmanaged); err != nil {
+		if _, err := fmt.Fprintf(
+			tw,
+			"%s\t%d\t%d\n",
+			item.Path,
+			item.Managed,
+			item.Unmanaged,
+		); err != nil {
 			return fmt.Errorf("write target row: %w", err)
 		}
 	}
@@ -142,12 +155,24 @@ func writeTargetsListHuman(env *runEnv, items []project.TargetInfo) error {
 
 // runTargetsAdd validates and adds one or more target paths to ars.json.
 func runTargetsAdd(ctx context.Context, env *runEnv, args []string) error {
-	return runTargetsMutation(ctx, env, args, targetsSubAdd, project.AddTargets)
+	return runTargetsMutation(
+		ctx,
+		env,
+		args,
+		targetsSubAdd,
+		project.AddTargets,
+	)
 }
 
 // runTargetsRm removes one or more configured target paths from ars.json.
 func runTargetsRm(ctx context.Context, env *runEnv, args []string) error {
-	return runTargetsMutation(ctx, env, args, targetsSubRm, project.RemoveTargets)
+	return runTargetsMutation(
+		ctx,
+		env,
+		args,
+		targetsSubRm,
+		project.RemoveTargets,
+	)
 }
 
 // runTargetsMutation executes a targets add/rm operation under the library
@@ -218,7 +243,7 @@ func runTargetsMutation(
 		}
 	}
 
-	emitVerboseSymlinkActions(env, res.Actions)
+	emitTargetsVerboseLogs(env, sub, res)
 
 	return writeTargetsMutationOutput(env, cmdName, res)
 }
@@ -248,7 +273,12 @@ func writeTargetsMutationOutput(env *runEnv, cmdName string, res project.Targets
 	emitWorktreeWarning(env, res.WorktreeWarning)
 
 	if !env.global.Quiet {
-		if err := writeTargetsHumanSummary(env, cmdName, res, warnings); err != nil {
+		if err := writeTargetsHumanSummary(
+			env,
+			cmdName,
+			res,
+			warnings,
+		); err != nil {
 			return err
 		}
 	}
@@ -321,4 +351,15 @@ func writeTargetsHumanSummary(env *runEnv, cmdName string, res project.TargetsRe
 	}
 
 	return nil
+}
+
+// emitTargetsVerboseLogs writes verbose symlink, hygiene, and no-op diagnostics
+// to stderr when --verbose is active.
+func emitTargetsVerboseLogs(env *runEnv, sub string, res project.TargetsResult) {
+	emitVerboseSymlinkActions(env, res.Actions)
+	emitVerboseExcludeSkippedNoGit(env, res.ExcludeSkippedNoGit)
+
+	if env.global.Verbose && sub == targetsSubAdd && len(res.Added) == 0 {
+		_, _ = fmt.Fprintln(env.stderr, "verbose: targets unchanged")
+	}
 }

@@ -161,8 +161,23 @@ func emitVerboseSymlinkActions(env *runEnv, actions []project.SymlinkAction) {
 	}
 
 	for _, a := range actions {
-		_, _ = fmt.Fprintf(env.stderr, "%s%s\n", prefix, a.Detail)
+		_, _ = fmt.Fprintf(
+			env.stderr,
+			"%s%s\n",
+			prefix,
+			a.Detail,
+		)
 	}
+}
+
+// emitVerboseExcludeSkippedNoGit logs a skipped info/exclude no-op to stderr
+// when --verbose is active outside a Git repository.
+func emitVerboseExcludeSkippedNoGit(env *runEnv, skipped bool) {
+	if !env.global.Verbose || !skipped {
+		return
+	}
+
+	_, _ = fmt.Fprintln(env.stderr, "verbose: outside a Git repository; skipping git info/exclude hygiene")
 }
 
 // splitCommaFlags splits repeatable string-slice flags on commas without

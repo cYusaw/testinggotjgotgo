@@ -30,9 +30,19 @@ func runConfigProject(ctx context.Context, env *runEnv, homeDir, sub string, arg
 	case configSubGet:
 		return runConfigProjectGet(env, homeDir, args)
 	case configSubSet:
-		return runConfigProjectSet(ctx, env, homeDir, args)
+		return runConfigProjectSet(
+			ctx,
+			env,
+			homeDir,
+			args,
+		)
 	case configSubUnset:
-		return runConfigProjectUnset(ctx, env, homeDir, args)
+		return runConfigProjectUnset(
+			ctx,
+			env,
+			homeDir,
+			args,
+		)
 	case configSubPath:
 		return runConfigProjectPath(env, args)
 	default:
@@ -85,7 +95,13 @@ func runConfigProjectList(env *runEnv, homeDir string, args []string) error {
 		return nil
 	}
 
-	if _, err := fmt.Fprintf(env.stdout, "%-30s = %s (%s)\n", schema.KeyIgnoreMode, mode, src); err != nil {
+	if _, err := fmt.Fprintf(
+		env.stdout,
+		"%-30s = %s (%s)\n",
+		schema.KeyIgnoreMode,
+		mode,
+		src,
+	); err != nil {
 		return fmt.Errorf("write project config list: %w", err)
 	}
 
@@ -278,23 +294,19 @@ func mutateProjectIgnoreMode(
 
 	changed, action, summary := mutate(m)
 	manifestPath := filepath.Join(projectRoot, project.ManifestFilename)
-
-	if changed && !env.global.DryRun {
-		if err := schema.SaveManifest(manifestPath, homeDir, m); err != nil {
-			return &RuntimeError{Message: err.Error(), Err: err}
-		}
-	}
-
 	resolved := project.ResolveActive(m, cfg)
 	effectiveMode, _ := project.ResolveIgnoreMode(m, cfg)
 
-	hygieneRes, err := project.RefreshGitHygiene(
+	hygieneRes, err := applyProjectIgnoreModeAndHygiene(
 		ctx,
+		env.global.DryRun,
 		projectRoot,
-		m.Targets,
+		homeDir,
+		manifestPath,
+		m,
 		resolved.Active,
 		effectiveMode,
-		env.global.DryRun,
+		changed,
 	)
 	if err != nil {
 		return &RuntimeError{Message: err.Error(), Err: err}
@@ -310,8 +322,14 @@ func mutateProjectIgnoreMode(
 	}
 
 	if env.global.Verbose {
-		logVerboseConfigMutation(env, manifestPath, changed, summary)
+		logVerboseConfigMutation(
+			env,
+			manifestPath,
+			changed,
+			summary,
+		)
 		emitVerboseSymlinkActions(env, hygieneRes.Actions)
+		emitVerboseExcludeSkippedNoGit(env, hygieneRes.ExcludeSkippedNoGit)
 	}
 
 	emitWorktreeWarning(env, hygieneRes.WorktreeWarning)
@@ -356,7 +374,12 @@ func writeProjectConfigMutationOutput(
 		prefix = dryRunPrefix
 	}
 
-	if _, err := fmt.Fprintf(env.stdout, "%s%s\n", prefix, summary); err != nil {
+	if _, err := fmt.Fprintf(
+		env.stdout,
+		"%s%s\n",
+		prefix,
+		summary,
+	); err != nil {
 		return fmt.Errorf("write project config output: %w", err)
 	}
 
@@ -395,4 +418,43 @@ func loadProjectAndConfigForCLI(projectRoot, homeDir string) (*schema.Manifest, 
 	}
 
 	return m, cfg, nil
+}
+
+// applyProjectIgnoreModeAndHygiene preflights Git hygiene before saving
+// ars.json and then refreshes ignore files when not in dry-run mode.
+func applyProjectIgnoreModeAndHygiene(
+	ctx context.Context,
+	dryRun bool,
+	projectRoot, homeDir, manifestPath string,
+	m *schema.Manifest,
+	active []string,
+	effectiveMode string,
+	changed bool,
+) (project.HygieneResult, error) {
+	hygieneRes, err := project.RefreshGitHygiene(
+		ctx,
+		projectRoot,
+		m.Targets,
+		active,
+		effectiveMode,
+		true,
+	)
+	if err != nil || dryRun {
+		return hygieneRes, err
+	}
+
+	if changed {
+		if err := schema.SaveManifest(manifestPath, homeDir, m); err != nil {
+			return project.HygieneResult{}, err
+		}
+	}
+
+	return project.RefreshGitHygiene(
+		ctx,
+		projectRoot,
+		m.Targets,
+		active,
+		effectiveMode,
+		false,
+	)
 }

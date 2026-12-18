@@ -10,6 +10,8 @@ import (
 	"testing"
 )
 
+const testVerboseFlag = "--verbose"
+
 func TestConfigProject_LifecycleAndHygieneRefresh(t *testing.T) {
 	t.Parallel()
 
@@ -46,7 +48,7 @@ func TestConfigProject_LifecycleAndHygieneRefresh(t *testing.T) {
 	}
 
 	// Set ignoreMode gitignore refreshes .gitignore immediately.
-	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "set", schema.KeyIgnoreMode, "gitignore"}, "")
+	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, configSubSet, schema.KeyIgnoreMode, schema.IgnoreModeGitignore}, "")
 	if code != ExitOK {
 		t.Fatalf("config --project set exit = %d, want 0 (stderr=%q)", code, stderr)
 	}
@@ -77,7 +79,7 @@ func assertConfigProjectGetAndUnset(t *testing.T, homeDir, projDir string) {
 		t.Fatalf("unmarshal get json: %v\n%s", err, stdout)
 	}
 
-	if getOut.Value != "gitignore" || getOut.Source != "project" {
+	if getOut.Value != schema.IgnoreModeGitignore || getOut.Source != "project" {
 		t.Fatalf("getOut = %+v, want value=gitignore source=project", getOut)
 	}
 
@@ -107,18 +109,168 @@ func TestConfigProject_RejectsInvalidKeysAndSubcommands(t *testing.T) {
 		t.Fatalf("init exit = %d (stderr=%q)", code, stderr)
 	}
 
-	cases := [][]string{
-		{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "get", "editor"},
-		{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "set", "defaultTargets", testTargetAgents},
-		{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "add", "defaultTargets", ".claude/skills"},
-		{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "rm", "defaultTargets", testTargetAgents},
-		{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "set", schema.KeyIgnoreMode, "bogus"},
+	cases := []struct {
+		name       string
+		args       []string
+		wantStderr string
+	}{
+		{
+			name:       "get unsupported key",
+			args:       []string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "get", "editor"},
+			wantStderr: "not supported with --project",
+		},
+		{
+			name:       "set unsupported key",
+			args:       []string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, configSubSet, "defaultTargets", testTargetAgents},
+			wantStderr: "not supported with --project",
+		},
+		{
+			name:       "add subcommand rejected",
+			args:       []string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, configSubAdd, "defaultTargets", ".claude/skills"},
+			wantStderr: "does not support",
+		},
+		{
+			name:       "rm subcommand rejected",
+			args:       []string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "rm", "defaultTargets", testTargetAgents},
+			wantStderr: "does not support",
+		},
+		{
+			name:       "invalid ignoreMode value",
+			args:       []string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, configSubSet, schema.KeyIgnoreMode, "bogus"},
+			wantStderr: "invalid value",
+		},
+		{
+			name:       "list rejects positional arg",
+			args:       []string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, configSubList, "unexpected"},
+			wantStderr: "does not accept positional arguments",
+		},
 	}
 
-	for _, args := range cases {
-		code, _, stderr := runTestCLI(t, args, "")
-		if code != ExitUsage {
-			t.Fatalf("args %v exit = %d, want 2 (stderr=%q)", args, code, stderr)
-		}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			code, _, stderr := runTestCLI(t, tt.args, "")
+			if code != ExitUsage {
+				t.Fatalf("exit = %d, want 2 (stderr=%q)", code, stderr)
+			}
+
+			if !strings.Contains(stderr, tt.wantStderr) {
+				t.Fatalf("stderr = %q, want substring %q", stderr, tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestConfigProject_ListDryRunVerboseAndPreflight(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupLintBudgetHome(t)
+	projDir := t.TempDir()
+
+	if code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdInit}, ""); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%q)", code, stderr)
+	}
+
+	// Human list (default subcommand)
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg}, "")
+	if code != ExitOK || !strings.Contains(stdout, "ignoreMode") || !strings.Contains(stdout, "exclude") {
+		t.Fatalf("config --project list = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	// JSON list
+	code, stdout, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "list", "--json"},
+		"",
+	)
+	if code != ExitOK || !strings.Contains(stdout, `"scope":"project"`) {
+		t.Fatalf("config --project list --json = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	// Quiet list
+	code, stdout, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, "list", "--quiet"},
+		"",
+	)
+	if code != ExitOK || stdout != "" {
+		t.Fatalf("config --project list --quiet = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	// Dry-run JSON set
+	code, stdout, stderr = runTestCLI(
+		t,
+		[]string{
+			testHomeArg, homeDir, "-C", projDir,
+			testCmdConfig, testProjectArg, configSubSet, schema.KeyIgnoreMode, schema.IgnoreModeGitignore,
+			testFlagDryRun, "--json",
+		},
+		"",
+	)
+	if code != ExitOK || !strings.Contains(stdout, `"dryRun":true`) {
+		t.Fatalf("config --project set --dry-run --json = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+}
+
+func TestConfigProject_VerboseAndPreflight(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupLintBudgetHome(t)
+	projDir := t.TempDir()
+
+	if code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdInit}, ""); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%q)", code, stderr)
+	}
+
+	// Verbose set exclude outside Git repo logs skipped info/exclude no-op
+	code, _, stderr := runTestCLI(
+		t,
+		[]string{
+			testHomeArg, homeDir, "-C", projDir,
+			testCmdConfig, testProjectArg, configSubSet, schema.KeyIgnoreMode, "exclude", testVerboseFlag,
+		},
+		"",
+	)
+	if code != ExitOK || !strings.Contains(stderr, "skipping git info/exclude hygiene") {
+		t.Fatalf("verbose non-git exclude set = (code=%d, err=%q)", code, stderr)
+	}
+
+	// Idempotent set & unset
+	code, stdout, stderr := runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, configSubSet, schema.KeyIgnoreMode, "exclude"},
+		"",
+	)
+	if code != ExitOK || !strings.Contains(stdout, "unchanged") {
+		t.Fatalf("idempotent set = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	// Preflight prevents writing ars.json when .gitignore is a symlink
+	extFile := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(extFile, []byte("x\n"), 0o600); err != nil {
+		t.Fatalf("write ext: %v", err)
+	}
+
+	if err := os.Symlink(extFile, filepath.Join(projDir, ".gitignore")); err != nil {
+		t.Fatalf("symlink .gitignore: %v", err)
+	}
+
+	code, _, _ = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdConfig, testProjectArg, configSubSet, schema.KeyIgnoreMode, schema.IgnoreModeGitignore},
+		"",
+	)
+	if code != ExitRuntime {
+		t.Fatalf("symlink .gitignore set exit = %d, want 1", code)
+	}
+
+	m, err := schema.LoadManifest(filepath.Join(projDir, "ars.json"))
+	if err != nil {
+		t.Fatalf("LoadManifest: %v", err)
+	}
+
+	if m.IgnoreMode != nil && *m.IgnoreMode == schema.IgnoreModeGitignore {
+		t.Fatalf("ars.json should not have been updated to gitignore on preflight failure")
 	}
 }

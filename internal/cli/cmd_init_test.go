@@ -6,6 +6,8 @@ import (
 	"ars/internal/schema"
 	"ars/internal/skill"
 	"encoding/json/v2"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -243,6 +245,7 @@ func TestInit_InvalidDirAndEmptyFlagsExit2WithoutMutatingHome(t *testing.T) {
 		{name: "cwd with empty dir", args: []string{"-C", projDir, testCmdInit, testDirArg, ""}},
 		{name: "empty ignore", args: []string{"-C", projDir, testCmdInit, "--ignore", ""}},
 		{name: "empty targets", args: []string{"-C", projDir, testCmdInit, "--targets", ""}},
+		{name: "empty cwd with dir", args: []string{"-C", "", testCmdInit, testDirArg, projDir}},
 	}
 
 	for _, tt := range cases {
@@ -257,9 +260,72 @@ func TestInit_InvalidDirAndEmptyFlagsExit2WithoutMutatingHome(t *testing.T) {
 				t.Fatalf("exit = %d, want 2 (stderr=%q)", code, stderr)
 			}
 
-			if _, err := os.Stat(freshHome); !os.IsNotExist(err) {
+			if strings.TrimSpace(stderr) == "" {
+				t.Fatalf("expected non-empty stderr message for %s", tt.name)
+			}
+
+			if _, err := os.Stat(freshHome); !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("expected %s not to be created on usage error", freshHome)
 			}
 		})
+	}
+}
+
+func TestInit_DryRunVerboseJSONExistsUnmanagedAndConflict(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupLintBudgetHome(t)
+	projDir := t.TempDir()
+
+	// Dry-run human + JSON should not create ars.json.
+	code, stdout, stderr := runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdInit, testFlagDryRun},
+		"",
+	)
+	if code != ExitOK || !strings.Contains(stdout, "[dry-run]") {
+		t.Fatalf("init --dry-run = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	if _, err := os.Lstat(filepath.Join(projDir, "ars.json")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("init --dry-run created ars.json: %v", err)
+	}
+
+	// Place an unmanaged local skill in .agents/skills/local-one.
+	localSkillDir := filepath.Join(projDir, ".agents", "skills", "local-one")
+	if err := os.MkdirAll(localSkillDir, 0o750); err != nil {
+		t.Fatalf("mkdir local skill: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(localSkillDir, "SKILL.md"), []byte("---\nname: local-one\n---\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	// Verbose live init outside Git repo logs skipped exclude and warns about unmanaged skill.
+	code, _, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdInit, testVerboseFlag},
+		"",
+	)
+	if code != ExitOK {
+		t.Fatalf("init --verbose exit = %d (stderr=%q)", code, stderr)
+	}
+
+	if !strings.Contains(stderr, "skipping git info/exclude hygiene") {
+		t.Fatalf("expected non-git verbose exclude message, got %q", stderr)
+	}
+
+	if !strings.Contains(stderr, "Found 1 existing skill") {
+		t.Fatalf("expected unmanaged skill warning, got %q", stderr)
+	}
+
+	// Re-running init --json without --force returns exit 3 JSON envelope.
+	code, stdout, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdInit, "--json"},
+		"",
+	)
+	if code != ExitFindings || !strings.Contains(stdout, "already exists") {
+		t.Fatalf("init --json exists = (code=%d, out=%q, err=%q)", code, stdout, stderr)
 	}
 }

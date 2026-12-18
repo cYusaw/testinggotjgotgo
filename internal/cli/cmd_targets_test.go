@@ -5,6 +5,8 @@ import (
 	"ars/internal/schema"
 	"ars/internal/skill"
 	"encoding/json/v2"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +39,7 @@ func TestTargets_ListAddRmAndEmptyDirHandling(t *testing.T) {
 	}
 
 	// Add target via alias "target".
-	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, "target", "add", ".claude/skills", testJSONArg}, "")
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, "target", targetsSubAdd, ".claude/skills", testJSONArg}, "")
 	if code != ExitOK {
 		t.Fatalf("target add exit = %d, want 0 (stdout=%q stderr=%q)", code, stdout, stderr)
 	}
@@ -125,9 +127,22 @@ func TestTargets_ErrorsAndPartialFailure(t *testing.T) {
 	}
 
 	// Partial match on rm -> removes matched and exits 3.
-	code, _, stderr = runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, "rm", testTargetAgents, ".missing/skills"}, "")
-	if code != ExitFindings {
-		t.Fatalf("partial rm exit = %d, want 3 (stderr=%q)", code, stderr)
+	code, _, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, "rm", testTargetAgents, ".missing/skills"},
+		"",
+	)
+	if code != ExitFindings || !strings.Contains(stderr, ".missing/skills") {
+		t.Fatalf("partial rm = (code=%d, stderr=%q), want exit 3 reporting .missing/skills", code, stderr)
+	}
+
+	mAfter, err := schema.LoadManifest(filepath.Join(projDir, "ars.json"))
+	if err != nil {
+		t.Fatalf("LoadManifest after partial rm: %v", err)
+	}
+
+	if len(mAfter.Targets) != 0 {
+		t.Fatalf("expected %s removed from ars.json, got %v", testTargetAgents, mAfter.Targets)
 	}
 }
 
@@ -139,14 +154,90 @@ func TestTargets_InvalidPathFailsPreLockWithoutCreatingHome(t *testing.T) {
 
 	code, _, stderr := runTestCLI(
 		t,
-		[]string{testHomeArg, freshHome, "-C", projDir, testCmdTargets, "add", "../escape"},
+		[]string{testHomeArg, freshHome, "-C", projDir, testCmdTargets, targetsSubAdd, "../escape"},
 		"",
 	)
 	if code != ExitUsage {
 		t.Fatalf("invalid target add exit = %d, want 2 (stderr=%q)", code, stderr)
 	}
 
-	if _, err := os.Stat(freshHome); !os.IsNotExist(err) {
+	if _, err := os.Stat(freshHome); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("expected %s not to be created on invalid target path", freshHome)
+	}
+}
+
+func TestTargets_HumanListVerboseAndUsageErrors(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupLintBudgetHome(t)
+	projDir := t.TempDir()
+
+	if code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdInit}, ""); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%q)", code, stderr)
+	}
+
+	// Human targets list table
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets}, "")
+	if code != ExitOK || !strings.Contains(stdout, "TARGET") || !strings.Contains(stdout, testTargetAgents) {
+		t.Fatalf("targets human list = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	// Verbose add outside Git repo logs skipped exclude no-op
+	code, stdout, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubAdd, ".custom/skills", testVerboseFlag},
+		"",
+	)
+	if code != ExitOK || !strings.Contains(stdout, "Added target(s): .custom/skills") {
+		t.Fatalf("targets add --verbose = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	if !strings.Contains(stderr, "skipping git info/exclude hygiene") {
+		t.Fatalf("expected non-git exclude verbose log, got %q", stderr)
+	}
+
+	// Idempotent add with --verbose logs unchanged
+	code, stdout, stderr = runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubAdd, ".custom/skills", testVerboseFlag},
+		"",
+	)
+	if code != ExitOK || !strings.Contains(stdout, "targets unchanged") || !strings.Contains(stderr, "targets unchanged") {
+		t.Fatalf("idempotent targets add = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+}
+
+func TestTargets_EmptyListAndUsageErrors(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupLintBudgetHome(t)
+	projDir := t.TempDir()
+
+	if code, _, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdInit}, ""); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%q)", code, stderr)
+	}
+
+	// Remove all targets -> human list shows "No targets configured."
+	code, _, stderr := runTestCLI(
+		t,
+		[]string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, "rm", testTargetAgents},
+		"",
+	)
+	if code != ExitOK {
+		t.Fatalf("remove all targets exit = %d (stderr=%q)", code, stderr)
+	}
+
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubList}, "")
+	if code != ExitOK || !strings.Contains(stdout, "No targets configured.") {
+		t.Fatalf("empty targets list = (code=%d, out=%q, err=%q)", code, stdout, stderr)
+	}
+
+	// Unknown subcommand & missing args -> exit 2
+	if code, _, _ = runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, "bogus"}, ""); code != ExitUsage {
+		t.Fatalf("unknown targets subcommand exit = %d, want 2", code)
+	}
+
+	if code, _, _ = runTestCLI(t, []string{testHomeArg, homeDir, "-C", projDir, testCmdTargets, targetsSubAdd}, ""); code != ExitUsage {
+		t.Fatalf("targets add missing args exit = %d, want 2", code)
 	}
 }

@@ -34,7 +34,12 @@ func initCommandSpec() commandSpec {
 		flags: []FlagDef{
 			{Long: flagTargets, Kind: FlagStringSlice, Usage: "Target skill directory (repeatable, comma-separated)"},
 			{Long: flagTarget, Kind: FlagStringSlice, Usage: "Alias for --targets"},
-			{Long: flagProfile, Short: "p", Kind: FlagStringSlice, Usage: "Attach a named profile and link its skills (repeatable)"},
+			{
+				Long:  flagProfile,
+				Short: "p",
+				Kind:  FlagStringSlice,
+				Usage: "Attach a named profile and link its skills (repeatable)",
+			},
 			{Long: flagIgnore, Kind: FlagString, Usage: "Project ignoreMode override (exclude, gitignore, none)"},
 			{Long: flagDir, Kind: FlagString, Usage: "Initialize ars.json in this exact directory"},
 			{Long: flagForce, Short: "f", Kind: FlagBool, Usage: "Overwrite an existing ars.json"},
@@ -59,7 +64,13 @@ func runInit(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	res, err := executeInitWithLock(ctx, env, parsed, homeDir, workDir)
+	res, err := executeInitWithLock(
+		ctx,
+		env,
+		parsed,
+		homeDir,
+		workDir,
+	)
 	if err != nil {
 		if errors.Is(err, project.ErrManifestExists) {
 			return emitInitManifestExists(env, err)
@@ -70,9 +81,7 @@ func runInit(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 
 	emitVerboseSymlinkActions(env, res.Actions)
 
-	if env.global.Verbose && res.ExcludeSkippedNoGit {
-		_, _ = fmt.Fprintln(env.stderr, "verbose: outside a Git repository; skipping git info/exclude hygiene")
-	}
+	emitVerboseExcludeSkippedNoGit(env, res.ExcludeSkippedNoGit)
 
 	return writeInitOutput(env, res)
 }
@@ -323,7 +332,12 @@ func writeInitHumanSummary(env *runEnv, res project.InitResult, warnings []strin
 		prefix = dryRunPrefix
 	}
 
-	if _, err := fmt.Fprintf(env.stdout, "%sInitialized %s\n", prefix, res.ManifestPath); err != nil {
+	if _, err := fmt.Fprintf(
+		env.stdout,
+		"%sInitialized %s\n",
+		prefix,
+		res.ManifestPath,
+	); err != nil {
 		return fmt.Errorf("write init output: %w", err)
 	}
 

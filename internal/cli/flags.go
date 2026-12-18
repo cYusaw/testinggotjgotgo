@@ -97,6 +97,13 @@ func ResolveGlobalOptions(parsed *ParsedFlags) (GlobalOptions, error) {
 		}
 	}
 
+	if cwd, ok := parsed.Strings["cwd"]; ok && strings.TrimSpace(cwd) == "" {
+		return GlobalOptions{}, &UsageError{
+			Message: "--cwd (-C) cannot be empty",
+			Hint:    "Pass a non-empty directory path or omit -C/--cwd.",
+		}
+	}
+
 	opts := GlobalOptions{
 		DryRun:  parsed.Bools["dry-run"],
 		JSON:    parsed.Bools["json"],

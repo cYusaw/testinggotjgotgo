@@ -606,3 +606,90 @@ func hasSkillMD(dir string) bool {
 
 	return err == nil && !info.IsDir()
 }
+
+// UnlinkSkillsFromTargets removes managed symlinks for the given skills across
+// every configured target directory. Unmanaged entries and missing target
+// directories are left untouched.
+func UnlinkSkillsFromTargets(
+	projectRoot, homeDir string,
+	targets, skills []string,
+	dryRun bool,
+) ([]SymlinkAction, error) {
+	actions := make([]SymlinkAction, 0)
+	if len(targets) == 0 || len(skills) == 0 {
+		return actions, nil
+	}
+
+	sortedSkills := sortedUniqueStrings(skills)
+	for _, skill := range sortedSkills {
+		if err := naming.ValidateSkillName(skill); err != nil {
+			return nil, fmt.Errorf("%w: invalid skill name %q: %w", fsx.ErrInvalidPath, skill, err)
+		}
+	}
+
+	storeDir := filepath.Join(homeDir, StoreDirName)
+
+	for _, target := range sortedUniqueStrings(targets) {
+		normTarget, targetDir, err := resolveContainedTargetDir(projectRoot, target)
+		if err != nil {
+			return nil, err
+		}
+
+		if _, statErr := os.Lstat(targetDir); errors.Is(statErr, fs.ErrNotExist) {
+			continue
+		} else if statErr != nil {
+			return nil, fmt.Errorf("lstat target directory %s: %w", targetDir, statErr)
+		}
+
+		for _, skill := range sortedSkills {
+			action, ok, err := unlinkSingleSkill(
+				normTarget,
+				targetDir,
+				skill,
+				storeDir,
+				dryRun,
+			)
+			if err != nil {
+				return nil, err
+			}
+
+			if ok {
+				actions = append(actions, action)
+			}
+		}
+	}
+
+	return actions, nil
+}
+
+// unlinkSingleSkill removes a single managed skill symlink if present, leaving
+// unmanaged entries untouched.
+func unlinkSingleSkill(
+	normTarget, targetDir, skill, storeDir string,
+	dryRun bool,
+) (SymlinkAction, bool, error) {
+	linkPath := filepath.Join(targetDir, skill)
+
+	kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
+	if err != nil {
+		return SymlinkAction{}, false, fmt.Errorf("classify %s: %w", linkPath, err)
+	}
+
+	if !isManagedKind(kind) {
+		return SymlinkAction{}, false, nil
+	}
+
+	if !dryRun {
+		if err := fsx.UnlinkOnly(linkPath); err != nil {
+			return SymlinkAction{}, false, fmt.Errorf("unlink %s: %w", linkPath, err)
+		}
+	}
+
+	return SymlinkAction{
+		Kind:     "unlink",
+		Target:   normTarget + "/" + skill,
+		Skill:    skill,
+		LinkPath: linkPath,
+		Detail:   fmt.Sprintf("unlinked %s/%s", normTarget, skill),
+	}, true, nil
+}

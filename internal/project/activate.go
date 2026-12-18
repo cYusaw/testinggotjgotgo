@@ -1,0 +1,1008 @@
+// File activate.go implements project-level skill and profile activation
+// (enable and disable), including manifest mutations, source synchronization,
+// target symlink reconciliation, Git hygiene, registry updates, portability
+// notes, and metadata token budget deltas.
+
+package project
+
+import (
+	"ars/internal/budget"
+	"ars/internal/naming"
+	"ars/internal/schema"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ActivateOptions configures Enable and Disable operations.
+type ActivateOptions struct {
+	HomeDir     string
+	ProjectRoot string
+	Skills      []string
+	Profiles    []string
+	DryRun      bool
+	Now         time.Time
+}
+
+// BudgetDelta summarizes the pre- and post-change metadata token usage for a
+// project activation mutation.
+type BudgetDelta struct {
+	BeforeTokens int
+	AfterTokens  int
+	MaxTokens    int
+	Delta        int
+	Percent      int
+	Exceeded     bool
+}
+
+// PortabilityNote records an enabled skill whose provenance has no remote
+// source and therefore cannot be fetched by teammates via "ars sync --fetch".
+type PortabilityNote struct {
+	Skill string
+	Kind  schema.SkillKind
+}
+
+// UnknownItem records a single unknown skill or profile argument along with
+// fuzzy suggestions and a recovery hint.
+type UnknownItem struct {
+	Kind        string
+	Name        string
+	Suggestions []string
+	Hint        string
+}
+
+// ActivateResult reports the full outcome of an Enable or Disable operation.
+type ActivateResult struct {
+	EnabledSkills       []string
+	DisabledSkills      []string
+	AttachedProfiles    []string
+	DetachedProfiles    []string
+	MutedFromAttached   []string
+	UnknownItems        []UnknownItem
+	Actions             []SymlinkAction
+	Conflicts           []SymlinkConflict
+	MissingStore        []string
+	MissingStoreSources map[string]string
+	PortabilityNotes    []PortabilityNote
+	BudgetDelta         BudgetDelta
+	BudgetWarnings      []string
+	WorktreeWarning     string
+	InGit               bool
+	ExcludeSkippedNoGit bool
+}
+
+// InvalidSkillNameError is returned when a skill argument fails naming
+// validation.
+type InvalidSkillNameError struct {
+	Skill string
+	Err   error
+}
+
+// Error implements the error interface.
+func (e *InvalidSkillNameError) Error() string {
+	return fmt.Sprintf("invalid skill name %q: %v", e.Skill, e.Err)
+}
+
+// Unwrap returns the underlying validation error.
+func (e *InvalidSkillNameError) Unwrap() error {
+	return e.Err
+}
+
+// InvalidProfileNameError is returned when a profile argument fails naming
+// validation.
+type InvalidProfileNameError struct {
+	Profile string
+	Err     error
+}
+
+// Error implements the error interface.
+func (e *InvalidProfileNameError) Error() string {
+	return fmt.Sprintf("invalid profile name %q: %v", e.Profile, e.Err)
+}
+
+// Unwrap returns the underlying validation error.
+func (e *InvalidProfileNameError) Unwrap() error {
+	return e.Err
+}
+
+// AllUnknownActivateError is returned when every requested skill and profile
+// argument is unknown and zero items succeeded.
+type AllUnknownActivateError struct {
+	Items []UnknownItem
+}
+
+// Error implements the error interface.
+func (e *AllUnknownActivateError) Error() string {
+	if len(e.Items) == 1 {
+		item := e.Items[0]
+
+		return fmt.Sprintf("unknown %s %q", item.Kind, item.Name)
+	}
+
+	return fmt.Sprintf("all %d specified skills/profiles are unknown", len(e.Items))
+}
+
+// FormatBudgetDelta renders a human-readable metadata token budget delta line
+// such as "Metadata budget: 1,840 → 2,190 / 4,000 tokens (+350, 55%)".
+func FormatBudgetDelta(d BudgetDelta) string {
+	sign := "+"
+	absDelta := d.Delta
+
+	if d.Delta < 0 {
+		sign = "-"
+		absDelta = -d.Delta
+	}
+
+	line := fmt.Sprintf(
+		"Metadata budget: %s → %s / %s tokens (%s%s, %d%%)",
+		formatCommaInt(d.BeforeTokens),
+		formatCommaInt(d.AfterTokens),
+		formatCommaInt(d.MaxTokens),
+		sign,
+		formatCommaInt(absDelta),
+		d.Percent,
+	)
+
+	if d.Exceeded {
+		line += fmt.Sprintf(" [warning: exceeds limit of %s]", formatCommaInt(d.MaxTokens))
+	}
+
+	return line
+}
+
+// ValidateActivateArgs validates skill and profile argument syntax without
+// touching disk or acquiring locks.
+func ValidateActivateArgs(skills, profiles []string) error {
+	for _, s := range skills {
+		if err := naming.ValidateSkillName(s); err != nil {
+			return &InvalidSkillNameError{Skill: s, Err: err}
+		}
+	}
+
+	for _, p := range profiles {
+		if err := naming.ValidateProfileName(p); err != nil {
+			return &InvalidProfileNameError{Profile: p, Err: err}
+		}
+	}
+
+	return nil
+}
+
+// Enable activates skills and/or attaches profiles in an initialized project,
+// updates ars.json sources and profileSnapshots, links active skills into all
+// configured targets, refreshes Git hygiene, and updates projects.json.
+// Callers must hold the library lock when opts.DryRun is false.
+func Enable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) {
+	if err := ValidateActivateArgs(opts.Skills, opts.Profiles); err != nil {
+		return ActivateResult{}, err
+	}
+
+	state, err := loadActivateState(opts)
+	if err != nil {
+		return ActivateResult{}, err
+	}
+
+	validProfiles, unknownProfiles := partitionEnableProfiles(opts.Profiles, state.cfg)
+	attachedSkills := profileSkillUnion(append(slices.Clone(state.manifest.Profiles), validProfiles...), state.manifest, state.cfg)
+	validSkills, unknownSkills := partitionEnableSkills(opts.Skills, state, attachedSkills)
+	unknowns := slices.Concat(unknownProfiles, unknownSkills)
+
+	if len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0 {
+		return ActivateResult{}, &AllUnknownActivateError{Items: unknowns}
+	}
+
+	beforeRes := ResolveActive(state.manifest, state.cfg)
+
+	beforeBudget, err := calcProjectBudget(opts.HomeDir, beforeRes.Active, state.cfg, state.manifest.Sources)
+	if err != nil {
+		return ActivateResult{}, err
+	}
+
+	res := newActivateResult(unknowns)
+	applyEnableMutations(state.manifest, state.cfg, validProfiles, validSkills, &res)
+
+	afterRes := ResolveActive(state.manifest, state.cfg)
+	if err := SyncManifestSources(state.manifest, afterRes.Active, state.lockFile); err != nil {
+		return ActivateResult{}, err
+	}
+
+	afterBudget, err := calcProjectBudget(opts.HomeDir, afterRes.Active, state.cfg, state.manifest.Sources)
+	if err != nil {
+		return ActivateResult{}, err
+	}
+
+	res.BudgetDelta = computeBudgetDelta(beforeBudget, afterBudget)
+	res.BudgetWarnings = afterBudget.Warnings
+	res.PortabilityNotes = collectPortabilityNotes(validSkills, validProfiles, state, afterRes.Active)
+
+	if err := preflightActivateMutation(ctx, activatePreflightReq{
+		opts:         opts,
+		manifest:     state.manifest,
+		cfg:          state.cfg,
+		active:       afterRes.Active,
+		probeSymlink: !opts.DryRun && len(afterRes.Active) > 0,
+	}); err != nil {
+		return ActivateResult{}, err
+	}
+
+	if err := applyEnableDiskOps(ctx, opts, state, afterRes.Active, &res); err != nil {
+		return ActivateResult{}, err
+	}
+
+	return res, nil
+}
+
+// Disable deactivates skills and/or detaches profiles in an initialized
+// project, updates ars.json sources and profileSnapshots, unlinks managed
+// symlinks for deactivated skills without touching unmanaged entries or the
+// library store, refreshes Git hygiene, and updates projects.json.
+// Callers must hold the library lock when opts.DryRun is false.
+func Disable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) {
+	if err := ValidateActivateArgs(opts.Skills, opts.Profiles); err != nil {
+		return ActivateResult{}, err
+	}
+
+	state, err := loadActivateState(opts)
+	if err != nil {
+		return ActivateResult{}, err
+	}
+
+	beforeRes := ResolveActive(state.manifest, state.cfg)
+	validProfiles, unknownProfiles := partitionDisableProfiles(opts.Profiles, state.manifest, state.cfg)
+	validSkills, unknownSkills := partitionDisableSkills(opts.Skills, state, beforeRes.Active)
+	unknowns := slices.Concat(unknownProfiles, unknownSkills)
+
+	if len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0 {
+		return ActivateResult{}, &AllUnknownActivateError{Items: unknowns}
+	}
+
+	beforeBudget, err := calcProjectBudget(opts.HomeDir, beforeRes.Active, state.cfg, state.manifest.Sources)
+	if err != nil {
+		return ActivateResult{}, err
+	}
+
+	res := newActivateResult(unknowns)
+	applyDisableMutations(state.manifest, state.cfg, validProfiles, validSkills, &res)
+
+	afterRes := ResolveActive(state.manifest, state.cfg)
+	if err := SyncManifestSources(state.manifest, afterRes.Active, state.lockFile); err != nil {
+		return ActivateResult{}, err
+	}
+
+	afterBudget, err := calcProjectBudget(opts.HomeDir, afterRes.Active, state.cfg, state.manifest.Sources)
+	if err != nil {
+		return ActivateResult{}, err
+	}
+
+	res.BudgetDelta = computeBudgetDelta(beforeBudget, afterBudget)
+	res.BudgetWarnings = afterBudget.Warnings
+
+	if err := preflightActivateMutation(ctx, activatePreflightReq{
+		opts:         opts,
+		manifest:     state.manifest,
+		cfg:          state.cfg,
+		active:       afterRes.Active,
+		probeSymlink: false,
+	}); err != nil {
+		return ActivateResult{}, err
+	}
+
+	if err := persistActivateManifest(opts, state.manifest); err != nil {
+		return ActivateResult{}, err
+	}
+
+	toUnlink := deactivatedSkills(beforeRes.Active, afterRes.Active, validSkills)
+
+	unlinkActions, err := UnlinkSkillsFromTargets(
+		opts.ProjectRoot,
+		opts.HomeDir,
+		state.manifest.Targets,
+		toUnlink,
+		opts.DryRun,
+	)
+	if err != nil {
+		return ActivateResult{}, err
+	}
+
+	res.Actions = append(res.Actions, unlinkActions...)
+
+	if err := finalizeActivateMutation(ctx, opts, state.manifest, state.cfg, afterRes.Active, &res); err != nil {
+		return ActivateResult{}, err
+	}
+
+	return res, nil
+}
+
+// ListStoreSkills returns the sorted names of valid skill entries currently
+// present in <homeDir>/store (including linked symlinks).
+func ListStoreSkills(homeDir string) ([]string, error) {
+	storeDir := filepath.Join(homeDir, StoreDirName)
+
+	entries, err := os.ReadDir(storeDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []string{}, nil
+		}
+
+		return nil, fmt.Errorf("read store directory: %w", err)
+	}
+
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if naming.ValidateSkillName(e.Name()) == nil {
+			out = append(out, e.Name())
+		}
+	}
+
+	slices.Sort(out)
+
+	return out, nil
+}
+
+// activateState holds the loaded manifest, config, lockfile, and store index
+// for a single Enable or Disable invocation.
+type activateState struct {
+	manifest    *schema.Manifest
+	cfg         *schema.Config
+	lockFile    *schema.LockFile
+	storeSkills map[string]struct{}
+}
+
+// loadActivateState loads ars.json, config.json, lock.json, and store skill names.
+func loadActivateState(opts ActivateOptions) (*activateState, error) {
+	manifestPath := filepath.Join(opts.ProjectRoot, ManifestFilename)
+
+	m, err := schema.LoadManifest(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("load manifest: %w", err)
+	}
+
+	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, "config.json"))
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+
+	lockFile, err := schema.LoadLockFile(filepath.Join(opts.HomeDir, "lock.json"))
+	if err != nil {
+		return nil, fmt.Errorf("load lockfile: %w", err)
+	}
+
+	storeNames, err := ListStoreSkills(opts.HomeDir)
+	if err != nil {
+		return nil, err
+	}
+
+	return &activateState{
+		manifest:    m,
+		cfg:         cfg,
+		lockFile:    lockFile,
+		storeSkills: toStringSet(storeNames),
+	}, nil
+}
+
+// newActivateResult initializes an ActivateResult with non-nil slices and maps.
+func newActivateResult(unknowns []UnknownItem) ActivateResult {
+	if unknowns == nil {
+		unknowns = []UnknownItem{}
+	}
+
+	return ActivateResult{
+		EnabledSkills:       []string{},
+		DisabledSkills:      []string{},
+		AttachedProfiles:    []string{},
+		DetachedProfiles:    []string{},
+		MutedFromAttached:   []string{},
+		UnknownItems:        unknowns,
+		Actions:             []SymlinkAction{},
+		Conflicts:           []SymlinkConflict{},
+		MissingStore:        []string{},
+		MissingStoreSources: map[string]string{},
+		PortabilityNotes:    []PortabilityNote{},
+		BudgetWarnings:      []string{},
+	}
+}
+
+// partitionEnableProfiles splits requested profile names into those defined in
+// cfg.Profiles and those unknown.
+func partitionEnableProfiles(requested []string, cfg *schema.Config) ([]string, []UnknownItem) {
+	var (
+		valid   []string
+		unknown []UnknownItem
+	)
+
+	candidates := profileNamesFromConfig(cfg)
+
+	for _, p := range sortedUniqueStrings(requested) {
+		if cfg != nil && cfg.Profiles != nil {
+			if _, ok := cfg.Profiles[p]; ok {
+				valid = append(valid, p)
+
+				continue
+			}
+		}
+
+		unknown = append(unknown, UnknownItem{
+			Kind:        "profile",
+			Name:        p,
+			Suggestions: naming.Suggest(p, candidates, 3),
+			Hint:        "Run 'ars profile list'",
+		})
+	}
+
+	return valid, unknown
+}
+
+// partitionEnableSkills splits requested skill names into known skills and
+// unknown skills (with fuzzy suggestions).
+func partitionEnableSkills(
+	requested []string,
+	state *activateState,
+	attachedSkills map[string]struct{},
+) ([]string, []UnknownItem) {
+	var (
+		valid   []string
+		unknown []UnknownItem
+	)
+
+	knownSet := collectKnownSkills(state, attachedSkills)
+	candidates := slices.Sorted(maps.Keys(knownSet))
+
+	for _, s := range sortedUniqueStrings(requested) {
+		if _, ok := knownSet[s]; ok {
+			valid = append(valid, s)
+
+			continue
+		}
+
+		unknown = append(unknown, UnknownItem{
+			Kind:        "skill",
+			Name:        s,
+			Suggestions: naming.Suggest(s, candidates, 3),
+			Hint:        "Run 'ars add <source>'",
+		})
+	}
+
+	return valid, unknown
+}
+
+// partitionDisableProfiles splits requested profile names into known profiles
+// (attached, snapshotted, or defined in config) and unknown profiles.
+func partitionDisableProfiles(requested []string, m *schema.Manifest, cfg *schema.Config) ([]string, []UnknownItem) {
+	var (
+		valid   []string
+		unknown []UnknownItem
+	)
+
+	knownSet := toStringSet(m.Profiles)
+	for p := range m.ProfileSnapshots {
+		knownSet[p] = struct{}{}
+	}
+
+	if cfg != nil {
+		for p := range cfg.Profiles {
+			knownSet[p] = struct{}{}
+		}
+	}
+
+	candidates := slices.Sorted(maps.Keys(knownSet))
+
+	for _, p := range sortedUniqueStrings(requested) {
+		if _, ok := knownSet[p]; ok {
+			valid = append(valid, p)
+
+			continue
+		}
+
+		unknown = append(unknown, UnknownItem{
+			Kind:        "profile",
+			Name:        p,
+			Suggestions: naming.Suggest(p, candidates, 3),
+			Hint:        "Run 'ars profile list'",
+		})
+	}
+
+	return valid, unknown
+}
+
+// partitionDisableSkills splits requested skill names into known skills and
+// unknown skills for disable.
+func partitionDisableSkills(
+	requested []string,
+	state *activateState,
+	beforeActive []string,
+) ([]string, []UnknownItem) {
+	var (
+		valid   []string
+		unknown []UnknownItem
+	)
+
+	knownSet := collectKnownSkills(state, toStringSet(beforeActive))
+	candidates := slices.Sorted(maps.Keys(knownSet))
+
+	for _, s := range sortedUniqueStrings(requested) {
+		if _, ok := knownSet[s]; ok {
+			valid = append(valid, s)
+
+			continue
+		}
+
+		unknown = append(unknown, UnknownItem{
+			Kind:        "skill",
+			Name:        s,
+			Suggestions: naming.Suggest(s, candidates, 3),
+			Hint:        "Run 'ars add <source>'",
+		})
+	}
+
+	return valid, unknown
+}
+
+// collectKnownSkills builds the union of store skills, lockfile skills,
+// manifest enabled/disabled skills, and extra contextual skills.
+func collectKnownSkills(state *activateState, extra map[string]struct{}) map[string]struct{} {
+	known := maps.Clone(state.storeSkills)
+	if known == nil {
+		known = make(map[string]struct{})
+	}
+
+	if state.lockFile != nil {
+		for s := range state.lockFile.Skills {
+			known[s] = struct{}{}
+		}
+	}
+
+	for _, s := range state.manifest.Enabled {
+		known[s] = struct{}{}
+	}
+
+	for _, s := range state.manifest.Disabled {
+		known[s] = struct{}{}
+	}
+
+	for s := range extra {
+		known[s] = struct{}{}
+	}
+
+	return known
+}
+
+// profileSkillUnion computes the set of skills provided by the given profiles
+// using local config first and manifest profileSnapshots as fallback.
+func profileSkillUnion(profiles []string, m *schema.Manifest, cfg *schema.Config) map[string]struct{} {
+	out := make(map[string]struct{})
+
+	for _, p := range profiles {
+		skills, found, _ := resolveProfileForProject(p, m, cfg)
+		if !found {
+			continue
+		}
+
+		for _, s := range skills {
+			out[s] = struct{}{}
+		}
+	}
+
+	return out
+}
+
+// applyEnableMutations mutates m for valid profiles and skills according to
+// clean-unmute rules and records attached/enabled/muted items on res.
+func applyEnableMutations(
+	m *schema.Manifest,
+	cfg *schema.Config,
+	validProfiles, validSkills []string,
+	res *ActivateResult,
+) {
+	if m.ProfileSnapshots == nil {
+		m.ProfileSnapshots = make(map[string][]string)
+	}
+
+	disabledSet := toStringSet(m.Disabled)
+	mutedSet := make(map[string]struct{})
+
+	for _, p := range validProfiles {
+		if !slices.Contains(m.Profiles, p) {
+			m.Profiles = append(m.Profiles, p)
+			res.AttachedProfiles = append(res.AttachedProfiles, p)
+			res.Actions = append(res.Actions, SymlinkAction{
+				Kind:   "attach-profile",
+				Target: p,
+				Detail: "attached profile " + p,
+			})
+		}
+
+		members := sortedUniqueStrings(cfg.Profiles[p])
+		m.ProfileSnapshots[p] = members
+
+		for _, s := range members {
+			if _, isMuted := disabledSet[s]; isMuted {
+				mutedSet[s] = struct{}{}
+			}
+		}
+	}
+
+	profileSkills := profileSkillUnion(m.Profiles, m, cfg)
+	validSkillSet := toStringSet(validSkills)
+
+	// Explicitly enabled skills override any persisting mute from an attached profile.
+	for s := range validSkillSet {
+		delete(mutedSet, s)
+	}
+
+	if len(mutedSet) > 0 {
+		res.MutedFromAttached = slices.Sorted(maps.Keys(mutedSet))
+	}
+
+	for _, s := range validSkills {
+		delete(disabledSet, s)
+
+		_, fromProfile := profileSkills[s]
+		if !fromProfile && !slices.Contains(m.Enabled, s) {
+			m.Enabled = append(m.Enabled, s)
+		}
+
+		res.EnabledSkills = append(res.EnabledSkills, s)
+	}
+
+	m.Profiles = sortedUniqueStrings(m.Profiles)
+	m.Enabled = sortedUniqueStrings(m.Enabled)
+	m.Disabled = slices.Sorted(maps.Keys(disabledSet))
+
+	if m.Disabled == nil {
+		m.Disabled = []string{}
+	}
+}
+
+// applyDisableMutations mutates m for valid profiles and skills, pruning
+// orphaned disabled entries and preserving explicit enabled entries.
+func applyDisableMutations(
+	m *schema.Manifest,
+	cfg *schema.Config,
+	validProfiles, validSkills []string,
+	res *ActivateResult,
+) {
+	detachSet := toStringSet(validProfiles)
+	remainingProfiles := make([]string, 0, len(m.Profiles))
+
+	for _, p := range m.Profiles {
+		if _, drop := detachSet[p]; drop {
+			res.DetachedProfiles = append(res.DetachedProfiles, p)
+			res.Actions = append(res.Actions, SymlinkAction{
+				Kind:   "detach-profile",
+				Target: p,
+				Detail: "detached profile " + p,
+			})
+
+			delete(m.ProfileSnapshots, p)
+
+			continue
+		}
+
+		remainingProfiles = append(remainingProfiles, p)
+	}
+
+	m.Profiles = sortedUniqueStrings(remainingProfiles)
+	remainingProfileSkills := profileSkillUnion(m.Profiles, m, cfg)
+
+	// Prune disabled entries no longer provided by any remaining attached profile.
+	disabledSet := make(map[string]struct{})
+
+	for _, s := range m.Disabled {
+		if _, stillProvided := remainingProfileSkills[s]; stillProvided {
+			disabledSet[s] = struct{}{}
+		}
+	}
+
+	enabledSet := toStringSet(m.Enabled)
+	for _, s := range validSkills {
+		delete(enabledSet, s)
+
+		if _, fromProfile := remainingProfileSkills[s]; fromProfile {
+			disabledSet[s] = struct{}{}
+		}
+
+		res.DisabledSkills = append(res.DisabledSkills, s)
+	}
+
+	m.Enabled = slices.Sorted(maps.Keys(enabledSet))
+	if m.Enabled == nil {
+		m.Enabled = []string{}
+	}
+
+	m.Disabled = slices.Sorted(maps.Keys(disabledSet))
+	if m.Disabled == nil {
+		m.Disabled = []string{}
+	}
+}
+
+// deactivatedSkills computes the sorted list of skills that left the active set
+// or were explicitly requested for disable and are no longer active.
+func deactivatedSkills(beforeActive, afterActive, validSkills []string) []string {
+	afterSet := toStringSet(afterActive)
+	unlinkSet := make(map[string]struct{})
+
+	for _, s := range beforeActive {
+		if _, stillActive := afterSet[s]; !stillActive {
+			unlinkSet[s] = struct{}{}
+		}
+	}
+
+	for _, s := range validSkills {
+		if _, stillActive := afterSet[s]; !stillActive {
+			unlinkSet[s] = struct{}{}
+		}
+	}
+
+	if len(unlinkSet) == 0 {
+		return []string{}
+	}
+
+	return slices.Sorted(maps.Keys(unlinkSet))
+}
+
+// collectPortabilityNotes finds enabled skills with non-remote provenance
+// (local, linked, authored) that cannot be fetched by teammates.
+func collectPortabilityNotes(
+	validSkills, validProfiles []string,
+	state *activateState,
+	afterActive []string,
+) []PortabilityNote {
+	if state.lockFile == nil || len(state.lockFile.Skills) == 0 {
+		return []PortabilityNote{}
+	}
+
+	activeSet := toStringSet(afterActive)
+	candidates := toStringSet(validSkills)
+
+	for _, p := range validProfiles {
+		for _, s := range state.cfg.Profiles[p] {
+			candidates[s] = struct{}{}
+		}
+	}
+
+	notes := make([]PortabilityNote, 0)
+
+	for _, s := range slices.Sorted(maps.Keys(candidates)) {
+		if _, isActive := activeSet[s]; !isActive {
+			continue
+		}
+
+		entry, ok := state.lockFile.Skills[s]
+		if !ok {
+			continue
+		}
+
+		if isNonPortableKind(entry.Kind) {
+			notes = append(notes, PortabilityNote{
+				Skill: s,
+				Kind:  entry.Kind,
+			})
+		}
+	}
+
+	return notes
+}
+
+// isNonPortableKind reports whether kind has no remote source for sync --fetch.
+func isNonPortableKind(kind schema.SkillKind) bool {
+	return kind == schema.KindLocal || kind == schema.KindLinked || kind == schema.KindAuthored
+}
+
+// calcProjectBudget computes metadata token budget for the given active skills.
+func calcProjectBudget(
+	homeDir string,
+	active []string,
+	cfg *schema.Config,
+	sources map[string]schema.SourceEntry,
+) (budget.Result, error) {
+	res, err := budget.Calculate(budget.Options{
+		HomeDir: homeDir,
+		Skills:  active,
+		Config:  cfg,
+		Sources: sources,
+	})
+	if err != nil {
+		return budget.Result{}, fmt.Errorf("calculate metadata budget: %w", err)
+	}
+
+	return res, nil
+}
+
+// computeBudgetDelta builds a BudgetDelta from pre- and post-change budgets.
+func computeBudgetDelta(before, after budget.Result) BudgetDelta {
+	pct := 0
+	if after.MaxMetadataTokens > 0 {
+		pct = max(0, int(math.Round((float64(after.TotalMetadataTokens)*100.0)/float64(after.MaxMetadataTokens))))
+	}
+
+	return BudgetDelta{
+		BeforeTokens: before.TotalMetadataTokens,
+		AfterTokens:  after.TotalMetadataTokens,
+		MaxTokens:    after.MaxMetadataTokens,
+		Delta:        after.TotalMetadataTokens - before.TotalMetadataTokens,
+		Percent:      pct,
+		Exceeded:     after.Exceeded,
+	}
+}
+
+// activatePreflightReq bundles inputs for preflightActivateMutation.
+type activatePreflightReq struct {
+	opts         ActivateOptions
+	manifest     *schema.Manifest
+	cfg          *schema.Config
+	active       []string
+	probeSymlink bool
+}
+
+// preflightActivateMutation validates target containment, symlink capability,
+// manifest writability, ignore-file health, and registry readability before
+// mutating disk.
+func preflightActivateMutation(ctx context.Context, req activatePreflightReq) error {
+	if !req.opts.DryRun {
+		manifestPath := filepath.Join(req.opts.ProjectRoot, ManifestFilename)
+		if err := schema.CheckManifestWritable(manifestPath); err != nil {
+			return fmt.Errorf("preflight manifest: %w", err)
+		}
+	}
+
+	if err := preflightTargets(req.opts.ProjectRoot, req.manifest.Targets, req.probeSymlink); err != nil {
+		return err
+	}
+
+	effectiveMode, _ := ResolveIgnoreMode(req.manifest, req.cfg)
+
+	if _, err := RefreshGitHygiene(
+		ctx,
+		req.opts.ProjectRoot,
+		req.manifest.Targets,
+		req.active,
+		effectiveMode,
+		true,
+	); err != nil {
+		return err
+	}
+
+	if err := PreflightRegistry(req.opts.HomeDir); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// persistActivateManifest writes ars.json unless DryRun is active.
+func persistActivateManifest(opts ActivateOptions, m *schema.Manifest) error {
+	if opts.DryRun {
+		return nil
+	}
+
+	manifestPath := filepath.Join(opts.ProjectRoot, ManifestFilename)
+	if err := schema.SaveManifest(manifestPath, opts.HomeDir, m); err != nil {
+		return fmt.Errorf("save manifest: %w", err)
+	}
+
+	return nil
+}
+
+// applyEnableDiskOps persists ars.json, links active skills into targets,
+// refreshes Git hygiene, and updates projects.json.
+func applyEnableDiskOps(
+	ctx context.Context,
+	opts ActivateOptions,
+	state *activateState,
+	active []string,
+	res *ActivateResult,
+) error {
+	if err := persistActivateManifest(opts, state.manifest); err != nil {
+		return err
+	}
+
+	linkRes, err := LinkSkillsToTargets(
+		opts.ProjectRoot,
+		opts.HomeDir,
+		state.manifest.Targets,
+		active,
+		opts.DryRun,
+	)
+	if err != nil {
+		return err
+	}
+
+	res.Actions = append(res.Actions, linkRes.Actions...)
+	res.Conflicts = linkRes.Conflicts
+	res.MissingStore = linkRes.MissingStore
+
+	for _, skill := range linkRes.MissingStore {
+		if entry, ok := state.manifest.Sources[skill]; ok && entry.Source != "" {
+			res.MissingStoreSources[skill] = entry.Source
+		}
+	}
+
+	return finalizeActivateMutation(ctx, opts, state.manifest, state.cfg, active, res)
+}
+
+// finalizeActivateMutation refreshes Git hygiene and updates projects.json.
+func finalizeActivateMutation(
+	ctx context.Context,
+	opts ActivateOptions,
+	m *schema.Manifest,
+	cfg *schema.Config,
+	active []string,
+	res *ActivateResult,
+) error {
+	mode, _ := ResolveIgnoreMode(m, cfg)
+
+	hygiene, err := RefreshGitHygiene(
+		ctx,
+		opts.ProjectRoot,
+		m.Targets,
+		active,
+		mode,
+		opts.DryRun,
+	)
+	if err != nil {
+		return err
+	}
+
+	applyHygieneToActivateResult(hygiene, res)
+
+	if opts.DryRun {
+		return nil
+	}
+
+	return RegisterProject(opts.HomeDir, opts.ProjectRoot, opts.Now)
+}
+
+// applyHygieneToActivateResult copies Git hygiene outputs onto res.
+func applyHygieneToActivateResult(hygiene HygieneResult, res *ActivateResult) {
+	res.Actions = append(res.Actions, hygiene.Actions...)
+	res.WorktreeWarning = hygiene.WorktreeWarning
+	res.InGit = hygiene.InGit
+	res.ExcludeSkippedNoGit = hygiene.ExcludeSkippedNoGit
+}
+
+// profileNamesFromConfig returns the sorted profile names defined in cfg.
+func profileNamesFromConfig(cfg *schema.Config) []string {
+	if cfg == nil || len(cfg.Profiles) == 0 {
+		return []string{}
+	}
+
+	return slices.Sorted(maps.Keys(cfg.Profiles))
+}
+
+// formatCommaInt formats a non-negative integer with thousands separators.
+func formatCommaInt(n int) string {
+	if n < 0 {
+		return "-" + formatCommaInt(-n)
+	}
+
+	raw := strconv.Itoa(n)
+	if len(raw) <= 3 {
+		return raw
+	}
+
+	var b strings.Builder
+
+	rem := len(raw) % 3
+	if rem > 0 {
+		b.WriteString(raw[:rem])
+	}
+
+	for i := rem; i < len(raw); i += 3 {
+		if b.Len() > 0 {
+			b.WriteByte(',')
+		}
+
+		b.WriteString(raw[i : i+3])
+	}
+
+	return b.String()
+}

@@ -151,3 +151,40 @@ func ProjectsUsingProfile(homeDir, profile string) ([]string, error) {
 
 	return out, nil
 }
+
+// ProjectsUsingProfileWithStale returns the sorted canonical roots of existing
+// registered projects whose manifest attaches profile, along with the sorted
+// roots of stale registry entries whose directories no longer exist on disk.
+func ProjectsUsingProfileWithStale(homeDir, profile string) ([]string, []string, error) {
+	projectsPath := filepath.Join(homeDir, ProjectsFilename)
+
+	pf, err := schema.LoadProjectsFile(projectsPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load projects registry: %w", err)
+	}
+
+	roots := slices.Sorted(maps.Keys(pf.Projects))
+	using := make([]string, 0)
+	stale := make([]string, 0)
+
+	for _, root := range roots {
+		if _, statErr := os.Stat(root); errors.Is(statErr, fs.ErrNotExist) {
+			stale = append(stale, root)
+
+			continue
+		}
+
+		manifestPath := filepath.Join(root, ManifestFilename)
+
+		m, loadErr := schema.LoadManifest(manifestPath)
+		if loadErr != nil {
+			continue
+		}
+
+		if slices.Contains(m.Profiles, profile) {
+			using = append(using, root)
+		}
+	}
+
+	return using, stale, nil
+}

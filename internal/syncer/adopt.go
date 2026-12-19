@@ -224,9 +224,9 @@ func collectUnmanagedTargets(unmanaged []project.UnmanagedSkill) []string {
 	return out
 }
 
-// executeInitWithAdoption runs the combined Git-tracking check, imports all
-// discovered unmanaged skills into the store, removes adopted originals, and
-// runs project.Init in one unified pass.
+// executeInitWithAdoption runs the combined Git-tracking check, pre-validates
+// all discovered unmanaged skill trees, imports them into the store, reversibly
+// moves adopted originals aside, and runs project.Init in one unified pass.
 func executeInitWithAdoption(
 	ctx context.Context,
 	opts InitAdoptOptions,
@@ -238,6 +238,10 @@ func executeInitWithAdoption(
 		return InitAdoptResult{}, err
 	}
 
+	if err := prevalidateUnmanagedSkills(unmanaged); err != nil {
+		return InitAdoptResult{}, err
+	}
+
 	res := InitAdoptResult{
 		Adopted:       true,
 		ImportResults: make([]library.ImportSkillResult, 0, len(unmanaged)),
@@ -246,25 +250,66 @@ func executeInitWithAdoption(
 		Errors:        make([]string, 0),
 	}
 
-	adoptedNames, adoptedPaths, err := importAdoptedSkills(ctx, opts, unmanaged, nowFn, &res)
+	adoptedNames, adoptedPaths, toRemove, err := importAdoptedSkills(ctx, opts, unmanaged, nowFn, &res)
 	if err != nil {
 		return InitAdoptResult{}, err
 	}
+
+	var stashed []stashedAdoptedOriginal
+
+	if !opts.DryRun && len(toRemove) > 0 {
+		stashed, err = stashAdoptedOriginals(toRemove)
+		if err != nil {
+			return InitAdoptResult{}, err
+		}
+	}
+
+	committed := false
+
+	defer func() {
+		if !committed && len(stashed) > 0 {
+			restoreAdoptedOriginals(stashed)
+		}
+	}()
 
 	initRes, err := runLockedProjectInit(ctx, opts, adoptedNames, nowFn())
 	if err != nil {
 		return InitAdoptResult{}, err
 	}
 
+	committed = true
+
+	cleanupAdoptedOriginals(stashed)
+
 	if opts.DryRun && len(adoptedPaths) > 0 {
 		initRes.Conflicts = filterDryRunAdoptedConflicts(initRes.Conflicts, adoptedPaths)
-		initRes.UnmanagedCount = 0
-		initRes.UnmanagedTargets = make([]string, 0)
+		initRes.UnmanagedCount = max(0, initRes.UnmanagedCount-len(adoptedPaths))
+
+		if initRes.UnmanagedCount == 0 {
+			initRes.UnmanagedTargets = make([]string, 0)
+		}
 	}
 
 	res.Init = initRes
 
 	return res, nil
+}
+
+// prevalidateUnmanagedSkills validates every discovered unmanaged skill tree
+// before any store writes or original deletions occur.
+func prevalidateUnmanagedSkills(unmanaged []project.UnmanagedSkill) error {
+	for _, u := range unmanaged {
+		realDir, err := filepath.EvalSymlinks(u.AbsPath)
+		if err != nil {
+			return fmt.Errorf("resolve unmanaged skill %q: %w", u.AbsPath, err)
+		}
+
+		if err := fsx.ValidateSkillTree(realDir); err != nil {
+			return fmt.Errorf("validate unmanaged skill %q: %w", u.Name, err)
+		}
+	}
+
+	return nil
 }
 
 // adoptDedupKey groups identical unmanaged skill copies discovered across
@@ -275,17 +320,20 @@ type adoptDedupKey struct {
 }
 
 // importAdoptedSkills imports all discovered unmanaged skills into the store,
-// deduplicating identical (name, contentHash) copies across targets.
+// deduplicating identical (name, contentHash) copies across targets and
+// returning the originals to remove once the full batch succeeds.
 func importAdoptedSkills(
 	ctx context.Context,
 	opts InitAdoptOptions,
 	unmanaged []project.UnmanagedSkill,
 	nowFn func() time.Time,
 	res *InitAdoptResult,
-) ([]string, map[string]struct{}, error) {
+) ([]string, map[string]struct{}, []project.UnmanagedSkill, error) {
 	adoptedNames := make([]string, 0, len(unmanaged))
 	adoptedPaths := make(map[string]struct{}, len(unmanaged))
+	toRemove := make([]project.UnmanagedSkill, 0, len(unmanaged))
 	seenInBatch := make(map[adoptDedupKey]string, len(unmanaged))
+	dryRunNames := make(map[string]string, len(unmanaged))
 
 	for _, u := range unmanaged {
 		hash := hashUnmanagedSkillBestEffort(u.AbsPath)
@@ -294,6 +342,7 @@ func importAdoptedSkills(
 		if existingName, dup := seenInBatch[key]; hash != "" && dup {
 			adoptedNames = append(adoptedNames, existingName)
 			adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
+			toRemove = append(toRemove, u)
 			res.ImportResults = append(res.ImportResults, library.ImportSkillResult{
 				Skill:       existingName,
 				SourceDir:   u.AbsPath,
@@ -303,12 +352,10 @@ func importAdoptedSkills(
 				ContentHash: hash,
 			})
 
-			if !opts.DryRun {
-				if err := removeAdoptedOriginal(u); err != nil {
-					return nil, nil, err
-				}
-			}
+			continue
+		}
 
+		if opts.DryRun && handleDryRunIntraBatchConflict(opts, u, hash, dryRunNames, &adoptedNames, adoptedPaths, res) {
 			continue
 		}
 
@@ -325,7 +372,7 @@ func importAdoptedSkills(
 			ResolveConflict:   opts.ResolveConflict,
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
 		res.ImportResults = append(res.ImportResults, impRes.Skills...)
@@ -341,20 +388,112 @@ func importAdoptedSkills(
 
 			if hash != "" {
 				seenInBatch[key] = s.Skill
+				dryRunNames[s.Skill] = hash
 			}
 
 			adoptedNames = append(adoptedNames, s.Skill)
 			adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
-
-			if !opts.DryRun {
-				if err := removeAdoptedOriginal(u); err != nil {
-					return nil, nil, err
-				}
-			}
+			toRemove = append(toRemove, u)
 		}
 	}
 
-	return adoptedNames, adoptedPaths, nil
+	return adoptedNames, adoptedPaths, toRemove, nil
+}
+
+// handleDryRunIntraBatchConflict simulates store-name collision handling during
+// --dry-run when an earlier skill in the same adoption batch claimed u.Name
+// with different content.
+func handleDryRunIntraBatchConflict(
+	opts InitAdoptOptions,
+	u project.UnmanagedSkill,
+	hash string,
+	dryRunNames map[string]string,
+	adoptedNames *[]string,
+	adoptedPaths map[string]struct{},
+	res *InitAdoptResult,
+) bool {
+	prevHash, occupied := dryRunNames[u.Name]
+	if !occupied || prevHash == hash {
+		return false
+	}
+
+	mode := opts.OnConflict
+	if mode == library.ConflictModeUnset {
+		mode = library.ConflictSkip
+	}
+
+	switch mode {
+	case library.ConflictSkip, library.ConflictModeUnset:
+		res.SkippedCount++
+		res.ImportResults = append(res.ImportResults, library.ImportSkillResult{
+			Skill:       u.Name,
+			SourceDir:   u.AbsPath,
+			Target:      u.Target,
+			Kind:        schema.KindLocal,
+			Status:      library.ImportStatusSkipped,
+			ContentHash: hash,
+		})
+		res.Warnings = append(
+			res.Warnings,
+			fmt.Sprintf("Skipped %q (already exists in store; use --on-conflict rename|replace)", u.Name),
+		)
+
+		return true
+
+	case library.ConflictRename:
+		renamed := nextDryRunRename(u.Name, dryRunNames)
+		dryRunNames[renamed] = hash
+		*adoptedNames = append(*adoptedNames, renamed)
+		adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
+		res.ImportResults = append(res.ImportResults, library.ImportSkillResult{
+			Skill:        renamed,
+			OriginalName: u.Name,
+			SourceDir:    u.AbsPath,
+			Target:       u.Target,
+			Kind:         schema.KindLocal,
+			Status:       library.ImportStatusRenamed,
+			ContentHash:  hash,
+		})
+		res.ImportActions = append(res.ImportActions, library.Action{
+			Kind:   "import-rename",
+			Target: renamed,
+			Detail: fmt.Sprintf("imported %q as %q from %s", u.Name, renamed, u.AbsPath),
+		})
+
+		return true
+
+	case library.ConflictReplace:
+		dryRunNames[u.Name] = hash
+		*adoptedNames = append(*adoptedNames, u.Name)
+		adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
+		res.ImportResults = append(res.ImportResults, library.ImportSkillResult{
+			Skill:       u.Name,
+			SourceDir:   u.AbsPath,
+			Target:      u.Target,
+			Kind:        schema.KindLocal,
+			Status:      library.ImportStatusReplaced,
+			ContentHash: hash,
+		})
+		res.ImportActions = append(res.ImportActions, library.Action{
+			Kind:   "import-replace",
+			Target: u.Name,
+			Detail: fmt.Sprintf("replaced store skill %q from %s", u.Name, u.AbsPath),
+		})
+
+		return true
+	}
+
+	return false
+}
+
+// nextDryRunRename picks the first free <base>-N suffix not in used.
+func nextDryRunRename(base string, used map[string]string) string {
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if _, taken := used[cand]; !taken {
+			return cand
+		}
+	}
 }
 
 // hashUnmanagedSkillBestEffort returns the content hash of absPath, or empty
@@ -425,22 +564,87 @@ func confirmAdoptGitTracked(
 	return opts.ConfirmGitTracked(tracked)
 }
 
-// removeAdoptedOriginal removes the original unmanaged directory or unlinks an
-// unmanaged symlink without deleting through a symlink.
-func removeAdoptedOriginal(u project.UnmanagedSkill) error {
-	if u.EntryKind == fsx.EntryUnmanagedSymlink {
-		if err := fsx.UnlinkOnly(u.AbsPath); err != nil {
-			return fmt.Errorf("unlink adopted symlink %q: %w", u.AbsPath, err)
+// stashedAdoptedOriginal records a moved-aside unmanaged directory or unlinked
+// symlink so it can be restored if project.Init fails after adoption.
+type stashedAdoptedOriginal struct {
+	origPath   string
+	backupPath string
+	isLink     bool
+	linkTarget string
+}
+
+// stashAdoptedOriginals reversibly moves adopted directories aside on the same
+// filesystem (or records and unlinks unmanaged symlinks) before project.Init.
+func stashAdoptedOriginals(items []project.UnmanagedSkill) ([]stashedAdoptedOriginal, error) {
+	stashed := make([]stashedAdoptedOriginal, 0, len(items))
+
+	for _, u := range items {
+		entry, err := stashSingleAdoptedOriginal(u)
+		if err != nil {
+			restoreAdoptedOriginals(stashed)
+
+			return nil, err
 		}
 
-		return nil
+		stashed = append(stashed, entry)
 	}
 
-	if err := os.RemoveAll(u.AbsPath); err != nil {
-		return fmt.Errorf("remove adopted skill directory %q: %w", u.AbsPath, err)
+	return stashed, nil
+}
+
+// stashSingleAdoptedOriginal reversibly stashes one unmanaged skill entry.
+func stashSingleAdoptedOriginal(u project.UnmanagedSkill) (stashedAdoptedOriginal, error) {
+	if u.EntryKind == fsx.EntryUnmanagedSymlink {
+		target, err := os.Readlink(u.AbsPath)
+		if err != nil {
+			return stashedAdoptedOriginal{}, fmt.Errorf("read adopted symlink %q: %w", u.AbsPath, err)
+		}
+
+		if err := fsx.UnlinkOnly(u.AbsPath); err != nil {
+			return stashedAdoptedOriginal{}, fmt.Errorf("unlink adopted symlink %q: %w", u.AbsPath, err)
+		}
+
+		return stashedAdoptedOriginal{origPath: u.AbsPath, isLink: true, linkTarget: target}, nil
 	}
 
-	return nil
+	backupDir, err := os.MkdirTemp(filepath.Dir(u.AbsPath), ".ars-adopt-bak-*")
+	if err != nil {
+		return stashedAdoptedOriginal{}, fmt.Errorf("create adopt backup dir for %q: %w", u.AbsPath, err)
+	}
+
+	backupPath := filepath.Join(backupDir, filepath.Base(u.AbsPath))
+	if err := os.Rename(u.AbsPath, backupPath); err != nil {
+		_ = os.RemoveAll(backupDir)
+
+		return stashedAdoptedOriginal{}, fmt.Errorf("move aside adopted skill directory %q: %w", u.AbsPath, err)
+	}
+
+	return stashedAdoptedOriginal{origPath: u.AbsPath, backupPath: backupPath}, nil
+}
+
+// restoreAdoptedOriginals best-effort restores stashed originals on error.
+func restoreAdoptedOriginals(stashed []stashedAdoptedOriginal) {
+	for _, s := range slices.Backward(stashed) {
+		if s.isLink {
+			_ = os.Symlink(s.linkTarget, s.origPath)
+
+			continue
+		}
+
+		_ = os.Rename(s.backupPath, s.origPath)
+		_ = os.RemoveAll(filepath.Dir(s.backupPath))
+	}
+}
+
+// cleanupAdoptedOriginals permanently removes backed-up originals after commit.
+func cleanupAdoptedOriginals(stashed []stashedAdoptedOriginal) {
+	for _, s := range stashed {
+		if s.isLink || s.backupPath == "" {
+			continue
+		}
+
+		_ = os.RemoveAll(filepath.Dir(s.backupPath))
+	}
 }
 
 // runLockedProjectInit acquires ~/.ars/.lock (unless DryRun) and runs

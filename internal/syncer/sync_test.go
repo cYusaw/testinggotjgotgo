@@ -23,6 +23,11 @@ const (
 	testSharedSkill = "shared-skill"
 )
 
+const (
+	testAcmeRepo = "acme/skills"
+	testSyncCore = "core"
+)
+
 func createLocalSkillInStore(t *testing.T, homeDir, name, body string) {
 	t.Helper()
 
@@ -75,22 +80,22 @@ func TestSyncIdempotenceAndPruneAndRefreshSnapshots(t *testing.T) {
 	createLocalSkillInStore(t, homeDir, testSkillAlpha, "Alpha skill")
 	createLocalSkillInStore(t, homeDir, "beta", "Beta skill")
 
-	// Configure local profile "core" with [testSkillAlpha, "beta"].
+	// Configure local profile testSyncCore with [testSkillAlpha, "beta"].
 	cfg := schema.NewConfig()
-	cfg.Profiles = map[string][]string{"core": {testSkillAlpha, "beta"}}
+	cfg.Profiles = map[string][]string{testSyncCore: {testSkillAlpha, "beta"}}
 
 	if err := schema.SaveConfig(library.ConfigFilePath(homeDir), cfg); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
 
-	// Create manifest with stale snapshot for "core" + teammate-only snapshot "team-only",
+	// Create manifest with stale snapshot for testSyncCore + teammate-only snapshot "team-only",
 	// plus a stale managed symlink "orphan" in .agents/skills.
 	m := schema.NewManifest()
 	m.Targets = []string{schema.DefaultTarget}
-	m.Profiles = []string{"core", "team-only"}
+	m.Profiles = []string{testSyncCore, "team-only"}
 	m.ProfileSnapshots = map[string][]string{
-		"core":      {testSkillAlpha},
-		"team-only": {testSkillAlpha},
+		testSyncCore: {testSkillAlpha},
+		"team-only":  {testSkillAlpha},
 	}
 
 	manifestPath := filepath.Join(projDir, project.ManifestFilename)
@@ -139,7 +144,7 @@ func TestSyncIdempotenceAndPruneAndRefreshSnapshots(t *testing.T) {
 	}
 
 	// 3. sync --prune --refresh-snapshots removes orphan symlink, preserves unmanaged dir,
-	// updates "core" snapshot, and preserves teammate-only snapshot "team-only".
+	// updates testSyncCore snapshot, and preserves teammate-only snapshot "team-only".
 	res3, err := syncer.Sync(t.Context(), syncer.SyncOptions{
 		HomeDir:          homeDir,
 		ProjectRoot:      projDir,
@@ -173,8 +178,8 @@ func assertPruneAndSnapshotState(t *testing.T, manifestPath, orphanLink, unmanag
 		t.Fatalf("reload manifest: %v", err)
 	}
 
-	if !slices.Equal(updated.ProfileSnapshots["core"], []string{testSkillAlpha, "beta"}) {
-		t.Fatalf("expected refreshed core snapshot, got %v", updated.ProfileSnapshots["core"])
+	if !slices.Equal(updated.ProfileSnapshots[testSyncCore], []string{testSkillAlpha, "beta"}) {
+		t.Fatalf("expected refreshed core snapshot, got %v", updated.ProfileSnapshots[testSyncCore])
 	}
 
 	if !slices.Equal(updated.ProfileSnapshots["team-only"], []string{testSkillAlpha}) {
@@ -193,7 +198,7 @@ func TestSyncFetchAndPreflightZeroMutationOrdering(t *testing.T) {
 	m.Enabled = []string{"custom-name", "manual-only"}
 	m.Sources = map[string]schema.SourceEntry{
 		"custom-name": {
-			Source:  "acme/skills",
+			Source:  testAcmeRepo,
 			Subpath: "orig-skill",
 			Ref:     "v1.0.0",
 		},
@@ -409,5 +414,318 @@ func TestSyncFetchRejectsDisallowedManifestTransport(t *testing.T) {
 	})
 	if !errors.Is(err, gitx.ErrInvalidSource) && !errors.Is(err, schema.ErrInvalidSource) {
 		t.Fatalf("expected ErrInvalidSource for http:// manifest source, got %v", err)
+	}
+}
+
+func TestSyncFetchNonTTYSkipsNetwork(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	initSyncProject(t, homeDir, projDir)
+
+	m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+
+	m.Enabled = []string{"net-skill"}
+	m.Sources["net-skill"] = schema.SourceEntry{Source: testAcmeRepo, Ref: "v1"}
+
+	if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+
+	fetchCalled := false
+
+	_, err = syncer.Sync(t.Context(), syncer.SyncOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Fetch:       true,
+		FetchFunc: func(_ context.Context, _, _, _ string) (string, string, error) {
+			fetchCalled = true
+
+			return "v1", "1111111", nil
+		},
+	})
+	if _, ok := errors.AsType[*library.RemoteReviewRequiredError](err); !ok {
+		t.Fatalf("expected RemoteReviewRequiredError, got %v", err)
+	}
+
+	if fetchCalled {
+		t.Fatal("FetchFunc must not be called when non-TTY FR-L9 guard rejects before fetch")
+	}
+}
+
+func TestSyncFetchInteractiveDeclineLeavesZeroMutations(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{testSyncCore: {"net-skill"}}
+
+	if err := schema.SaveConfig(library.ConfigFilePath(homeDir), cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	initSyncProject(t, homeDir, projDir)
+
+	m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+
+	m.Profiles = []string{testSyncCore}
+	m.ProfileSnapshots[testSyncCore] = []string{}
+	m.Sources["net-skill"] = schema.SourceEntry{Source: testAcmeRepo, Ref: "v1"}
+
+	if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+
+	staleLink := filepath.Join(projDir, schema.DefaultTarget, "stale-one")
+	if err := os.MkdirAll(filepath.Dir(staleLink), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.Symlink(library.SkillStorePath(homeDir, "stale-one"), staleLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	declineErr := errors.New("declined by user")
+
+	_, err = syncer.Sync(t.Context(), syncer.SyncOptions{
+		HomeDir:          homeDir,
+		ProjectRoot:      projDir,
+		Fetch:            true,
+		Prune:            true,
+		RefreshSnapshots: true,
+		FetchFunc: func(_ context.Context, _, _, dst string) (string, string, error) {
+			writeSkill(t, filepath.Join(dst, "net-skill"), "net-skill", "Remote")
+
+			return "v1", "1111111", nil
+		},
+		ReviewRemote: func(_ []library.RemoteReviewSummary) error { return declineErr },
+	})
+	if !errors.Is(err, declineErr) {
+		t.Fatalf("expected declineErr, got %v", err)
+	}
+
+	if _, statErr := os.Lstat(staleLink); statErr != nil {
+		t.Fatalf("stale symlink must remain after declined review: %v", statErr)
+	}
+
+	after, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+	if err != nil {
+		t.Fatalf("reload manifest: %v", err)
+	}
+
+	if len(after.ProfileSnapshots[testSyncCore]) != 0 {
+		t.Fatalf("profileSnapshots must remain untouched after declined review, got %v", after.ProfileSnapshots[testSyncCore])
+	}
+}
+
+func TestSyncFetchDryRunPreviewsLinks(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	initSyncProject(t, homeDir, projDir)
+
+	m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+
+	m.Enabled = []string{"dry-fetch"}
+	m.Sources["dry-fetch"] = schema.SourceEntry{Source: testAcmeRepo, Ref: "v1"}
+
+	if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+
+	dryRes, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Fetch:       true,
+		DryRun:      true,
+		FetchFunc: func(_ context.Context, _, _, dst string) (string, string, error) {
+			writeSkill(t, filepath.Join(dst, "dry-fetch"), "dry-fetch", "Remote")
+
+			return "v1", "1111111", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("dry-run fetch failed: %v", err)
+	}
+
+	foundFetch, foundLink := false, false
+
+	for _, a := range dryRes.Actions {
+		if a.Kind == "fetch" && a.Target == "dry-fetch" {
+			foundFetch = true
+		}
+
+		if a.Kind == "link" && strings.HasSuffix(a.Target, "/dry-fetch") {
+			foundLink = true
+		}
+	}
+
+	if !foundFetch || !foundLink {
+		t.Fatalf("expected both fetch and link preview actions, got %+v", dryRes.Actions)
+	}
+}
+
+func TestSyncRefreshSnapshotsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{testSyncCore: {"snap-skill"}}
+
+	if err := schema.SaveConfig(library.ConfigFilePath(homeDir), cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	createLocalSkillInStore(t, homeDir, "snap-skill", "Body")
+	initSyncProject(t, homeDir, projDir)
+
+	m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+
+	m.Profiles = []string{testSyncCore}
+	m.ProfileSnapshots[testSyncCore] = []string{}
+
+	if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+
+	if _, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+		HomeDir:          homeDir,
+		ProjectRoot:      projDir,
+		RefreshSnapshots: true,
+	}); err != nil {
+		t.Fatalf("first refresh-snapshots failed: %v", err)
+	}
+
+	second, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+		HomeDir:          homeDir,
+		ProjectRoot:      projDir,
+		RefreshSnapshots: true,
+	})
+	if err != nil {
+		t.Fatalf("second refresh-snapshots failed: %v", err)
+	}
+
+	if len(second.Actions) != 0 {
+		t.Fatalf("expected idempotent second --refresh-snapshots with 0 actions, got %+v", second.Actions)
+	}
+}
+
+func TestSyncFetchSubpathEscapeAndRootSubpathOriginalName(t *testing.T) {
+	t.Parallel()
+
+	t.Run("symlinked subpath escape returns fsx.ErrPathEscape", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		outsideDir := t.TempDir()
+		writeSkill(t, outsideDir, "esc-skill", "Outside")
+		initSyncProject(t, homeDir, projDir)
+
+		m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+
+		m.Enabled = []string{"esc-skill"}
+		m.Sources["esc-skill"] = schema.SourceEntry{Source: testAcmeRepo, Subpath: "link-out", Ref: "v1"}
+
+		if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+			t.Fatalf("save manifest: %v", err)
+		}
+
+		_, err = syncer.Sync(t.Context(), syncer.SyncOptions{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			Fetch:       true,
+			Yes:         true,
+			FetchFunc: func(_ context.Context, _, _, dst string) (string, string, error) {
+				if err := os.MkdirAll(dst, 0o750); err != nil {
+					return "", "", err
+				}
+
+				if err := os.Symlink(outsideDir, filepath.Join(dst, "link-out")); err != nil {
+					return "", "", err
+				}
+
+				return "v1", "1111111", nil
+			},
+		})
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("expected fsx.ErrPathEscape, got %v", err)
+		}
+	})
+
+	t.Run("root subpath dot does not leak repo-0 as originalName", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		initSyncProject(t, homeDir, projDir)
+
+		m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+
+		m.Enabled = []string{"root-skill"}
+		m.Sources["root-skill"] = schema.SourceEntry{Source: "acme/root-skill", Ref: "v1"}
+
+		if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+			t.Fatalf("save manifest: %v", err)
+		}
+
+		if _, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			Fetch:       true,
+			Yes:         true,
+			FetchFunc: func(_ context.Context, _, _, dst string) (string, string, error) {
+				writeSkill(t, dst, "root-skill", "Root skill")
+
+				return "v1", "2222222", nil
+			},
+		}); err != nil {
+			t.Fatalf("sync root subpath failed: %v", err)
+		}
+
+		lf, err := schema.LoadLockFile(library.LockFilePath(homeDir))
+		if err != nil {
+			t.Fatalf("load lockfile: %v", err)
+		}
+
+		if lf.Skills["root-skill"].OriginalName == "repo-0" {
+			t.Fatalf("originalName must not leak staging dir name repo-0: %+v", lf.Skills["root-skill"])
+		}
+	})
+}
+
+func initSyncProject(t *testing.T, homeDir, projDir string) {
+	t.Helper()
+
+	if _, err := project.Init(t.Context(), project.InitOptions{
+		HomeDir: homeDir,
+		WorkDir: projDir,
+		DirFlag: projDir,
+	}); err != nil {
+		t.Fatalf("init sync project: %v", err)
 	}
 }

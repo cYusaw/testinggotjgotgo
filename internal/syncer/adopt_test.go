@@ -15,6 +15,11 @@ import (
 	"github.com/not-lucky/ars/internal/syncer"
 )
 
+const (
+	testCodexTarget = ".codex/skills"
+	testProfileCore = "core"
+)
+
 func writeSkill(t *testing.T, dir, name, body string) {
 	t.Helper()
 
@@ -118,7 +123,7 @@ func TestInitWithAdoptYesOnUninitializedGitRepo(t *testing.T) {
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		DirFlag: projDir,
-		Targets: []string{schema.DefaultTarget, ".codex/skills"},
+		Targets: []string{schema.DefaultTarget, testCodexTarget},
 		Adopt:   true,
 		Yes:     true,
 		Now:     func() time.Time { return time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC) },
@@ -140,7 +145,7 @@ func TestInitWithAdoptYesOnUninitializedGitRepo(t *testing.T) {
 		t.Fatalf("expected empty sourcePath on adopt, got %q", lf.Skills["alpha"].SourcePath)
 	}
 
-	for _, target := range []string{schema.DefaultTarget, ".codex/skills"} {
+	for _, target := range []string{schema.DefaultTarget, testCodexTarget} {
 		linkPath := filepath.Join(projDir, target, "alpha")
 
 		kind, _, classErr := fsx.ClassifyTargetEntry(linkPath, library.StoreDir(homeDir))
@@ -254,13 +259,13 @@ func TestInitWithAdoptMultiTargetRenameDeduplicatesIdenticalCopies(t *testing.T)
 
 	// Place identical v2 copies of alpha in two configured targets.
 	writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "alpha"), "alpha", "Project v2")
-	writeSkill(t, filepath.Join(projDir, ".codex/skills", "alpha"), "alpha", "Project v2")
+	writeSkill(t, filepath.Join(projDir, testCodexTarget, "alpha"), "alpha", "Project v2")
 
 	res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
 		HomeDir:    homeDir,
 		WorkDir:    projDir,
 		DirFlag:    projDir,
-		Targets:    []string{schema.DefaultTarget, ".codex/skills"},
+		Targets:    []string{schema.DefaultTarget, testCodexTarget},
 		Adopt:      true,
 		OnConflict: library.ConflictRename,
 		Yes:        true,
@@ -285,4 +290,95 @@ func TestInitWithAdoptMultiTargetRenameDeduplicatesIdenticalCopies(t *testing.T)
 	if _, dup := lf.Skills["alpha-3"]; dup {
 		t.Fatal("expected identical copies across targets to deduplicate to alpha-2 without creating alpha-3")
 	}
+}
+
+func TestInitWithAdoptValidationAndDryRunBatchConflicts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("invalid ignoreMode rejected before store mutation", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "a-skill"), "a-skill", "Body")
+
+		_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+			HomeDir:    homeDir,
+			WorkDir:    projDir,
+			DirFlag:    projDir,
+			IgnoreMode: "bogus",
+			Adopt:      true,
+			Yes:        true,
+		})
+		if err == nil {
+			t.Fatal("expected error for invalid ignoreMode")
+		}
+
+		if _, statErr := os.Lstat(library.SkillStorePath(homeDir, "a-skill")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatal("store must remain untouched on invalid ignoreMode")
+		}
+	})
+
+	t.Run("dry-run detects conflicting copies across targets", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "conflict-skill"), "conflict-skill", "Version A")
+		writeSkill(t, filepath.Join(projDir, testCodexTarget, "conflict-skill"), "conflict-skill", "Version B")
+
+		res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+			HomeDir: homeDir,
+			WorkDir: projDir,
+			DirFlag: projDir,
+			Targets: []string{schema.DefaultTarget, testCodexTarget},
+			Adopt:   true,
+			DryRun:  true,
+			Yes:     true,
+		})
+		if err != nil {
+			t.Fatalf("dry-run InitWithAdopt failed: %v", err)
+		}
+
+		if res.SkippedCount != 1 {
+			t.Fatalf("expected 1 skipped intra-batch conflict in dry-run, got %+v", res)
+		}
+	})
+
+	t.Run("profile-provided adopted skill excluded from manifest.Enabled", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+
+		cfg := schema.NewConfig()
+		cfg.Profiles = map[string][]string{testProfileCore: {"prof-skill"}}
+
+		if err := schema.SaveConfig(library.ConfigFilePath(homeDir), cfg); err != nil {
+			t.Fatalf("save config: %v", err)
+		}
+
+		writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "prof-skill"), "prof-skill", "From target")
+
+		_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+			HomeDir:  homeDir,
+			WorkDir:  projDir,
+			DirFlag:  projDir,
+			Profiles: []string{testProfileCore},
+			Adopt:    true,
+			Yes:      true,
+		})
+		if err != nil {
+			t.Fatalf("InitWithAdopt with profile failed: %v", err)
+		}
+
+		m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+
+		if len(m.Enabled) != 0 {
+			t.Fatalf("expected profile-provided skill excluded from m.Enabled, got %v", m.Enabled)
+		}
+	})
 }

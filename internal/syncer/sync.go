@@ -279,6 +279,10 @@ func loadSyncTargets(opts SyncOptions) ([]syncProjectTarget, []ProjectSyncResult
 
 		m, loadErr := schema.LoadManifest(manifestPath)
 		if loadErr != nil {
+			if errors.Is(loadErr, schema.ErrUnsupportedSchemaVersion) {
+				return nil, nil, false, loadErr
+			}
+
 			warn := fmt.Sprintf(
 				"Skipping registered project %s (%v) — run 'ars doctor --fix' to clean stale entries",
 				root,
@@ -324,7 +328,7 @@ func preflightSyncFetches(
 		return nil, nil, conflictProjects, nil
 	}
 
-	desired, err := collectDesiredFetches(opts.HomeDir, targets, cfg, lf, conflictProjects, res)
+	desired, err := collectDesiredFetches(opts.HomeDir, targets, cfg, conflictProjects, res)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -333,18 +337,18 @@ func preflightSyncFetches(
 		return nil, nil, conflictProjects, nil
 	}
 
+	if !opts.DryRun && !opts.Yes && opts.ReviewRemote == nil {
+		return nil, nil, nil, &library.RemoteReviewRequiredError{
+			Hint: buildSyncRerunHint(opts),
+		}
+	}
+
 	staged, reviews, cleanup, err := fetchAndStageSkills(ctx, opts, desired, lf, fetchFn)
 	if err != nil {
 		return nil, cleanup, nil, err
 	}
 
 	if !opts.DryRun && !opts.Yes {
-		if opts.ReviewRemote == nil {
-			return nil, cleanup, nil, &library.RemoteReviewRequiredError{
-				Hint: buildSyncRerunHint(opts),
-			}
-		}
-
 		if err := opts.ReviewRemote(reviews); err != nil {
 			return nil, cleanup, nil, err
 		}
@@ -360,7 +364,6 @@ func collectDesiredFetches(
 	homeDir string,
 	targets []syncProjectTarget,
 	cfg *schema.Config,
-	lf *schema.LockFile,
 	conflictProjects map[string]bool,
 	res *SyncResult,
 ) ([]desiredFetch, error) {
@@ -376,7 +379,7 @@ func collectDesiredFetches(
 
 		resolved := project.ResolveActive(t.manifest, cfg)
 		for _, skillName := range resolved.Active {
-			if isSkillInstalledInStore(homeDir, skillName, lf) {
+			if isSkillInstalledInStore(homeDir, skillName) {
 				continue
 			}
 
@@ -449,9 +452,7 @@ func collectDesiredFetches(
 
 // isSkillInstalledInStore reports whether skillName is present on disk under
 // ~/.ars/store/.
-func isSkillInstalledInStore(homeDir, skillName string, lf *schema.LockFile) bool {
-	_ = lf
-
+func isSkillInstalledInStore(homeDir, skillName string) bool {
 	_, err := os.Lstat(library.SkillStorePath(homeDir, skillName))
 
 	return err == nil
@@ -474,7 +475,7 @@ func validateAndParseManifestSource(skillName string, entry schema.SourceEntry) 
 		}
 	}
 
-	if strings.HasPrefix(entry.Subpath, "-") || strings.Contains(entry.Subpath, "..") {
+	if strings.HasPrefix(entry.Subpath, "-") || hasDotDotSegment(entry.Subpath) {
 		return gitx.ParsedSource{}, &gitx.SourceError{
 			Message: fmt.Sprintf("invalid subpath %q for skill %q", entry.Subpath, skillName),
 			Err:     gitx.ErrInvalidSource,
@@ -494,6 +495,12 @@ func validateAndParseManifestSource(skillName string, entry schema.SourceEntry) 
 	}
 
 	return parsed, nil
+}
+
+// hasDotDotSegment reports whether a slash-separated path contains a ".."
+// segment (allowing literal ".." inside segment names such as "v1..v2").
+func hasDotDotSegment(subpath string) bool {
+	return slices.Contains(strings.Split(strings.ReplaceAll(subpath, "\\", "/"), "/"), "..")
 }
 
 // sameDesiredSource compares two manifest source definitions for compatibility.
@@ -519,8 +526,8 @@ func formatSourceDesc(repoURL, subpath, ref string) string {
 
 // repoFetchKey deduplicates remote Git fetches within a single sync run.
 type repoFetchKey struct {
-	repoURL string
-	ref     string
+	canonicalURL string
+	ref          string
 }
 
 // fetchedRepo stores the checkout location and resolved Git metadata.
@@ -551,7 +558,7 @@ func fetchAndStageSkills(
 	reviewOrder := make([]repoFetchKey, 0)
 
 	for i, d := range desired {
-		key := repoFetchKey{repoURL: d.repoURL, ref: d.ref}
+		key := repoFetchKey{canonicalURL: d.canonicalURL, ref: d.ref}
 
 		fr, ok := repos[key]
 		if !ok {
@@ -748,7 +755,12 @@ func locateSubpathSkillDir(checkoutDir string, d desiredFetch) (string, string, 
 		return "", "", fmt.Errorf("skill %q not found at subpath %q in %s", d.skill, d.subpath, d.canonicalURL)
 	}
 
-	return resolvedCand, filepath.Base(candDir), nil
+	origName := filepath.Base(candDir)
+	if cleanSub == "." {
+		origName = ""
+	}
+
+	return resolvedCand, origName, nil
 }
 
 // inspectFetchedSkill collects file count, total bytes, executable file paths,
@@ -871,12 +883,49 @@ func commitSync(
 		return SyncResult{}, fmt.Errorf("reload lockfile: %w", err)
 	}
 
-	fetchedSet, err := commitStagedFetches(opts, staged, lf, &res, now)
+	fetchedSet, err := commitStagedFetches(ctx, opts, staged, lf, &res, now)
 	if err != nil {
 		return SyncResult{}, err
 	}
 
+	if err := reconcileAllSyncProjects(ctx, opts, doPrune, targets, cfg, lf, fetchedSet, conflictProjects, now, &res); err != nil {
+		return SyncResult{}, err
+	}
+
+	if lock != nil {
+		if err := lock.Unlock(); err != nil {
+			return SyncResult{}, fmt.Errorf("unlock library: %w", err)
+		}
+
+		lock = nil
+	}
+
+	slices.SortFunc(res.Projects, func(a, b ProjectSyncResult) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+
+	return res, nil
+}
+
+// reconcileAllSyncProjects reconciles each target project in order, isolating
+// per-project runtime errors under --all-projects.
+func reconcileAllSyncProjects(
+	ctx context.Context,
+	opts SyncOptions,
+	doPrune bool,
+	targets []syncProjectTarget,
+	cfg *schema.Config,
+	lf *schema.LockFile,
+	fetchedSet map[string]bool,
+	conflictProjects map[string]bool,
+	now time.Time,
+	res *SyncResult,
+) error {
 	for _, t := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		projRes, err := reconcileSyncProject(
 			ctx,
 			opts,
@@ -890,7 +939,7 @@ func commitSync(
 		)
 		if err != nil {
 			if !opts.AllProjects {
-				return SyncResult{}, err
+				return err
 			}
 
 			errMsg := fmt.Sprintf("%s: %v", t.root, err)
@@ -918,20 +967,13 @@ func commitSync(
 		}
 	}
 
-	if lock != nil {
-		if err := lock.Unlock(); err != nil {
-			return SyncResult{}, fmt.Errorf("unlock library: %w", err)
-		}
-
-		lock = nil
-	}
-
-	return res, nil
+	return nil
 }
 
 // commitStagedFetches verifies snapshots and installs all staged fetched skills
 // into the store while holding ~/.ars/.lock.
 func commitStagedFetches(
+	ctx context.Context,
 	opts SyncOptions,
 	staged []stagedFetch,
 	lf *schema.LockFile,
@@ -946,6 +988,10 @@ func commitStagedFetches(
 	nowStr := now.UTC().Format(time.RFC3339)
 
 	for _, sf := range staged {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		if opts.DryRun {
 			fetchedSet[sf.desired.skill] = true
 			res.Actions = append(res.Actions, SyncAction{
@@ -1061,7 +1107,7 @@ func reconcileSyncProject(
 
 	pr.Conflicts = append(pr.Conflicts, linkRes.Conflicts...)
 
-	classifyMissingSyncSkills(t.manifest, linkRes.MissingStore, fetchedSet, opts.DryRun, &pr)
+	classifyMissingSyncSkills(opts.HomeDir, t, linkRes.MissingStore, fetchedSet, opts.DryRun, projTag, &pr)
 
 	if err := handleSyncStaleSymlinks(opts, doPrune, t, resolved.Active, projTag, &pr); err != nil {
 		return ProjectSyncResult{}, err
@@ -1107,7 +1153,8 @@ func reconcileSyncProject(
 }
 
 // refreshManifestSnapshots updates profileSnapshots (preserving teammate-only
-// snapshots) and sources in ars.json when --refresh-snapshots is set.
+// snapshots) and sources in ars.json when --refresh-snapshots is set, only
+// writing and recording an action when the manifest actually changes.
 func refreshManifestSnapshots(
 	opts SyncOptions,
 	t syncProjectTarget,
@@ -1116,11 +1163,19 @@ func refreshManifestSnapshots(
 	projTag string,
 	pr *ProjectSyncResult,
 ) error {
+	prevSnapshots := cloneProfileSnapshots(t.manifest.ProfileSnapshots)
+	prevSources := maps.Clone(t.manifest.Sources)
+
 	project.UpdateProfileSnapshots(t.manifest, cfg)
 
 	resolved := project.ResolveActive(t.manifest, cfg)
 	if err := project.SyncManifestSources(t.manifest, resolved.Active, lf); err != nil {
 		return err
+	}
+
+	if profileSnapshotsEqual(prevSnapshots, t.manifest.ProfileSnapshots) &&
+		manifestSourcesEqual(prevSources, t.manifest.Sources) {
+		return nil
 	}
 
 	if !opts.DryRun {
@@ -1139,24 +1194,120 @@ func refreshManifestSnapshots(
 	return nil
 }
 
+// cloneProfileSnapshots returns a deep copy of a manifest's profileSnapshots map.
+func cloneProfileSnapshots(src map[string][]string) map[string][]string {
+	if src == nil {
+		return nil
+	}
+
+	out := make(map[string][]string, len(src))
+	for k, v := range src {
+		out[k] = slices.Clone(v)
+	}
+
+	return out
+}
+
+// manifestSourcesEqual reports whether two manifest sources maps have
+// identical keys and Source/Subpath/Ref fields.
+func manifestSourcesEqual(a, b map[string]schema.SourceEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || av.Source != bv.Source || av.Subpath != bv.Subpath || av.Ref != bv.Ref {
+			return false
+		}
+	}
+
+	return true
+}
+
+// profileSnapshotsEqual reports whether two profileSnapshots maps have identical
+// keys and skill slices.
+func profileSnapshotsEqual(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || !slices.Equal(av, bv) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // classifyMissingSyncSkills separates missing store skills into fetchable vs
-// unfetchable (ignoring skills scheduled for dry-run fetch).
+// unfetchable, and previews planned target symlinks for skills scheduled for
+// dry-run fetch.
 func classifyMissingSyncSkills(
-	m *schema.Manifest,
+	homeDir string,
+	t syncProjectTarget,
 	missing []string,
 	fetchedSet map[string]bool,
 	dryRun bool,
+	projTag string,
 	pr *ProjectSyncResult,
 ) {
+	storeDir := library.StoreDir(homeDir)
+
 	for _, skillName := range missing {
 		if dryRun && fetchedSet[skillName] {
+			appendDryRunFetchedLinks(t, storeDir, skillName, projTag, pr)
+
 			continue
 		}
 
-		if _, hasSource := m.Sources[skillName]; hasSource {
+		if _, hasSource := t.manifest.Sources[skillName]; hasSource {
 			pr.MissingFetchable = append(pr.MissingFetchable, skillName)
 		} else {
 			pr.MissingUnfetchable = append(pr.MissingUnfetchable, skillName)
+		}
+	}
+}
+
+// appendDryRunFetchedLinks previews planned target symlinks (or unmanaged
+// conflicts) for a skill that --fetch --dry-run will install into the store.
+func appendDryRunFetchedLinks(
+	t syncProjectTarget,
+	storeDir, skillName, projTag string,
+	pr *ProjectSyncResult,
+) {
+	for _, target := range t.manifest.Targets {
+		linkPath := filepath.Join(t.root, target, skillName)
+
+		kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
+		if err != nil {
+			continue
+		}
+
+		switch kind {
+		case fsx.EntryMissing:
+			pr.Actions = append(pr.Actions, SyncAction{
+				Kind:    "link",
+				Target:  target + "/" + skillName,
+				Detail:  fmt.Sprintf("link %s into %s", skillName, target),
+				Project: projTag,
+			})
+		case fsx.EntryManaged, fsx.EntryManagedWrongDest, fsx.EntryManagedDangling:
+			pr.Actions = append(pr.Actions, SyncAction{
+				Kind:    "repair-link",
+				Target:  target + "/" + skillName,
+				Detail:  fmt.Sprintf("repair managed symlink for %s in %s", skillName, target),
+				Project: projTag,
+			})
+		case fsx.EntryUnmanagedDir, fsx.EntryUnmanagedFile, fsx.EntryUnmanagedSymlink:
+			pr.Conflicts = append(pr.Conflicts, project.SymlinkConflict{
+				Target:    target,
+				Skill:     skillName,
+				LinkPath:  linkPath,
+				EntryKind: kind,
+			})
 		}
 	}
 }

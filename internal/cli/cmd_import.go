@@ -324,6 +324,13 @@ func mapImportUsageError(err error) error {
 		return &UsageError{Message: err.Error()}
 	}
 
+	if _, ok := errors.AsType[*library.ImportPathError](err); ok {
+		return &UsageError{
+			Message: err.Error(),
+			Hint:    "Pass an existing skill directory or parent directory of skills.",
+		}
+	}
+
 	return nil
 }
 

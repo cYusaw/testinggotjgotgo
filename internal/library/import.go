@@ -78,6 +78,28 @@ func (e *InvalidConflictModeError) Error() string {
 	return fmt.Sprintf("invalid --on-conflict value %q (must be skip, rename, or replace)", e.Mode)
 }
 
+// ImportPathError is returned when the user-supplied import path does not
+// exist, cannot be followed (broken symlink or loop), or is not a directory.
+type ImportPathError struct {
+	Path   string
+	Detail string
+	Err    error
+}
+
+// Error implements the error interface.
+func (e *ImportPathError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s %q: %v", e.Detail, e.Path, e.Err)
+	}
+
+	return fmt.Sprintf("%s %q", e.Detail, e.Path)
+}
+
+// Unwrap returns the underlying filesystem error, if any.
+func (e *ImportPathError) Unwrap() error {
+	return e.Err
+}
+
 // ImportMoveOutsideTargetError is returned when import --move targets a path
 // outside an initialized project's configured target directories.
 type ImportMoveOutsideTargetError struct {
@@ -190,6 +212,7 @@ type importPlanItem struct {
 	stagedDir    string
 	snapshot     StoreSnapshot
 	isReplace    bool
+	existingKind schema.SkillKind
 }
 
 // moveProjectContext carries validated project metadata when --move is active.
@@ -230,7 +253,7 @@ func Import(ctx context.Context, opts ImportOptions) (ImportResult, error) {
 	}
 
 	if opts.DryRun {
-		return finishImportDryRun(ctx, opts, moveCtx, plan, res)
+		return finishImportDryRun(opts, moveCtx, plan, res)
 	}
 
 	return commitImportPlan(ctx, opts, moveCtx, plan, res, nowFn)
@@ -353,7 +376,7 @@ func resolveImportInputPath(rawPath, cwd string) (string, error) {
 	}
 
 	if _, err := os.Lstat(abs); err != nil {
-		return "", fmt.Errorf("inspect import path %q: %w", rawPath, err)
+		return "", &ImportPathError{Path: rawPath, Detail: "inspect import path", Err: err}
 	}
 
 	return filepath.Clean(abs), nil
@@ -501,11 +524,11 @@ func discoverImportCandidates(
 
 	info, err := os.Stat(absPath)
 	if err != nil {
-		return nil, nil, 0, fmt.Errorf("stat %q: %w", absPath, err)
+		return nil, nil, 0, &ImportPathError{Path: absPath, Detail: "cannot access import path", Err: err}
 	}
 
 	if !info.IsDir() {
-		return nil, nil, 0, fmt.Errorf("import path %q is not a directory", absPath)
+		return nil, nil, 0, &ImportPathError{Path: absPath, Detail: "import path is not a directory"}
 	}
 
 	linkFlags := make(map[string]bool)
@@ -911,6 +934,7 @@ func planSingleImportItem(
 	if dedupName, ok := matchImportDedup(baseName, contentHash, opts.Move, liveByName, liveByHash); ok {
 		item.finalName = dedupName
 		item.status = ImportStatusDeduplicated
+		item.existingKind = lf.Skills[dedupName].Kind
 
 		return item, nil
 	}
@@ -1128,7 +1152,6 @@ func nextAvailableRename(base string, reserved map[string]struct{}) string {
 
 // finishImportDryRun populates planned actions and results without writing to disk.
 func finishImportDryRun(
-	ctx context.Context,
 	opts ImportOptions,
 	moveCtx *moveProjectContext,
 	plan []importPlanItem,
@@ -1137,12 +1160,17 @@ func finishImportDryRun(
 	importedNames := make([]string, 0, len(plan))
 
 	for _, item := range plan {
+		skillKind := schema.KindLocal
+		if item.status == ImportStatusDeduplicated {
+			skillKind = cmp.Or(item.existingKind, schema.KindLocal)
+		}
+
 		res.Skills = append(res.Skills, ImportSkillResult{
 			Skill:        item.finalName,
 			OriginalName: item.originalName,
 			SourceDir:    item.candidate.AbsDir,
 			Target:       item.target,
-			Kind:         schema.KindLocal,
+			Kind:         skillKind,
 			Status:       item.status,
 			ContentHash:  item.contentHash,
 			SourcePath:   item.sourcePath,
@@ -1168,18 +1196,20 @@ func finishImportDryRun(
 				continue
 			}
 
-			res.SymlinkActions = append(res.SymlinkActions, project.SymlinkAction{
-				Kind:     "move-link",
-				Target:   item.target + "/" + item.finalName,
-				Skill:    item.finalName,
-				LinkPath: filepath.Join(moveCtx.projectRoot, item.target, item.finalName),
-				Detail:   fmt.Sprintf("replace %s with managed symlink", item.candidate.AbsDir),
-			})
+			for _, target := range moveCtx.targets {
+				res.SymlinkActions = append(res.SymlinkActions, project.SymlinkAction{
+					Kind:     "link",
+					Target:   target + "/" + item.finalName,
+					Skill:    item.finalName,
+					LinkPath: filepath.Join(moveCtx.projectRoot, target, item.finalName),
+					Detail:   fmt.Sprintf("link %s into %s", item.finalName, target),
+				})
+			}
 		}
 
 		res.Enabled = true
 	} else if opts.Enable && !opts.Move && len(importedNames) > 0 {
-		res = applyImportEnableDryRun(ctx, opts, importedNames, res)
+		res = applyImportEnableDryRun(opts, importedNames, res)
 	}
 
 	return res, nil
@@ -1187,7 +1217,6 @@ func finishImportDryRun(
 
 // applyImportEnableDryRun previews --enable activation for dry-run imports.
 func applyImportEnableDryRun(
-	ctx context.Context,
 	opts ImportOptions,
 	skills []string,
 	res ImportResult,
@@ -1214,8 +1243,6 @@ func applyImportEnableDryRun(
 		Detail: fmt.Sprintf("enable %s in %s", strings.Join(skills, ", "), root),
 	})
 
-	_ = ctx
-
 	return res
 }
 
@@ -1240,7 +1267,13 @@ func buildImportAction(item importPlanItem) Action {
 			Target: item.finalName,
 			Detail: fmt.Sprintf("imported %q as %q from %s", item.candidate.DirName, item.finalName, item.candidate.AbsDir),
 		}
-	case ImportStatusImported, ImportStatusSkipped:
+	case ImportStatusSkipped:
+		return Action{
+			Kind:   "skip",
+			Target: item.finalName,
+			Detail: fmt.Sprintf("skipped %q (already exists in store)", item.finalName),
+		}
+	case ImportStatusImported:
 		return Action{
 			Kind:   "import",
 			Target: item.finalName,
@@ -1322,12 +1355,19 @@ func executeImportLocked(
 		}
 	}()
 
+	moveActive := shouldApplyImportMoveUpdates(opts, moveCtx)
+	if moveActive && hasNonSkippedPlanItems(plan) {
+		if err := preflightMoveWritableAndSymlinks(moveCtx); err != nil {
+			return ImportResult{}, nil, err
+		}
+	}
+
 	res, importedNames, err := commitImportUnderLock(opts, plan, res, now)
 	if err != nil {
 		return ImportResult{}, nil, err
 	}
 
-	if opts.Move && moveCtx != nil && !opts.SkipProjectUpdate {
+	if moveActive {
 		if err := applyImportMoveUpdates(ctx, opts, moveCtx, plan, importedNames, &res, now); err != nil {
 			return ImportResult{}, nil, err
 		}
@@ -1529,8 +1569,17 @@ func swapImportedSkill(
 	}
 
 	var affected []string
+
 	if item.isReplace {
-		affected, _ = project.ReferencingProjects(homeDir, item.finalName, cfg)
+		var refErr error
+
+		affected, refErr = project.ReferencingProjects(homeDir, item.finalName, cfg)
+		if refErr != nil {
+			swapRes.Warnings = append(
+				swapRes.Warnings,
+				fmt.Sprintf("Could not check projects referencing %q: %v", item.finalName, refErr),
+			)
+		}
 	}
 
 	return ImportSkillResult{
@@ -1568,15 +1617,18 @@ func applyImportMoveUpdates(
 		return err
 	}
 
-	for _, item := range plan {
-		if item.status == ImportStatusSkipped {
-			continue
-		}
-
-		if err := removeMovedOriginal(item.candidate.AbsDir, item.sourceIsLink); err != nil {
-			return err
-		}
+	stashed, err := stashMovedOriginals(plan)
+	if err != nil {
+		return err
 	}
+
+	committed := false
+
+	defer func() {
+		if !committed {
+			restoreStashedOriginals(stashed)
+		}
+	}()
 
 	addSkillsToManifest(manifest, cfg, importedNames)
 
@@ -1626,6 +1678,41 @@ func applyImportMoveUpdates(
 		return err
 	}
 
+	committed = true
+
+	cleanupStashedOriginals(stashed)
+
+	return nil
+}
+
+// shouldApplyImportMoveUpdates reports whether --move project updates should run.
+func shouldApplyImportMoveUpdates(opts ImportOptions, moveCtx *moveProjectContext) bool {
+	return opts.Move && moveCtx != nil && !opts.SkipProjectUpdate
+}
+
+// hasNonSkippedPlanItems reports whether at least one item in plan will be
+// imported, deduplicated, renamed, or replaced.
+func hasNonSkippedPlanItems(plan []importPlanItem) bool {
+	for _, item := range plan {
+		if item.status != ImportStatusSkipped {
+			return true
+		}
+	}
+
+	return false
+}
+
+// preflightMoveWritableAndSymlinks checks manifest writability and symlink
+// capability before mutating the store during --move.
+func preflightMoveWritableAndSymlinks(moveCtx *moveProjectContext) error {
+	if err := schema.CheckManifestWritable(moveCtx.manifestPath); err != nil {
+		return fmt.Errorf("check manifest writable: %w", err)
+	}
+
+	if err := fsx.CheckSymlinkCapability(moveCtx.projectRoot); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -1635,11 +1722,7 @@ func preflightMoveUpdateState(
 	homeDir string,
 	moveCtx *moveProjectContext,
 ) (*schema.Config, *schema.LockFile, *schema.Manifest, error) {
-	if err := schema.CheckManifestWritable(moveCtx.manifestPath); err != nil {
-		return nil, nil, nil, fmt.Errorf("check manifest writable: %w", err)
-	}
-
-	if err := fsx.CheckSymlinkCapability(moveCtx.projectRoot); err != nil {
+	if err := preflightMoveWritableAndSymlinks(moveCtx); err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -1661,22 +1744,91 @@ func preflightMoveUpdateState(
 	return cfg, lf, manifest, nil
 }
 
-// removeMovedOriginal removes a moved skill directory or unlinks an unmanaged
-// symlink without ever deleting through a symlink.
-func removeMovedOriginal(absDir string, isLink bool) error {
-	if isLink {
-		if err := fsx.UnlinkOnly(absDir); err != nil {
-			return fmt.Errorf("unlink moved skill symlink %q: %w", absDir, err)
+// stashedOriginal records a moved-aside skill directory or unlinked symlink
+// so it can be restored if post-swap project updates fail.
+type stashedOriginal struct {
+	origPath   string
+	backupPath string
+	isLink     bool
+	linkTarget string
+}
+
+// stashMovedOriginals moves each non-skipped original directory aside on the
+// same filesystem (or records and unlinks symlinks) so failures can restore them.
+func stashMovedOriginals(plan []importPlanItem) ([]stashedOriginal, error) {
+	stashed := make([]stashedOriginal, 0, len(plan))
+
+	for _, item := range plan {
+		if item.status == ImportStatusSkipped {
+			continue
 		}
 
-		return nil
+		entry, err := stashSingleOriginal(item.candidate.AbsDir, item.sourceIsLink)
+		if err != nil {
+			restoreStashedOriginals(stashed)
+
+			return nil, err
+		}
+
+		stashed = append(stashed, entry)
 	}
 
-	if err := os.RemoveAll(absDir); err != nil {
-		return fmt.Errorf("remove moved skill directory %q: %w", absDir, err)
+	return stashed, nil
+}
+
+// stashSingleOriginal reversibly moves aside one directory or unlinks one symlink.
+func stashSingleOriginal(absDir string, isLink bool) (stashedOriginal, error) {
+	if isLink {
+		target, err := os.Readlink(absDir)
+		if err != nil {
+			return stashedOriginal{}, fmt.Errorf("read moved skill symlink %q: %w", absDir, err)
+		}
+
+		if err := fsx.UnlinkOnly(absDir); err != nil {
+			return stashedOriginal{}, fmt.Errorf("unlink moved skill symlink %q: %w", absDir, err)
+		}
+
+		return stashedOriginal{origPath: absDir, isLink: true, linkTarget: target}, nil
 	}
 
-	return nil
+	backupDir, err := os.MkdirTemp(filepath.Dir(absDir), ".ars-move-bak-*")
+	if err != nil {
+		return stashedOriginal{}, fmt.Errorf("create move backup dir for %q: %w", absDir, err)
+	}
+
+	backupPath := filepath.Join(backupDir, filepath.Base(absDir))
+	if err := os.Rename(absDir, backupPath); err != nil {
+		_ = os.RemoveAll(backupDir)
+
+		return stashedOriginal{}, fmt.Errorf("move aside original skill directory %q: %w", absDir, err)
+	}
+
+	return stashedOriginal{origPath: absDir, backupPath: backupPath}, nil
+}
+
+// restoreStashedOriginals best-effort restores previously stashed originals.
+func restoreStashedOriginals(stashed []stashedOriginal) {
+	for _, s := range slices.Backward(stashed) {
+		if s.isLink {
+			_ = os.Symlink(s.linkTarget, s.origPath)
+
+			continue
+		}
+
+		_ = os.Rename(s.backupPath, s.origPath)
+		_ = os.RemoveAll(filepath.Dir(s.backupPath))
+	}
+}
+
+// cleanupStashedOriginals permanently deletes backed-up originals after commit.
+func cleanupStashedOriginals(stashed []stashedOriginal) {
+	for _, s := range stashed {
+		if s.isLink || s.backupPath == "" {
+			continue
+		}
+
+		_ = os.RemoveAll(filepath.Dir(s.backupPath))
+	}
 }
 
 // addSkillsToManifest activates skills in manifest, unmuting profile-provided

@@ -353,6 +353,7 @@ func TestCLIImportUsageExitCodes(t *testing.T) {
 		{name: "unknown skill selector", args: []string{testCmdImport, multiDir, testFlagSkillShort, "missing", testFlagHome, homeDir}},
 		{name: "skill and all mutually exclusive", args: []string{testCmdImport, multiDir, testFlagSkillShort, "one", "--all", testFlagHome, homeDir}},
 		{name: "move outside project", args: []string{testCmdImport, multiDir, "--move", testFlagHome, homeDir, "-C", emptyDir}},
+		{name: "missing path", args: []string{testCmdImport, filepath.Join(emptyDir, "nope"), testFlagHome, homeDir}},
 	}
 
 	for _, tc := range cases {
@@ -397,5 +398,35 @@ func TestCLISyncEmptyRegistryJSONIncludesProjectsKey(t *testing.T) {
 
 	if !strings.Contains(stdout.String(), `"projects":[]`) {
 		t.Fatalf("expected projects:[] key in JSON output, got %s", stdout.String())
+	}
+}
+
+func TestCLIImportOutsideProjectJSONIncludesHintWarning(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+	skillDir := filepath.Join(t.TempDir(), "out-skill")
+	writeCLITestSkill(t, skillDir, "out-skill", "Outside project")
+
+	var stdout, stderr bytes.Buffer
+
+	code := runWithOptions(
+		t.Context(),
+		[]string{testCmdImport, skillDir, "--enable", testJSONArg, testFlagHome, homeDir, "-C", workDir},
+		runOptions{
+			stdin:       strings.NewReader(""),
+			stdout:      &stdout,
+			stderr:      &stderr,
+			stdinIsTTY:  new(false),
+			stdoutIsTTY: new(false),
+		},
+	)
+	if code != ExitOK {
+		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
+	}
+
+	if !strings.Contains(stdout.String(), "ars init && ars enable out-skill") {
+		t.Fatalf("expected outside-project hint in JSON warnings, got %s", stdout.String())
 	}
 }

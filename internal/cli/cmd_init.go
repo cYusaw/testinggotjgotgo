@@ -351,15 +351,28 @@ func collectInitDiagnostics(res syncer.InitAdoptResult) ([]string, []string) {
 	if res.Init.UnmanagedCount > 0 && !res.DeclinedOffer {
 		targetList := strings.Join(res.Init.UnmanagedTargets, ", ")
 		firstTarget := res.Init.UnmanagedTargets[0]
-		warnings = append(
-			warnings,
-			fmt.Sprintf(
-				"Found %d existing skill(s) in %s — run 'ars import %s --move' to adopt them",
-				res.Init.UnmanagedCount,
-				targetList,
-				firstTarget,
-			),
-		)
+
+		if res.Adopted {
+			warnings = append(
+				warnings,
+				fmt.Sprintf(
+					"%d unmanaged skill(s) remain in %s — run 'ars import %s --move --on-conflict rename|replace' to adopt them",
+					res.Init.UnmanagedCount,
+					targetList,
+					firstTarget,
+				),
+			)
+		} else {
+			warnings = append(
+				warnings,
+				fmt.Sprintf(
+					"Found %d existing skill(s) in %s — run 'ars import %s --move' to adopt them",
+					res.Init.UnmanagedCount,
+					targetList,
+					firstTarget,
+				),
+			)
+		}
 	}
 
 	if res.Init.StaleSymlinksHint {

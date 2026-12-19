@@ -409,3 +409,135 @@ func TestImportDryRunZeroMutations(t *testing.T) {
 		t.Fatal("dry-run must not write to store")
 	}
 }
+
+func TestImportInvalidPathReturnsTypedError(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+
+	regFile := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(regFile, []byte("hi"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	brokenLink := filepath.Join(t.TempDir(), "broken")
+	if err := os.Symlink(missing, brokenLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "missing", path: missing},
+		{name: "regular file", path: regFile},
+		{name: "broken symlink", path: brokenLink},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := library.Import(t.Context(), library.ImportOptions{
+				HomeDir: homeDir,
+				Path:    tc.path,
+			})
+			if _, ok := errors.AsType[*library.ImportPathError](err); !ok {
+				t.Fatalf("expected ImportPathError for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestImportDuplicateRenameTargetRejected(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	src1 := filepath.Join(t.TempDir(), "dup-skill")
+	writeTestSkillDir(t, src1, "dup-skill", "v1")
+
+	if _, err := library.Import(t.Context(), library.ImportOptions{HomeDir: homeDir, Path: src1}); err != nil {
+		t.Fatalf("initial import: %v", err)
+	}
+
+	src2 := filepath.Join(t.TempDir(), "dup-skill")
+	writeTestSkillDir(t, src2, "dup-skill", "v2")
+
+	_, err := library.Import(t.Context(), library.ImportOptions{
+		HomeDir: homeDir,
+		Path:    src2,
+		ResolveConflict: func(_, _ string, _ schema.SkillKind, _ map[string]struct{}) (library.ConflictMode, string, error) {
+			return library.ConflictRename, "dup-skill", nil
+		},
+	})
+	if _, ok := errors.AsType[*library.DuplicateStoreNameError](err); !ok {
+		t.Fatalf("expected DuplicateStoreNameError, got %v", err)
+	}
+}
+
+func TestImportMoveDryRunMultiTargetLinksAndPreservesDedupKind(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	targets := []string{schema.DefaultTarget, ".codex/skills"}
+	initTestProject(t, homeDir, projDir, targets)
+
+	skillDir := filepath.Join(projDir, schema.DefaultTarget, "multi-dry")
+	writeTestSkillDir(t, skillDir, "multi-dry", "Body")
+
+	res, err := library.Import(t.Context(), library.ImportOptions{
+		HomeDir:     homeDir,
+		Path:        skillDir,
+		Move:        true,
+		DryRun:      true,
+		ProjectRoot: projDir,
+	})
+	if err != nil {
+		t.Fatalf("dry-run move failed: %v", err)
+	}
+
+	if len(res.SymlinkActions) != 2 {
+		t.Fatalf("expected 2 planned symlink actions across both targets, got %+v", res.SymlinkActions)
+	}
+
+	for _, a := range res.SymlinkActions {
+		if a.Kind != "link" {
+			t.Fatalf("expected Kind=link in dry-run move, got %+v", a)
+		}
+	}
+}
+
+func TestImportMovePreflightUnwritableManifestPreservesStoreAndOriginal(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	initTestProject(t, homeDir, projDir, []string{schema.DefaultTarget})
+
+	skillDir := filepath.Join(projDir, schema.DefaultTarget, "ro-skill")
+	writeTestSkillDir(t, skillDir, "ro-skill", "Original body")
+
+	manifestPath := filepath.Join(projDir, project.ManifestFilename)
+	if err := os.WriteFile(manifestPath, []byte(`{"schemaVersion":99,"targets":[".agents/skills"]}`), 0o600); err != nil {
+		t.Fatalf("write v99 manifest: %v", err)
+	}
+
+	_, err := library.Import(t.Context(), library.ImportOptions{
+		HomeDir:     homeDir,
+		Path:        skillDir,
+		Move:        true,
+		Yes:         true,
+		ProjectRoot: projDir,
+	})
+	if err == nil {
+		t.Fatal("expected error for unsupported manifest schemaVersion")
+	}
+
+	if _, statErr := os.Stat(filepath.Join(skillDir, "SKILL.md")); statErr != nil {
+		t.Fatalf("original skill must remain intact after preflight failure: %v", statErr)
+	}
+
+	if _, statErr := os.Lstat(library.SkillStorePath(homeDir, "ro-skill")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("store must not be mutated when move preflight fails")
+	}
+}

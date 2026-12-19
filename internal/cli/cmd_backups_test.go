@@ -6,9 +6,11 @@ import (
 	"ars/internal/schema"
 	"bytes"
 	json "encoding/json/v2"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -652,5 +654,100 @@ func TestCLI_BackupsPrune_KeepNAndTTYConfirm(t *testing.T) {
 	recs, _, err = library.ListBackups(homeDir, testSkillAlpha)
 	if err != nil || len(recs) != 0 {
 		t.Fatalf("expected 0 backups after confirmed TTY prune --keep 0, got %d (err=%v)", len(recs), err)
+	}
+}
+
+type promptTriggerWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	marker  string
+	onMatch func()
+	fired   bool
+}
+
+func (w *promptTriggerWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	_, _ = w.buf.Write(p)
+
+	shouldFire := !w.fired && strings.Contains(w.buf.String(), w.marker)
+	if shouldFire {
+		w.fired = true
+	}
+	w.mu.Unlock()
+
+	if shouldFire && w.onMatch != nil {
+		w.onMatch()
+	}
+
+	return len(p), nil
+}
+
+func (w *promptTriggerWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.buf.String()
+}
+
+func TestCLI_Restore_ConcurrentLockDriftExitsFindings(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	writeCLISkill(t, library.StoreDir(homeDir), skill, "---\nname: alpha\ndescription: Desc\n---\n\ncurrent\n")
+
+	lf := schema.NewLockFile()
+	lf.Skills[skill] = schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}
+
+	if err := schema.SaveLockFile(library.LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("save initial lockfile: %v", err)
+	}
+
+	seedCLIBackup(t, homeDir, skill, t1, schema.ReasonUpdate, lf.Skills[skill], "v1-body")
+
+	pr, pw := io.Pipe()
+
+	var outBuf bytes.Buffer
+
+	errWriter := &promptTriggerWriter{
+		marker: "[y/N]: ",
+		onMatch: func() {
+			// Mutate lock.json while restore waits for TTY confirmation, then confirm.
+			drifted := schema.NewLockFile()
+			drifted.Skills[skill] = schema.LockEntry{
+				Kind:        schema.KindAuthored,
+				ContentHash: "sha256:drifted",
+				InstalledAt: t1.Format(time.RFC3339),
+				UpdatedAt:   t1.Add(time.Minute).Format(time.RFC3339),
+			}
+			_ = schema.SaveLockFile(library.LockFilePath(homeDir), drifted)
+
+			go func() {
+				_, _ = pw.Write([]byte("y\n"))
+				_ = pw.Close()
+			}()
+		},
+	}
+
+	code := runWithOptions(t.Context(), []string{testFlagHome, homeDir, testCmdRestore, skill}, runOptions{
+		stdin:       pr,
+		stdout:      &outBuf,
+		stderr:      errWriter,
+		stdinIsTTY:  new(true),
+		stdoutIsTTY: new(false),
+	})
+	if code != ExitFindings {
+		t.Fatalf("expected exit %d on concurrent lock drift, got %d (stderr=%q)", ExitFindings, code, errWriter.String())
+	}
+
+	if !strings.Contains(errWriter.String(), "lock.json entry changed") {
+		t.Fatalf("expected drift diagnostic on stderr, got %q", errWriter.String())
 	}
 }

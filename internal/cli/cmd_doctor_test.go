@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -580,4 +581,82 @@ func TestDoctorCLI_HelpAndJSONQuiet(t *testing.T) {
 			t.Fatalf("unexpected --json --quiet output: %+v", out)
 		}
 	})
+}
+
+func runGitCLIForDoctorTest(t *testing.T, dir string, args ...string) {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Dir = dir
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}
+
+func TestDoctorCLI_FixLinkedWorktreeWarning(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _ := setupDoctorFixture(t)
+	mainRepo := t.TempDir()
+	wtDir := filepath.Join(t.TempDir(), "linked-wt")
+
+	runGitCLIForDoctorTest(t, mainRepo, "init", "-b", "main")
+	runGitCLIForDoctorTest(t, mainRepo, "config", "user.email", "test@example.com")
+	runGitCLIForDoctorTest(t, mainRepo, "config", "user.name", "Test")
+
+	if err := os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+
+	runGitCLIForDoctorTest(t, mainRepo, "add", "README.md")
+	runGitCLIForDoctorTest(t, mainRepo, "commit", "-m", "init")
+	runGitCLIForDoctorTest(t, mainRepo, "worktree", "add", "-b", "wt-branch", wtDir)
+
+	goodDir := writeCLIDoctorSkill(t, homeDir, "good-skill", "body")
+
+	lf := schema.NewLockFile()
+	lf.Skills["good-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	ignoreMode := "exclude"
+	m := schema.NewManifest()
+	m.IgnoreMode = &ignoreMode
+	m.Targets = []string{".agents/skills"}
+	m.Enabled = []string{"good-skill"}
+
+	if err := schema.SaveManifest(filepath.Join(wtDir, project.ManifestFilename), homeDir, m); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+
+	targetDir := filepath.Join(wtDir, ".agents", "skills")
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+
+	if err := os.Symlink(goodDir, filepath.Join(targetDir, "good-skill")); err != nil {
+		t.Fatalf("symlink good-skill: %v", err)
+	}
+
+	code, stdout, stderr := runTestCLI(
+		t,
+		[]string{testCmdDoctor, testFixArg, testJSONArg, testFlagHome, homeDir, "-C", wtDir},
+		"",
+	)
+	if code != ExitOK {
+		t.Fatalf("exit code = %d, want 0 (stdout=%q stderr=%q)", code, stdout, stderr)
+	}
+
+	if !strings.Contains(stderr, "warning:") || !strings.Contains(stderr, "info/exclude") {
+		t.Errorf("expected linked-worktree warning on stderr, got %q", stderr)
+	}
+
+	out := decodeDoctorJSON(t, stdout)
+	if len(out.Checks) != 1 || out.Checks[0].Check != doctor.CheckGitHygieneStale || !out.Checks[0].Fixed {
+		t.Fatalf("expected 1 fixed git-hygiene-stale check, got %+v", out)
+	}
 }

@@ -444,6 +444,16 @@ func assertDryRunLeavesDiskUntouched(t *testing.T, f fixFixturePaths) {
 		t.Fatalf("dry-run must not remove %s: %v", f.staleLink, err)
 	}
 
+	gotMispointed, err := os.Readlink(f.mispointed)
+	if err != nil {
+		t.Fatalf("readlink mispointed after dry-run: %v", err)
+	}
+
+	canonGood, _ := project.CanonicalRoot(f.goodDir)
+	if gotMispointed == canonGood {
+		t.Errorf("dry-run must not retarget mispointed symlink to %q", canonGood)
+	}
+
 	if _, err := os.Lstat(filepath.Join(f.targetDir, "other-skill")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dry-run must not create missing target symlink, err=%v", err)
 	}

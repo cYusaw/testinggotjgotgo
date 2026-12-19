@@ -440,7 +440,7 @@ func isSameSource(
 			return false
 		}
 
-		return filepath.Clean(entry.SourcePath) == filepath.Clean(skillDir)
+		return canonicalLocalPathOrClean(entry.SourcePath) == canonicalLocalPathOrClean(skillDir)
 	default:
 		return false
 	}
@@ -514,4 +514,14 @@ func normalizePOSIXSubpath(p string) string {
 	}
 
 	return strings.TrimPrefix(cleaned, "/")
+}
+
+// canonicalLocalPathOrClean returns the canonical symlink-resolved absolute path
+// when the directory exists, falling back to filepath.Clean otherwise.
+func canonicalLocalPathOrClean(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+
+	return filepath.Clean(p)
 }

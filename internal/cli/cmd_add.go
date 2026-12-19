@@ -466,8 +466,8 @@ func hasPartialAddResult(res library.AddResult) bool {
 
 // handlePartialAddError reports already-committed skills, actions, and warnings
 // when a multi-skill add or post-commit enable fails mid-way. In --json mode it
-// writes a single MutatingEnvelope and returns FindingsError to prevent a
-// second JSON envelope from being emitted on stdout.
+// writes a single MutatingEnvelope and returns reportedExitError with the
+// same exit code as text mode to prevent a second JSON envelope on stdout.
 func handlePartialAddError(env *runEnv, parsed *ParsedFlags, homeDir string, res library.AddResult, cause error) error {
 	emitVerboseLibraryActions(env, res.Actions, res.DryRun)
 

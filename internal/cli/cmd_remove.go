@@ -122,7 +122,11 @@ func resolveRemoveSkills(env *runEnv, homeDir string, positionals []string) ([]s
 // pickSkillsToRemove opens the interactive TTY multi-select picker over
 // installed library skills.
 func pickSkillsToRemove(env *runEnv, homeDir string, known []string) ([]string, bool, error) {
-	lf, _ := schema.LoadLockFile(library.LockFilePath(homeDir))
+	lf, err := schema.LoadLockFile(library.LockFilePath(homeDir))
+	if err != nil {
+		return nil, false, err
+	}
+
 	items := make([]PickerItem, 0, len(known))
 
 	for _, name := range known {

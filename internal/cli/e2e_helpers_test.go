@@ -208,6 +208,11 @@ func runE2EGit(t *testing.T, dir string, args ...string) string {
 	cmd.Env = sanitizedProcessEnv([]string{
 		"HOME=" + dir,
 		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=maintenance.auto",
+		"GIT_CONFIG_VALUE_0=false",
+		"GIT_CONFIG_KEY_1=gc.auto",
+		"GIT_CONFIG_VALUE_1=0",
 		"GIT_AUTHOR_NAME=ARS Test",
 		"GIT_AUTHOR_EMAIL=test@example.com",
 		"GIT_COMMITTER_NAME=ARS Test",

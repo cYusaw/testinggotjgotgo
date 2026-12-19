@@ -52,6 +52,10 @@ func ReadSkillNamesFromStdin(r io.Reader, stdinIsTTY bool, positional []string) 
 // scanNonBlankLines reads newline-delimited lines from r using bufio.Scanner's
 // default 64 KiB token limit, stripping CRLF endings and skipping blank lines.
 func scanNonBlankLines(r io.Reader) ([]string, error) {
+	if r == nil {
+		return nil, nil
+	}
+
 	scanner := bufio.NewScanner(r)
 
 	var lines []string

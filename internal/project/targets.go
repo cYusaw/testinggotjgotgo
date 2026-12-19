@@ -231,6 +231,15 @@ func RemoveTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, err
 
 	res := newTargetsResult(nil, matched, unknown)
 
+	m.Targets = remaining
+	res.EmptyTargetsWarning = len(m.Targets) == 0
+
+	// Persist manifest before mutating target directories so a failed write
+	// never leaves disk out of sync with ars.json (matching AddTargets).
+	if err := saveManifestIfLive(opts, m); err != nil {
+		return TargetsResult{}, err
+	}
+
 	for _, t := range matched {
 		rmActions, rmErr := RemoveTarget(
 			opts.ProjectRoot,
@@ -248,13 +257,6 @@ func RemoveTargets(ctx context.Context, opts TargetsOptions) (TargetsResult, err
 			Target: t,
 			Detail: "removed target " + t,
 		})
-	}
-
-	m.Targets = remaining
-	res.EmptyTargetsWarning = len(m.Targets) == 0
-
-	if err := saveManifestIfLive(opts, m); err != nil {
-		return TargetsResult{}, err
 	}
 
 	if err := finalizeTargetMutation(

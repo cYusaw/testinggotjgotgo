@@ -278,6 +278,16 @@ func writeNewOutput(env *runEnv, res library.NewResult, dryRunEditorArgs []strin
 	return finalizeOptionalEnableHuman(env, res.EnableResult)
 }
 
+// formatShellArgs quotes each argument for safe copy-paste display.
+func formatShellArgs(args []string) string {
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = library.ShellQuoteArg(arg)
+	}
+
+	return strings.Join(quoted, " ")
+}
+
 // writeNewHumanLines prints human-readable lines for "ars new".
 func writeNewHumanLines(env *runEnv, res library.NewResult, dryRunEditorArgs []string) error {
 	prefix := ""
@@ -293,7 +303,7 @@ func writeNewHumanLines(env *runEnv, res library.NewResult, dryRunEditorArgs []s
 	}
 
 	if len(dryRunEditorArgs) > 0 {
-		if _, err := fmt.Fprintf(env.stdout, "%sWould open editor: %s\n", prefix, strings.Join(dryRunEditorArgs, " ")); err != nil {
+		if _, err := fmt.Fprintf(env.stdout, "%sWould open editor: %s\n", prefix, formatShellArgs(dryRunEditorArgs)); err != nil {
 			return fmt.Errorf("write editor preview: %w", err)
 		}
 	}
@@ -624,7 +634,7 @@ func runEditOnSkill(
 			"%sWould open %s with: %s\n",
 			dryRunPrefix,
 			res.TargetPath,
-			strings.Join(res.EditorArgs, " "),
+			formatShellArgs(res.EditorArgs),
 		)
 
 		return err

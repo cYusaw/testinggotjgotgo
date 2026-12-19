@@ -80,3 +80,12 @@ func TestReadSkillNamesFromStdin(t *testing.T) {
 		}
 	})
 }
+
+func TestReadSkillNamesFromStdinNilReader(t *testing.T) {
+	t.Parallel()
+
+	_, err := cli.ReadSkillNamesFromStdin(nil, false, []string{"-"})
+	if !errors.Is(err, cli.ErrEmptyStdinSelection) {
+		t.Fatalf("ReadSkillNamesFromStdin(nil) err = %v, want ErrEmptyStdinSelection", err)
+	}
+}

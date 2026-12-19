@@ -219,6 +219,13 @@ func TestManifestHardenedURLAndIdentifierValidation(t *testing.T) {
 		{name: "ref double dot", entry: SourceEntry{Source: testRepoURL, Ref: "a..b"}},
 		{name: "ref reflog", entry: SourceEntry{Source: testRepoURL, Ref: "HEAD@{1}"}},
 		{name: "ref tilde", entry: SourceEntry{Source: testRepoURL, Ref: "main~1"}},
+		{name: "encoded slash", entry: SourceEntry{Source: "https://github.com/acme/repo%2fevil.git"}},
+		{name: "encoded backslash", entry: SourceEntry{Source: "https://github.com/acme/repo%5cevil.git"}},
+		{name: "skills.sh https", entry: SourceEntry{Source: "https://skills.sh/acme/repo"}},
+		{name: "skills.sh scp", entry: SourceEntry{Source: "git@skills.sh:acme/repo.git"}},
+		{name: "scp double colon", entry: SourceEntry{Source: "git@github.com:foo::bar.git"}},
+		{name: "scp query", entry: SourceEntry{Source: "git@github.com:acme/repo.git?x=1"}},
+		{name: "uppercase .GIT", entry: SourceEntry{Source: "acme/.GIT.GIT"}},
 	}
 
 	for _, tc := range badSources {

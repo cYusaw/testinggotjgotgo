@@ -125,7 +125,7 @@ func resolveRemoveSkills(env *runEnv, homeDir string, positionals []string) ([]s
 func pickSkillsToRemove(env *runEnv, homeDir string, known []string) ([]string, bool, error) {
 	lf, err := schema.LoadLockFile(library.LockFilePath(homeDir))
 	if err != nil {
-		return nil, false, err
+		return nil, false, &RuntimeError{Message: fmt.Sprintf("load lock file: %v", err), Err: err}
 	}
 
 	items := make([]PickerItem, 0, len(known))

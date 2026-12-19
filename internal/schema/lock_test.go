@@ -310,3 +310,23 @@ func TestLockEntry_Equal(t *testing.T) {
 		t.Fatalf("expected modified JSON extra field to be unequal")
 	}
 }
+
+func TestLoadBackupEntryRejectsSymlink(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	target := filepath.Join(dir, "real.json")
+	if err := os.WriteFile(target, []byte(`{"schemaVersion":1}`), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+
+	link := filepath.Join(dir, "lock-entry.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	if _, err := LoadBackupEntry(link); err == nil {
+		t.Fatal("LoadBackupEntry(symlink) = nil error, want non-regular file error")
+	}
+}

@@ -1,0 +1,51 @@
+# Architecture
+
+`ars` is a Go CLI structured around a thin command layer (`internal/cli`) over cohesive, acyclic domain packages (`internal/*`).
+
+## Package Map
+
+| Package | Responsibility | Internal Dependencies |
+| --- | --- | --- |
+| `cmd/ars` | Process entry point (`main.go`): installs signal cancellation via `cli.WithSignalContext` and exits with `cli.Run`'s exit code. | `internal/cli` |
+| `internal/cli` | Argument/flag parsing, command dispatch, stdin sentinel (`-`), line-oriented interactive picker, human and `--json` envelopes, exit codes, and OS signal handling. | `budget`, `fsx`, `gitx`, `library`, `lint`, `naming`, `project`, `schema`, `syncer` |
+| `internal/syncer` | Multi-step project reconciliation (`sync`) and adoption of existing project skills (`init --adopt`). | `fsx`, `gitx`, `library`, `naming`, `project`, `schema`, `skill` |
+| `internal/library` | Central library operations: `add`, `update`, `remove`, `import`, `new`, `link`, `edit`, `path`, staging, atomic store swaps, backups, and restore. | `fsx`, `gitx`, `lint`, `naming`, `project`, `schema`, `skill` |
+| `internal/project` | Project root discovery, project registry, target management, profile CRUD, skill resolution, managed symlink operations, and `.gitignore` / `.git/info/exclude` hygiene. | `budget`, `fsx`, `gitx`, `naming`, `schema` |
+| `internal/lint` | Skill validation rules, Markdown link containment checking (via `goldmark`), and pairwise description overlap detection (TF-IDF cosine similarity). | `fsx`, `naming`, `schema`, `skill` |
+| `internal/budget` | Metadata token usage calculation against configured budgets and heaviest-skill ranking. | `fsx`, `schema`, `skill` |
+| `internal/schema` | Raw-map JSON persistence preserving unknown keys, deterministic formatting, `schemaVersion` guards, non-colliding migration backups, and config key mutation helpers. | `fsx`, `naming` |
+| `internal/gitx` | Hardened `git` subprocess execution (sanitized environment, disabled hooks/ext transport/submodules, bounded output buffers, timeouts) and remote source parsing/validation. | `naming` |
+| `internal/skill` | `SKILL.md` YAML frontmatter parsing (via `go.yaml.in/yaml/v3`), lint-clean scaffolding, and deterministic token estimation (`ceil(bytes / 4)`). | none (external: `yaml/v3`) |
+| `internal/fsx` | OS-level filesystem safety primitives: atomic file replacement, `os.Root`-contained tree validation/copy/read, SHA-256 directory hashing, unified Myers directory diffs, advisory file locks, and symlink classification. | none (stdlib only) |
+| `internal/naming` | Pure identifier validation/normalization, target path canonicalization, backup timestamp parsing/sorting, rule/check ID registries, and Levenshtein suggestions. | none (stdlib only) |
+
+External dependencies in `go.mod` are intentionally minimal: `github.com/yuin/goldmark` (Markdown AST parsing for link validation) and `go.yaml.in/yaml/v3` (YAML frontmatter parsing).
+
+## Core Safety Invariants
+
+- **Ownership boundaries**: Project operations only mutate symlinks managed by `ars` (pointing into the library store). Non-managed entries are reported rather than deleted.
+- **No deletion through symlinks**: Removing a linked skill deletes only the symlink in `~/.ars/store/`, never the external target directory.
+- **Idempotence**: Re-running project reconciliation (`ars sync`) or activation commands against an already-converged state produces no additional mutations.
+- **Preview and confirmation**: Every mutating command supports `--dry-run` / `-n`. Remote installs, executable changes, destructive restores, and other risky operations require confirmation or explicit force/yes flags.
+- **Inert skill content**: `ars` never executes skill files. Editors are invoked via `exec.CommandContext` without shell interpolation, and Git runs with `protocol.ext.allow=never`, `core.hooksPath=/dev/null`, `submodule.recurse=false`, `GIT_TERMINAL_PROMPT=0`, and bounded stdout/stderr buffers.
+- **Path containment**: Tree reads, copies, and file validation use `os.OpenRoot` / `Lstat` and re-stat opened file descriptors where TOCTOU swaps to non-regular files could occur.
+
+## Data Persistence & Locking
+
+- JSON files (`config.json`, `lock.json`, `projects.json`, `ars.json`, `lock-entry.json`) are decoded through raw JSON maps using Go's `encoding/json/v2` and `encoding/json/jsontext` so unknown keys survive round-trips.
+- Writes go through `internal/fsx.WriteFileAtomic` (temp file in target directory, write, `fsync`, atomic rename). Existing hygiene files (`.gitignore`, `.git/info/exclude`) preserve their original file permissions on update.
+- Concurrent library mutations are serialized with advisory locks in `~/.ars/.lock` via `internal/fsx` (`flock` on Unix, lock-file fallback on Windows) with metadata diagnostics and configurable timeouts.
+- Schema validation rejects unsupported `schemaVersion` values fail-closed and writes timestamped non-colliding migration backups before upgrading.
+
+## Key Execution Flows
+
+1. **CLI startup and dispatch**: `cmd/ars/main.go` wraps `context.Background()` with `cli.WithSignalContext`, then calls `cli.Run`. `internal/cli` parses global and command flags (with interspersed positional support), dispatches to the registered command handler, formats stdout/stderr or `--json` envelopes, and returns an explicit exit code.
+2. **Remote skill install (`ars add`)**: `internal/gitx` parses and validates the source URL/shorthand, fetches into an isolated staging directory under `~/.ars/.staging/`, `internal/fsx` validates containment and hashes contents, `internal/library` presents safety review metadata, and store entries are swapped atomically with `lock.json` updated under `~/.ars/.lock`.
+3. **Project reconciliation (`ars sync`)**: `internal/syncer` validates `ars.json` sources up front, computes desired active skills across enabled skills and profiles (with snapshot fallbacks), optionally fetches missing remote skills after a single combined review prompt, and delegates symlink creation/pruning and hygiene updates to `internal/project`.
+
+## Error Handling & Concurrency Model
+
+- Sentinel errors and typed errors (`*cli.UsageError`, `*cli.RuntimeError`, `*cli.AbortError`, `*gitx.SourceError`, `*skill.FrontmatterError`, `*fsx.LockTimeoutError`, `*schema.UnsupportedVersionError`) flow cleanly from domain packages to `internal/cli`, which maps them to exit codes and structured `--json` error envelopes.
+- All CLI streams (`stdin`, `stdout`, `stderr`) are injected into `cli.Run` rather than reading `os.Stdin`/`os.Stdout`/`os.Stderr` directly, enabling parallel deterministic testing.
+- Signal handling uses `context.WithCancelCause` with a buffered channel and `sync.OnceFunc` cleanup so `SIGINT` and `SIGTERM` map cleanly to exit codes `130` and `143` without leaking goroutines.
+- Subprocess execution in `internal/gitx` enforces `ARS_GIT_TIMEOUT` via `context.WithTimeout`, sets `cmd.WaitDelay`, strips repository-override environment variables (`GIT_DIR`, `GIT_WORK_TREE`, etc.), and caps captured output to 16 MiB per stream.

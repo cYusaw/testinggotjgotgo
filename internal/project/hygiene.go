@@ -283,7 +283,7 @@ func applyIgnoreBlock(
 	active bool,
 	dryRun bool,
 ) (*SymlinkAction, error) {
-	existing, exists, err := readIgnoreFileNoFollow(path)
+	existing, mode, exists, err := readIgnoreFileNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +321,7 @@ func applyIgnoreBlock(
 		if err := fsx.WriteFileAtomic(
 			path,
 			[]byte(updated),
-			0o644,
+			mode,
 			true,
 		); err != nil {
 			return nil, fmt.Errorf("write %s: %w", path, err)
@@ -347,7 +347,7 @@ func applyIgnoreBlock(
 // checkIgnoreFileStale checks whether path differs from its desired managed
 // block state without mutating disk.
 func checkIgnoreFileStale(path, relRoot string, entries []string, active bool) (bool, string, error) {
-	existing, exists, err := readIgnoreFileNoFollow(path)
+	existing, _, exists, err := readIgnoreFileNoFollow(path)
 	if err != nil {
 		return false, "", err
 	}
@@ -387,31 +387,31 @@ func checkIgnoreFileStale(path, relRoot string, entries []string, active bool) (
 
 // readIgnoreFileNoFollow reads path only if it is a regular file (never
 // following symlinks, so a committed symlinked .gitignore cannot exfiltrate
-// external files into the repository). A missing file returns ("", false, nil).
-func readIgnoreFileNoFollow(path string) (string, bool, error) {
+// external files into the repository). A missing file returns ("", 0o644, false, nil).
+func readIgnoreFileNoFollow(path string) (string, fs.FileMode, bool, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return "", false, nil
+			return "", 0o644, false, nil
 		}
 
-		return "", false, fmt.Errorf("lstat %s: %w", path, err)
+		return "", 0, false, fmt.Errorf("lstat %s: %w", path, err)
 	}
 
 	if info.Mode()&os.ModeSymlink != 0 {
-		return "", false, fmt.Errorf("%w: refusing to follow symlinked ignore file %s", fsx.ErrPathEscape, path)
+		return "", 0, false, fmt.Errorf("%w: refusing to follow symlinked ignore file %s", fsx.ErrPathEscape, path)
 	}
 
 	if !info.Mode().IsRegular() {
-		return "", false, fmt.Errorf("%w: ignore file %s", fsx.ErrNotRegularFile, path)
+		return "", 0, false, fmt.Errorf("%w: ignore file %s", fsx.ErrNotRegularFile, path)
 	}
 
 	data, err := os.ReadFile(path) //nolint:gosec // path verified regular non-symlink .gitignore or git info/exclude
 	if err != nil {
-		return "", false, fmt.Errorf("read %s: %w", path, err)
+		return "", 0, false, fmt.Errorf("read %s: %w", path, err)
 	}
 
-	return string(data), true, nil
+	return string(data), info.Mode().Perm(), true, nil
 }
 
 // blockStartMarker returns the exact opening delimiter for relRoot.

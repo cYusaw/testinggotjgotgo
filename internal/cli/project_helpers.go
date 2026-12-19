@@ -15,6 +15,7 @@ import (
 	"github.com/not-lucky/ars/internal/project"
 )
 
+// dryRunPrefix prefixes human-readable preview lines emitted under --dry-run.
 const dryRunPrefix = "[dry-run] "
 
 // resolveWorkDir returns the effective working directory from --cwd/-C or

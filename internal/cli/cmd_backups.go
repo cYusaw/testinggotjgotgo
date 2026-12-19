@@ -235,7 +235,7 @@ func confirmRestoreOverwrite(
 	if !env.stdinIsTTY || env.global.JSON {
 		rerun := "ars restore " + skill
 		if selector != "" && selector != "latest" {
-			rerun += " --backup " + selector
+			rerun += " --backup " + library.ShellQuoteArg(selector)
 		}
 
 		rerun += " --force"

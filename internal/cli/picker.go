@@ -14,6 +14,7 @@ import (
 	"strings"
 )
 
+// defaultPickerPageSize is the number of rows displayed per interactive picker page.
 const defaultPickerPageSize = 20
 
 // PickerItem represents a single selectable row in the interactive TTY picker.

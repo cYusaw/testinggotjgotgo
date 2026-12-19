@@ -22,6 +22,7 @@ type signalCancelError struct {
 	code int
 }
 
+// Error returns a human-readable description of the terminating signal.
 func (e *signalCancelError) Error() string {
 	return fmt.Sprintf("received signal %s", e.sig)
 }

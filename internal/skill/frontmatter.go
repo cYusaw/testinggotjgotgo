@@ -216,7 +216,10 @@ func extractFrontmatterMapping(root *yaml.Node) (ParsedSkill, error) {
 		valNode := root.Content[i+1]
 
 		if keyNode.Kind != yaml.ScalarNode {
-			continue
+			return ParsedSkill{}, &FrontmatterError{
+				Line:    keyNode.Line + 1,
+				Message: "frontmatter key must be a scalar",
+			}
 		}
 
 		key := keyNode.Value

@@ -720,7 +720,7 @@ func isManagedKind(kind fsx.EntryKind) bool {
 	)
 }
 
-// hasSkillMD reports whether dir contains a regular SKILL.md file.
+// hasSkillMD reports whether dir contains a non-directory SKILL.md entry.
 func hasSkillMD(dir string) bool {
 	info, err := os.Stat(filepath.Join(dir, "SKILL.md"))
 

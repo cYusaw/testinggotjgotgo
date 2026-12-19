@@ -224,7 +224,16 @@ func SaveLockFile(path string, lf *LockFile) error {
 // LoadBackupEntry reads and validates a backup lock-entry.json file. Unlike
 // LoadLockFile, a missing file returns an error wrapping os.ErrNotExist.
 func LoadBackupEntry(path string) (*BackupEntry, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // path is a resolved lock-entry.json path
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat backup entry %s: %w", path, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("backup entry %s is not a regular file", path)
+	}
+
+	data, err := os.ReadFile(path) //nolint:gosec // path is a resolved regular lock-entry.json path
 	if err != nil {
 		return nil, fmt.Errorf("read backup entry %s: %w", path, err)
 	}

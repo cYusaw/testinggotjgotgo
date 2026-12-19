@@ -372,7 +372,10 @@ func ParseSourceShorthand(raw string) (SourceEntry, error) {
 
 	// Trim a single trailing ".git" before checking for ".git" so inputs like
 	// "acme/.git.git" cannot sneak past the repository name check.
-	repo = strings.TrimSuffix(repo, ".git")
+	if len(repo) >= len(".git") && strings.EqualFold(repo[len(repo)-len(".git"):], ".git") {
+		repo = repo[:len(repo)-len(".git")]
+	}
+
 	if strings.EqualFold(repo, ".git") {
 		return SourceEntry{}, fmt.Errorf("%w: invalid repo %q", ErrInvalidSource, repo)
 	}
@@ -526,6 +529,10 @@ func validateParsedURL(raw string) error {
 		return fmt.Errorf("%w: URL must not include query or fragment in %q", ErrInvalidSource, raw)
 	}
 
+	if strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Hostname(), "skills.sh") {
+		return fmt.Errorf("%w: skills.sh URL is not allowed in ars.json: %q", ErrInvalidSource, raw)
+	}
+
 	if err := validateURLPath(raw, u.Path); err != nil {
 		return err
 	}
@@ -584,6 +591,13 @@ func validateURLHostAndPort(raw string, u *url.URL) error {
 // validateURLPath checks the decoded URL path for percent-decoded control
 // characters, ".." traversal segments, or an empty repository path.
 func validateURLPath(raw, urlPath string) error {
+	lowerRaw := strings.ToLower(raw)
+	for _, enc := range []string{"%2f", "%5c", "%3f", "%23", "%00"} {
+		if strings.Contains(lowerRaw, enc) {
+			return fmt.Errorf("%w: URL path contains encoded delimiter %s in %q", ErrInvalidSource, enc, raw)
+		}
+	}
+
 	if containsControlOrSpace(urlPath) {
 		return fmt.Errorf("%w: URL path contains control characters in %q", ErrInvalidSource, raw)
 	}
@@ -617,6 +631,10 @@ func validateSCPURL(raw string) error {
 		return fmt.Errorf("%w: invalid git@host:path source %q", ErrInvalidSource, raw)
 	}
 
+	if strings.EqualFold(host, "skills.sh") {
+		return fmt.Errorf("%w: skills.sh host is not allowed in ars.json: %q", ErrInvalidSource, raw)
+	}
+
 	if isInvalidSCPRepoPath(repoPath) {
 		return fmt.Errorf("%w: invalid repository path in %q", ErrInvalidSource, raw)
 	}
@@ -632,7 +650,7 @@ func isInvalidSCPRepoPath(repoPath string) bool {
 	}
 
 	lower := strings.ToLower(repoPath)
-	if strings.HasPrefix(lower, "ext::") || strings.Contains(repoPath, "://") {
+	if strings.HasPrefix(lower, "ext::") || strings.Contains(repoPath, "://") || strings.Contains(repoPath, "::") || strings.ContainsAny(repoPath, "?#") {
 		return true
 	}
 

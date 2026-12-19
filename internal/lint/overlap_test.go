@@ -49,3 +49,24 @@ func TestFindOverlappingTriggersDistinct(t *testing.T) {
 		t.Fatalf("got %d findings (%+v), want 0 for distinct descriptions", len(findings), findings)
 	}
 }
+
+func TestFindOverlappingTriggersEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	if findings := findOverlappingTriggers(nil, 0.5); len(findings) != 0 {
+		t.Fatalf("findOverlappingTriggers(nil) = %+v, want empty", findings)
+	}
+
+	single := []overlapDoc{{skill: "only", description: "go testing utilities", descriptionLine: 3}}
+	if findings := findOverlappingTriggers(single, 0.5); len(findings) != 0 {
+		t.Fatalf("findOverlappingTriggers(single) = %+v, want empty", findings)
+	}
+
+	zeroNorm := []overlapDoc{
+		{skill: "a", description: "!!!", descriptionLine: 3},
+		{skill: "b", description: "???", descriptionLine: 3},
+	}
+	if findings := findOverlappingTriggers(zeroNorm, 0.0); len(findings) != 0 {
+		t.Fatalf("findOverlappingTriggers(zero-norm) = %+v, want empty", findings)
+	}
+}

@@ -30,6 +30,7 @@ const (
 	flagFromProject = "from-project"
 )
 
+// profileSubcommands lists supported "ars profile" subcommands in display order.
 var profileSubcommands = []string{
 	profileSubList,
 	profileSubShow,
@@ -563,8 +564,8 @@ func pickProfileSkills(req profileEditReq) ([]string, bool, error) {
 		return nil, false, err
 	}
 
-	selections, err := RunPicker(
-		req.env.stdin,
+	selections, err := runPickerWithScanner(
+		req.env.scanner(),
 		req.env.stderr,
 		items,
 		PickerOptions{

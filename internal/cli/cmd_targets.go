@@ -24,6 +24,7 @@ const (
 	targetsSubRemove = "remove"
 )
 
+// targetsSubcommands lists supported "ars targets" subcommands in display order.
 var targetsSubcommands = []string{
 	targetsSubList,
 	targetsSubAdd,

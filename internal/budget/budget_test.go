@@ -258,3 +258,26 @@ func TestCalculateRejectsPathTraversalSkillName(t *testing.T) {
 		t.Fatalf("Calculate(traversal) err = %v, want fsx.ErrPathEscape", err)
 	}
 }
+
+func TestHeaviestSkillsEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	if got := HeaviestSkills(nil, 5); len(got) != 0 {
+		t.Fatalf("HeaviestSkills(nil, 5) = %v, want empty", got)
+	}
+
+	items := []SkillUsage{
+		{Name: "zero", MetadataTokens: 0},
+		{Name: "b", MetadataTokens: 10},
+		{Name: "a", MetadataTokens: 10},
+		{Name: "c", MetadataTokens: 20},
+	}
+	if got := HeaviestSkills(items, 0); len(got) != 0 {
+		t.Fatalf("HeaviestSkills(items, 0) = %v, want empty", got)
+	}
+
+	got := HeaviestSkills(items, 3)
+	if len(got) != 3 || got[0].Name != "c" || got[1].Name != "a" || got[2].Name != "b" {
+		t.Fatalf("HeaviestSkills(items, 3) = %+v, want [c a b]", got)
+	}
+}

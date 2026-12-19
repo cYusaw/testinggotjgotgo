@@ -15,6 +15,7 @@ import (
 	"github.com/not-lucky/ars/internal/schema"
 )
 
+// flagProject names the --project flag that scopes config operations to ars.json.
 const flagProject = "project"
 
 // runConfigProject dispatches "ars config --project" subcommands, enforcing
@@ -309,7 +310,7 @@ func mutateProjectIgnoreMode(
 		changed:       changed,
 	})
 	if err != nil {
-		return &RuntimeError{Message: err.Error(), Err: err}
+		return mapProjectError(err)
 	}
 
 	if lock != nil {

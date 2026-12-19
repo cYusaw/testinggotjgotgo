@@ -810,7 +810,7 @@ func inspectFetchedSkill(skillDir string) (int, int64, []string, string, error) 
 
 	desc := ""
 
-	if data, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md")); err == nil { //nolint:gosec // validated skill dir
+	if data, err := fsx.ReadFileContained(skillDir, "SKILL.md"); err == nil {
 		if parsed, parseErr := skill.ParseSkillMD(data); parseErr == nil {
 			desc = parsed.Description
 		}

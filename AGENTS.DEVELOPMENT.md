@@ -63,7 +63,7 @@ nix run . -- --version
 
 ## 4. Dependency & Lockfile Rules
 
-- `go.mod` starts with zero external dependencies (`vendorHash = null` in `flake.nix`).
+- `go.mod` pins two external dependencies (`github.com/yuin/goldmark` and `go.yaml.in/yaml/v3`), with `vendorHash` maintained in `flake.nix`.
 - Do not add Go dependencies or update `flake.lock` without explicit user approval (`AGENTS.md` §1).
 - When a Go dependency is approved, update `go.mod`/`go.sum` via `nix develop --command go mod tidy` and update `vendorHash` in `flake.nix` accordingly. Never hand-edit `go.sum` or `flake.lock`.
 

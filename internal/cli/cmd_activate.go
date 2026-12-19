@@ -262,8 +262,8 @@ func pickActivateSkills(req activateResolveReq) ([]string, bool, error) {
 		return nil, empty, err
 	}
 
-	selections, err := RunPicker(
-		req.env.stdin,
+	selections, err := runPickerWithScanner(
+		req.env.scanner(),
 		req.env.stderr,
 		items,
 		PickerOptions{

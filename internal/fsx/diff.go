@@ -10,6 +10,7 @@ package fsx
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -165,9 +166,9 @@ func snapshotDir(dir string) (map[string]dirSnapshotEntry, error) {
 			continue
 		}
 
-		data, err := os.ReadFile(e.fullPath)
+		data, err := readRegularSnapshotFile(e.fullPath, e.relPath)
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", e.relPath, err)
+			return nil, err
 		}
 
 		snap[e.relPath] = dirSnapshotEntry{
@@ -178,6 +179,34 @@ func snapshotDir(dir string) (map[string]dirSnapshotEntry, error) {
 	}
 
 	return snap, nil
+}
+
+// readRegularSnapshotFile opens path, verifies the opened descriptor is a
+// regular file (closing the TOCTOU window between walk and read), and reads
+// its contents.
+func readRegularSnapshotFile(fullPath, relPath string) ([]byte, error) {
+	f, err := os.Open(fullPath) //nolint:gosec // fullPath comes from collectSkillEntries inside dir
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", relPath, err)
+	}
+
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", relPath, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: %w", relPath, ErrNotRegularFile)
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", relPath, err)
+	}
+
+	return data, nil
 }
 
 // mergeSortedKeys returns the sorted union of keys from a and b.

@@ -760,3 +760,14 @@ func TestParseSkillMDMultilineQuotedPostIndentTab(t *testing.T) {
 		t.Errorf("Description = %q, want %q", got.Description, "ab")
 	}
 }
+
+func TestParseSkillMDRejectsNonScalarKey(t *testing.T) {
+	t.Parallel()
+
+	content := []byte("---\n? [a, b]\n: val\nname: demo\ndescription: demo desc\n---\nbody\n")
+
+	_, err := ParseSkillMD(content)
+	if !errors.Is(err, ErrInvalidFrontmatter) {
+		t.Fatalf("ParseSkillMD(non-scalar key) err = %v, want ErrInvalidFrontmatter", err)
+	}
+}

@@ -376,3 +376,23 @@ func TestProfileCreateFromProjectUsesEffectiveActiveSkills(t *testing.T) {
 		)
 	}
 }
+
+func TestIsSkillInstalledRejectsInvalidNames(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	for _, name := range []string{"", "../outside", "a/b", "Bad_Name"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			installed, err := IsSkillInstalled(homeDir, name)
+			if err == nil {
+				t.Fatalf("IsSkillInstalled(%q) = (%v, nil), want error", name, installed)
+			}
+
+			if installed {
+				t.Fatalf("IsSkillInstalled(%q) returned true on error", name)
+			}
+		})
+	}
+}

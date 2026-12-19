@@ -235,7 +235,7 @@ func fetchCommitSHA(ctx context.Context, repoURL, sha, destDir string) (string, 
 				return "", "", fallbackErr
 			}
 
-			return "", "", err
+			return "", "", errors.Join(err, fallbackErr)
 		}
 	}
 
@@ -629,10 +629,11 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 
 	cmd.Env = sanitizedGitEnv(os.Environ())
 
-	var stdout, stderr bytes.Buffer
+	stdout := newLimitedBuffer(maxGitOutputBytes)
+	stderr := newLimitedBuffer(maxGitOutputBytes)
 
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -648,6 +649,42 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 	}
 
 	return stdout.String(), stderr.String(), nil
+}
+
+// maxGitOutputBytes caps captured stdout and stderr per git subprocess so a
+// misbehaving remote or hook cannot exhaust memory before timeout.
+const maxGitOutputBytes = 16 << 20
+
+// limitedBuffer wraps bytes.Buffer and silently discards bytes beyond limit
+// while reporting len(p) to callers so git subprocesses never fail with a
+// spurious short-write error on verbose output.
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+// newLimitedBuffer returns a limitedBuffer retaining up to limit bytes.
+func newLimitedBuffer(limit int) *limitedBuffer {
+	return &limitedBuffer{limit: limit}
+}
+
+// Write appends up to the remaining capacity to buf and discards any overflow.
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	remaining := b.limit - b.buf.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			_, _ = b.buf.Write(p[:remaining])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+
+	return len(p), nil
+}
+
+// String returns the retained output.
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
 }
 
 // sanitizedGitEnv strips repository-override variables (such as GIT_DIR and

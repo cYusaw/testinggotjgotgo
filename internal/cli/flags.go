@@ -13,6 +13,7 @@ import (
 	"github.com/not-lucky/ars/internal/naming"
 )
 
+// cmdHelpName is the canonical name of the built-in help command.
 const cmdHelpName = "help"
 
 // FlagKind identifies the value type of a CLI flag definition.

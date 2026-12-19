@@ -31,6 +31,7 @@ const (
 	configSubPath   = "path"
 )
 
+// configSubcommands lists supported "ars config" subcommands in display order.
 var configSubcommands = []string{
 	configSubList,
 	configSubGet,

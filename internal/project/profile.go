@@ -528,6 +528,10 @@ func newProfileMutationResult(profile string) ProfileMutationResult {
 // IsSkillInstalled reports whether <homeDir>/store/<name> exists without
 // dereferencing symlinks.
 func IsSkillInstalled(homeDir, name string) (bool, error) {
+	if err := naming.ValidateSkillName(name); err != nil {
+		return false, fmt.Errorf("invalid skill name %q: %w", name, err)
+	}
+
 	return isSkillInstalled(filepath.Join(homeDir, StoreDirName), name)
 }
 

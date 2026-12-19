@@ -135,6 +135,16 @@ _ars_dynamic() {
   ars "${ctx_args[@]}" __complete "$topic" 2>/dev/null
 }
 
+_ars_compgen_paths() {
+  local mode="$1"
+  local cur="$2"
+  local line
+  COMPREPLY=()
+  while IFS= read -r line; do
+    COMPREPLY+=("$line")
+  done < <(compgen "$mode" -- "$cur")
+}
+
 _ars() {
   local cur prev cmd subcmd
   cur="${COMP_WORDS[COMP_CWORD]}"
@@ -150,7 +160,7 @@ _ars() {
   while [[ $i -lt $COMP_CWORD ]]; do
     local w="${COMP_WORDS[i]}"
     case "$w" in
-      --home|--cwd|-C) ((i += 2)); continue ;;
+      --home|--cwd|-C|--name|--skill|-s|--ref|--subpath|--owner|--limit|--backup|--file|--description|--keep|--max|--rule|--ignore|--on-conflict|--kind|--sort|--dir|--targets|--target|-p|--profile) ((i += 2)); continue ;;
       -*) ((i++)); continue ;;
     esac
     if [[ -z "$cmd" ]]; then
@@ -165,7 +175,7 @@ _ars() {
 
   case "$prev" in
     --home|--cwd|-C|--dir|--targets|--target)
-      COMPREPLY=( $(compgen -d -- "$cur") )
+      _ars_compgen_paths -d "$cur"
       return 0
       ;;
     -p|--profile)
@@ -243,7 +253,7 @@ _ars() {
       COMPREPLY=( $(compgen -W "{{COMMANDS}}" -- "$cur") )
       ;;
     add|import|link)
-      COMPREPLY=( $(compgen -f -- "$cur") )
+      _ars_compgen_paths -f "$cur"
       ;;
     enable|disable|remove|rm|update|up|show|edit|path|lint|budget)
       COMPREPLY=( $(compgen -W "$(_ars_dynamic skills)" -- "$cur") )
@@ -267,7 +277,7 @@ _ars() {
       if [[ -z "$subcmd" ]]; then
         COMPREPLY=( $(compgen -W "list add rm remove" -- "$cur") )
       elif [[ "$subcmd" == "add" ]]; then
-        COMPREPLY=( $(compgen -d -- "$cur") )
+        _ars_compgen_paths -d "$cur"
       elif [[ "$subcmd" == "rm" || "$subcmd" == "remove" ]]; then
         COMPREPLY=( $(compgen -W "$(_ars_dynamic targets)" -- "$cur") )
       fi
@@ -337,7 +347,7 @@ _ars() {
   while (( i < CURRENT )); do
     local w="${words[i]}"
     case "$w" in
-      --home|--cwd|-C) (( i += 2 )); continue ;;
+      --home|--cwd|-C|--name|--skill|-s|--ref|--subpath|--owner|--limit|--backup|--file|--description|--keep|--max|--rule|--ignore|--on-conflict|--kind|--sort|--dir|--targets|--target|-p|--profile) (( i += 2 )); continue ;;
       -*) (( i++ )); continue ;;
     esac
     if [[ -z "$cmd" ]]; then
@@ -501,7 +511,7 @@ function __ars_positionals
   while test $i -le (count $tokens)
     set -l tok $tokens[$i]
     switch $tok
-      case --home --cwd -C
+      case --home --cwd -C --name --skill -s --ref --subpath --owner --limit --backup --file --description --keep --max --rule --ignore --on-conflict --kind --sort --dir --targets --target -p --profile
         set i (math $i + 2)
         continue
       case '-*'
@@ -511,8 +521,8 @@ function __ars_positionals
     echo $tok
     set i (math $i + 1)
   end
-# done
-  end
+  return 0
+end
 
 function __ars_no_cmd
   test (count (__ars_positionals)) -eq 0
@@ -552,8 +562,8 @@ complete -c ars -s y -l yes -d 'Skip interactive confirmation prompts'
 complete -c ars -s q -l quiet -d 'Suppress non-essential output'
 complete -c ars -s v -l verbose -d 'Log detailed operations to stderr'
 complete -c ars -l no-color -d 'Disable ANSI color output'
-complete -c ars -l home -r -F -d 'Override library home directory'
-complete -c ars -s C -l cwd -r -F -d 'Run as if started in directory'
+complete -c ars -l home -r -a '(__fish_complete_directories)' -d 'Override library home directory'
+complete -c ars -s C -l cwd -r -a '(__fish_complete_directories)' -d 'Run as if started in directory'
 complete -c ars -s h -l help -d 'Show help'
 complete -c ars -s V -l version -d 'Print version'
 
@@ -590,11 +600,11 @@ complete -c ars -n '__ars_is_cmd import' -l on-conflict -r -a '{{ON_CONFLICT}}'
 complete -c ars -n '__ars_is_cmd import' -s f -l force
 
 # init
-complete -c ars -n '__ars_is_cmd init' -l targets -r -F
-complete -c ars -n '__ars_is_cmd init' -l target -r -F
+complete -c ars -n '__ars_is_cmd init' -l targets -r -a '(__fish_complete_directories)'
+complete -c ars -n '__ars_is_cmd init' -l target -r -a '(__fish_complete_directories)'
 complete -c ars -n '__ars_is_cmd init' -s p -l profile -r -a '(__ars_dynamic profiles)'
 complete -c ars -n '__ars_is_cmd init' -l ignore -r -a '{{IGNORE_MODES}}'
-complete -c ars -n '__ars_is_cmd init' -l dir -r -F
+complete -c ars -n '__ars_is_cmd init' -l dir -r -a '(__fish_complete_directories)'
 complete -c ars -n '__ars_is_cmd init' -l adopt
 complete -c ars -n '__ars_is_cmd init' -l on-conflict -r -a '{{ON_CONFLICT}}'
 complete -c ars -n '__ars_is_cmd init' -s f -l force
@@ -676,7 +686,7 @@ complete -c ars -n '__ars_is_cmd backups backup' -s f -l force
 complete -c ars -n '__ars_is_cmd config' -l project
 complete -c ars -n '__ars_is_cmd profile profiles' -l from-project
 complete -c ars -n '__ars_is_cmd profile profiles' -s f -l force
-complete -c ars -n '__ars_is_subcmd targets add; or __ars_is_subcmd target add' -F
+complete -c ars -n '__ars_is_subcmd targets add; or __ars_is_subcmd target add' -a '(__fish_complete_directories)'
 
 # Dynamic positional completions via ars __complete
 complete -c ars -n '__ars_is_cmd enable disable remove rm update up show edit path lint budget' -a '(__ars_dynamic skills)'
@@ -692,7 +702,14 @@ const powerShellTemplate = `# PowerShell completion for ars
 Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
-    $tokens = $commandAst.CommandElements | ForEach-Object { $_.Extent.Text }
+    $preceding = @()
+    $elements = $commandAst.CommandElements
+    for ($i = 1; $i -lt $elements.Count; $i++) {
+        $el = $elements[$i]
+        if ($el.Extent.EndOffset -gt $cursorPosition) { continue }
+        if ($wordToComplete -ne '' -and $el.Extent.StartOffset -le $cursorPosition -and $el.Extent.EndOffset -ge $cursorPosition) { continue }
+        $preceding += $el.Extent.Text
+    }
     $globalFlags = @({{GLOBAL_FLAGS}})
     $commands = @({{COMMANDS_ALL}})
     $canonicalCommands = @({{COMMANDS}})
@@ -704,13 +721,14 @@ Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
     $configKeys = @({{CONFIG_KEYS}})
     $lintRules = @({{LINT_RULES}})
     $doctorChecks = @({{DOCTOR_CHECKS}})
+    $valueFlags = @('--home','--cwd','-C','--name','--skill','-s','--ref','--subpath','--owner','--limit','--backup','--file','--description','--keep','--max','--rule','--ignore','--on-conflict','--kind','--sort','--dir','--targets','--target','-p','--profile')
 
     $ctxArgs = @()
-    for ($i = 1; $i -lt $tokens.Count; $i++) {
-        $tok = $tokens[$i]
-        if ($tok -in @('--home','--cwd','-C') -and ($i + 1) -lt $tokens.Count) {
+    for ($i = 0; $i -lt $preceding.Count; $i++) {
+        $tok = $preceding[$i]
+        if ($tok -in @('--home','--cwd','-C') -and ($i + 1) -lt $preceding.Count) {
             $ctxArgs += $tok
-            $ctxArgs += $tokens[$i + 1]
+            $ctxArgs += $preceding[$i + 1]
             $i++
             continue
         }
@@ -730,10 +748,9 @@ Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
     $cmd = $null
     $subcmd = $null
     $posAfterSub = 0
-    for ($i = 1; $i -lt $tokens.Count; $i++) {
-        $t = $tokens[$i]
-        if ($t -eq $wordToComplete -and $i -eq ($tokens.Count - 1)) { break }
-        if ($t -in @('--home','--cwd','-C')) { $i++; continue }
+    for ($i = 0; $i -lt $preceding.Count; $i++) {
+        $t = $preceding[$i]
+        if ($t -in $valueFlags) { $i++; continue }
         if ($t.StartsWith('-')) { continue }
         if (-not $cmd) { $cmd = $t }
         elseif (-not $subcmd) { $subcmd = $t }
@@ -741,9 +758,8 @@ Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
     }
 
     $prev = ''
-    if ($tokens.Count -ge 2) {
-        if ($wordToComplete -eq '') { $prev = $tokens[$tokens.Count - 1] }
-        elseif ($tokens.Count -ge 3) { $prev = $tokens[$tokens.Count - 2] }
+    if ($preceding.Count -ge 1) {
+        $prev = $preceding[$preceding.Count - 1]
     }
 
     $candidates = @()

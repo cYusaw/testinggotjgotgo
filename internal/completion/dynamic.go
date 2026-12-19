@@ -52,41 +52,58 @@ func CompleteTopic(topic, homeDir, workDir string) []string {
 
 // completeSkills reads lock.json and returns sorted valid skill names.
 func completeSkills(homeDir string) []string {
-	if homeDir == "" {
+	lockPath := regularHomeFile(homeDir, "lock.json")
+	if lockPath == "" {
 		return nil
 	}
 
-	lf, err := schema.LoadLockFile(filepath.Join(homeDir, "lock.json"))
-	if err != nil || lf == nil || len(lf.Skills) == 0 {
+	lf, err := schema.LoadLockFile(lockPath)
+	if err != nil || lf == nil {
 		return nil
 	}
 
-	out := make([]string, 0, len(lf.Skills))
-	for name := range lf.Skills {
-		if naming.ValidateSkillName(name) == nil {
-			out = append(out, name)
-		}
-	}
-
-	slices.Sort(out)
-
-	return out
+	return sortedValidKeys(lf.Skills, naming.ValidateSkillName)
 }
 
 // completeProfiles reads config.json and returns sorted valid profile names.
 func completeProfiles(homeDir string) []string {
+	cfgPath := regularHomeFile(homeDir, "config.json")
+	if cfgPath == "" {
+		return nil
+	}
+
+	cfg, err := schema.LoadConfig(cfgPath)
+	if err != nil || cfg == nil {
+		return nil
+	}
+
+	return sortedValidKeys(cfg.Profiles, naming.ValidateProfileName)
+}
+
+// regularHomeFile resolves filepath.Join(homeDir, name) only when homeDir is
+// non-empty and the target is a regular non-symlink file.
+func regularHomeFile(homeDir, name string) string {
 	if homeDir == "" {
+		return ""
+	}
+
+	p := filepath.Join(homeDir, name)
+	if !isRegularNoSymlink(p) {
+		return ""
+	}
+
+	return p
+}
+
+// sortedValidKeys extracts keys from m that satisfy validate, sorted ascending.
+func sortedValidKeys[V any](m map[string]V, validate func(string) error) []string {
+	if len(m) == 0 {
 		return nil
 	}
 
-	cfg, err := schema.LoadConfig(filepath.Join(homeDir, "config.json"))
-	if err != nil || cfg == nil || len(cfg.Profiles) == 0 {
-		return nil
-	}
-
-	out := make([]string, 0, len(cfg.Profiles))
-	for name := range cfg.Profiles {
-		if naming.ValidateProfileName(name) == nil {
+	out := make([]string, 0, len(m))
+	for name := range m {
+		if validate(name) == nil {
 			out = append(out, name)
 		}
 	}
@@ -99,6 +116,10 @@ func completeProfiles(homeDir string) []string {
 // completeTargets locates the enclosing project's ars.json and returns sorted
 // normalized target paths.
 func completeTargets(workDir string) []string {
+	if workDir == "" {
+		return nil
+	}
+
 	root, err := project.FindProjectRoot(workDir)
 	if err != nil {
 		return nil
@@ -193,4 +214,14 @@ func isNonSymlinkDir(path string) bool {
 	}
 
 	return info.Mode().IsDir()
+}
+
+// isRegularNoSymlink reports whether path exists as a regular file (not a symlink).
+func isRegularNoSymlink(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+
+	return info.Mode().IsRegular()
 }

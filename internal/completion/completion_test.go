@@ -244,3 +244,131 @@ func TestCompleteTopic_UnknownTopic(t *testing.T) {
 		t.Errorf("CompleteTopic(unknown) = %v, want empty", got)
 	}
 }
+
+func TestCompleteTopic_SymlinksEmptyWorkDirAndInvalidDates(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	// Write valid lock/config outside homeDir and symlink them into homeDir.
+	outsideLock := filepath.Join(outsideDir, "lock.json")
+	if err := os.WriteFile(outsideLock, []byte(`{"schemaVersion":1,"skills":{"leaked-skill":{"kind":"local","source":"/tmp/x"}}}`), 0o600); err != nil {
+		t.Fatalf("write outside lock: %v", err)
+	}
+
+	outsideCfg := filepath.Join(outsideDir, "config.json")
+	if err := os.WriteFile(outsideCfg, []byte(`{"schemaVersion":1,"profiles":{"leaked-profile":["a"]}}`), 0o600); err != nil {
+		t.Fatalf("write outside config: %v", err)
+	}
+
+	if err := os.Symlink(outsideLock, filepath.Join(homeDir, "lock.json")); err != nil {
+		t.Fatalf("symlink lock.json: %v", err)
+	}
+
+	if err := os.Symlink(outsideCfg, filepath.Join(homeDir, "config.json")); err != nil {
+		t.Fatalf("symlink config.json: %v", err)
+	}
+
+	if got := CompleteTopic(TopicSkills, homeDir, ""); len(got) != 0 {
+		t.Errorf("symlinked lock.json skills = %v, want empty", got)
+	}
+
+	if got := CompleteTopic(TopicProfiles, homeDir, ""); len(got) != 0 {
+		t.Errorf("symlinked config.json profiles = %v, want empty", got)
+	}
+
+	// Empty workDir must not fall back to process cwd.
+	if got := CompleteTopic(TopicTargets, homeDir, ""); len(got) != 0 {
+		t.Errorf("empty workDir targets = %v, want empty", got)
+	}
+
+	// Invalid calendar date in backup directory name must be ignored.
+	backupsDir := filepath.Join(homeDir, "backups", "skills")
+	if err := os.MkdirAll(filepath.Join(backupsDir, "react-20269999T999999Z"), 0o750); err != nil {
+		t.Fatalf("mkdir invalid date backup: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(backupsDir, "valid-skill-20261219T120000Z-2"), 0o750); err != nil {
+		t.Fatalf("mkdir valid collision backup: %v", err)
+	}
+
+	got := CompleteTopic(TopicBackupSkills, homeDir, "")
+	if !slices.Equal(got, []string{"valid-skill"}) {
+		t.Errorf("backup-skills = %v, want [valid-skill]", got)
+	}
+}
+
+func findBashWithCompgen(t *testing.T) string {
+	t.Helper()
+
+	if exec.CommandContext(t.Context(), "bash", "-c", "type compgen >/dev/null 2>&1").Run() == nil {
+		return "bash"
+	}
+
+	if exec.CommandContext(t.Context(), "/usr/bin/bash", "-c", "type compgen >/dev/null 2>&1").Run() == nil {
+		return "/usr/bin/bash"
+	}
+
+	return ""
+}
+
+func TestBashScript_ValueFlagsAndSpacedPaths(t *testing.T) {
+	t.Parallel()
+
+	bashBin := findBashWithCompgen(t)
+	if bashBin == "" {
+		t.Skip("bash with programmable completion not available")
+	}
+
+	script, err := Script(ShellBash)
+	if err != nil {
+		t.Fatalf("Script(bash): %v", err)
+	}
+
+	tmpDir := t.TempDir()
+
+	spacedDir := filepath.Join(tmpDir, "my dir with spaces")
+	if err := os.MkdirAll(spacedDir, 0o750); err != nil {
+		t.Fatalf("mkdir spacedDir: %v", err)
+	}
+
+	// 1. Verify value-taking flag (--keep 5) does not consume subcmd slot.
+	// 2. Verify _ars_compgen_paths preserves directory names containing spaces.
+	driver := script + `
+COMP_WORDS=(ars backups --keep 5 "")
+COMP_CWORD=4
+_ars
+printf 'SUB:%s\n' "${COMPREPLY[@]}"
+cd "$TEST_TMPDIR" || exit 1
+COMP_WORDS=(ars --home "my")
+COMP_CWORD=2
+_ars
+printf 'DIR:%s\n' "${COMPREPLY[@]}"
+`
+
+	var cmd *exec.Cmd
+	if bashBin == "/usr/bin/bash" {
+		cmd = exec.CommandContext(t.Context(), "/usr/bin/bash", "-s")
+	} else {
+		cmd = exec.CommandContext(t.Context(), "bash", "-s")
+	}
+
+	cmd.Stdin = strings.NewReader(driver)
+
+	cmd.Env = append(os.Environ(), "TEST_TMPDIR="+tmpDir)
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash driver failed: %v\n%s", err, string(out))
+	}
+
+	text := string(out)
+	if !strings.Contains(text, "SUB:list\n") || !strings.Contains(text, "SUB:prune\n") {
+		t.Errorf("expected backups subcommands after --keep 5, got:\n%s", text)
+	}
+
+	if !strings.Contains(text, "DIR:my dir with spaces\n") {
+		t.Errorf("expected unsplit spaced directory name, got:\n%s", text)
+	}
+}

@@ -643,8 +643,15 @@ func TestAdd_RejectsSymlinkSubpath(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
+	writeTestSkill(t, filepath.Join(realSub, "nested"), "nested", "Nested skill.")
+
 	_, err := resolveContainedSubpath(fetchDir, "link-sub")
 	if !errors.Is(err, gitx.ErrInvalidSource) {
 		t.Fatalf("resolveContainedSubpath(symlink) err = %v, want gitx.ErrInvalidSource", err)
+	}
+
+	_, err = resolveContainedSubpath(fetchDir, "link-sub/nested")
+	if !errors.Is(err, gitx.ErrInvalidSource) {
+		t.Fatalf("resolveContainedSubpath(intermediate symlink) err = %v, want gitx.ErrInvalidSource", err)
 	}
 }

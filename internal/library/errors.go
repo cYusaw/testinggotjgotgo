@@ -374,7 +374,7 @@ type AddCollisionError struct {
 func (e *AddCollisionError) Error() string {
 	if e.SameSource {
 		if e.ChangeSummary != "" {
-			return fmt.Sprintf("skill %q already exists with different content (%s)", e.Skill, e.ChangeSummary)
+			return fmt.Sprintf("skill %q already exists from the same source (%s)", e.Skill, e.ChangeSummary)
 		}
 
 		return fmt.Sprintf("skill %q already exists from the same source with different content", e.Skill)

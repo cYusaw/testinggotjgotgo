@@ -368,33 +368,52 @@ func resolveContainedSubpath(fetchDir, subpath string) (string, error) {
 		_ = root.Close()
 	}()
 
-	info, err := root.Lstat(subpath)
+	cur := ""
+	for seg := range strings.SplitSeq(subpath, "/") {
+		if cur == "" {
+			cur = seg
+		} else {
+			cur += "/" + seg
+		}
+
+		if err := verifySubpathComponent(root, subpath, cur); err != nil {
+			return "", err
+		}
+	}
+
+	return filepath.Join(fetchDir, filepath.FromSlash(subpath)), nil
+}
+
+// verifySubpathComponent checks that one path prefix inside root exists, is
+// not a symlink, and is a directory.
+func verifySubpathComponent(root *os.Root, fullSubpath, prefix string) error {
+	info, err := root.Lstat(prefix)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", &gitx.SourceError{
-				Message: fmt.Sprintf("subpath %q does not exist in repository", subpath),
+			return &gitx.SourceError{
+				Message: fmt.Sprintf("subpath %q does not exist in repository", fullSubpath),
 			}
 		}
 
-		return "", &gitx.SourceError{
-			Message: fmt.Sprintf("invalid subpath %q: %v", subpath, err),
+		return &gitx.SourceError{
+			Message: fmt.Sprintf("invalid subpath %q: %v", fullSubpath, err),
 		}
 	}
 
 	if info.Mode()&os.ModeSymlink != 0 {
-		return "", &gitx.SourceError{
-			Message: fmt.Sprintf("subpath %q must not be a symlink", subpath),
+		return &gitx.SourceError{
+			Message: fmt.Sprintf("subpath %q must not traverse a symlink", fullSubpath),
 			Hint:    "pass the real directory path inside the repository",
 		}
 	}
 
 	if !info.IsDir() {
-		return "", &gitx.SourceError{
-			Message: fmt.Sprintf("subpath %q is not a directory", subpath),
+		return &gitx.SourceError{
+			Message: fmt.Sprintf("subpath %q is not a directory", fullSubpath),
 		}
 	}
 
-	return filepath.Join(fetchDir, filepath.FromSlash(subpath)), nil
+	return nil
 }
 
 // buildDiscoverSourceInfo constructs DiscoverSourceInfo from a resolved source.

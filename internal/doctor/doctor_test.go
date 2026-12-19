@@ -436,6 +436,12 @@ func assertDryRunLeavesDiskUntouched(t *testing.T, f fixFixturePaths) {
 		}
 	}
 
+	assertDryRunDiskState(t, f)
+}
+
+func assertDryRunDiskState(t *testing.T, f fixFixturePaths) {
+	t.Helper()
+
 	if _, err := os.Lstat(f.danglingManaged); err != nil {
 		t.Fatalf("dry-run must not remove %s: %v", f.danglingManaged, err)
 	}

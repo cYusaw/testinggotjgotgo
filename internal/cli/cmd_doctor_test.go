@@ -68,7 +68,7 @@ func TestDoctorCLI_AC14_FixDanglingManagedKeepUnmanagedAndHintFetch(t *testing.T
 	ignoreMode := "none"
 	m := schema.NewManifest()
 	m.IgnoreMode = &ignoreMode
-	m.Targets = []string{".agents/skills"}
+	m.Targets = []string{testTargetAgents}
 	m.Enabled = []string{"remote-skill"}
 	m.Sources["remote-skill"] = schema.SourceEntry{Source: "org/repo", Subpath: "remote-skill"}
 
@@ -125,7 +125,7 @@ func setupUnmanagedSymlinkFixture(t *testing.T) (string, string) {
 	ignoreMode := "none"
 	m := schema.NewManifest()
 	m.IgnoreMode = &ignoreMode
-	m.Targets = []string{".agents/skills"}
+	m.Targets = []string{testTargetAgents}
 
 	if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
 		t.Fatalf("save manifest: %v", err)
@@ -418,7 +418,7 @@ func saveAllFifteenCLIMetadata(t *testing.T, homeDir, projDir, gitOrigHash, brok
 	ignoreMode := "gitignore"
 	m := schema.NewManifest()
 	m.IgnoreMode = &ignoreMode
-	m.Targets = []string{".agents/skills"}
+	m.Targets = []string{testTargetAgents}
 	m.Profiles = []string{"attached-prof"}
 	m.Enabled = []string{"missing-link-skill", "mispointed-skill", "missing-from-store"}
 	m.Sources["missing-from-store"] = schema.SourceEntry{Source: "org/repo", Subpath: "missing-from-store"}
@@ -586,7 +586,7 @@ func TestDoctorCLI_HelpAndJSONQuiet(t *testing.T) {
 func runGitCLIForDoctorTest(t *testing.T, dir string, args ...string) {
 	t.Helper()
 
-	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper invoking git with static test arguments
 	cmd.Dir = dir
 
 	out, err := cmd.CombinedOutput()
@@ -623,10 +623,10 @@ func TestDoctorCLI_FixLinkedWorktreeWarning(t *testing.T) {
 		t.Fatalf("save lockfile: %v", err)
 	}
 
-	ignoreMode := "exclude"
+	ignoreMode := schema.IgnoreModeExclude
 	m := schema.NewManifest()
 	m.IgnoreMode = &ignoreMode
-	m.Targets = []string{".agents/skills"}
+	m.Targets = []string{testTargetAgents}
 	m.Enabled = []string{"good-skill"}
 
 	if err := schema.SaveManifest(filepath.Join(wtDir, project.ManifestFilename), homeDir, m); err != nil {

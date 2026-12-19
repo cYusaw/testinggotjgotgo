@@ -810,3 +810,110 @@ func TestUpdate_ExitPrecedenceFetchErrorOverExecGateAndLockJSONDrift(t *testing.
 	})
 	assertSingleItemStatus(t, resDrift, 3, UpdateStatusSkippedDrift)
 }
+
+func TestUpdate_RejectsGitRevSpecMetacharacters(t *testing.T) {
+	t.Parallel()
+
+	for _, badRef := range []string{"v1..v2", "main@{0}", "foo:bar", "a~1", "b^2", "c*d"} {
+		if err := ValidateUpdateRef(badRef); err == nil {
+			t.Fatalf("ValidateUpdateRef(%q) = nil, want *UpdateUsageError", badRef)
+		} else if _, ok := errors.AsType[*UpdateUsageError](err); !ok {
+			t.Fatalf("ValidateUpdateRef(%q) err = %v, want *UpdateUsageError", badRef, err)
+		}
+	}
+}
+
+func TestUpdate_LocalRelativeSourcePathAndEmptyHash(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "rel-skill")
+	writeTestSkill(t, srcDir, "rel-skill", "v1.")
+
+	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	setLocalSourcePathForTest(t, homeDir, "rel-skill", "relative/path")
+	assertSingleItemStatus(t, mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"rel-skill"}}), 3, UpdateStatusSkippedError)
+
+	// Restore valid absolute sourcePath, then clear contentHash to verify local-edit guard triggers.
+	setLocalSourcePathForTest(t, homeDir, "rel-skill", srcDir)
+
+	lf, err := schema.LoadLockFile(LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("LoadLockFile: %v", err)
+	}
+
+	e := lf.Skills["rel-skill"]
+	e.ContentHash = ""
+	lf.Skills["rel-skill"] = e
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
+	writeTestSkill(t, srcDir, "rel-skill", "v2.")
+	assertSingleItemStatus(t, mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"rel-skill"}}), 3, UpdateStatusSkippedEdited)
+}
+
+func TestUpdate_DiffOnMatchingLocalEditAndMixedURLDedupe(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "same-edit")
+	writeTestSkill(t, srcDir, "same-edit", "v1.")
+
+	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	lf, err := schema.LoadLockFile(LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("LoadLockFile: %v", err)
+	}
+
+	e := lf.Skills["same-edit"]
+	e.ContentHash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	lf.Skills["same-edit"] = e
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
+	resDiff := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"same-edit"}, Diff: true})
+	assertSingleItemStatus(t, resDiff, 0, UpdateStatusUpToDate)
+
+	if len(resDiff.Warnings) == 0 || !strings.Contains(resDiff.Warnings[0], "--force") {
+		t.Fatalf("expected --force warning on matching local-edit diff, got %+v", resDiff.Warnings)
+	}
+
+	mono := newUpdateTestRepo(t, map[string]string{
+		"a/" + skillMDFilename: "---\nname: sa\ndescription: A v1.\n---\n",
+		"b/" + skillMDFilename: "---\nname: sb\ndescription: B v1.\n---\n",
+	}, nil)
+	c1 := strings.TrimSpace(runGitTest(t, mono.workDir, "rev-parse", "HEAD"))
+
+	installGitSkillFixture(t, homeDir, "sa", "https://github.com/example/mono", "a", "main", false, c1, filepath.Join(mono.workDir, "a"))
+	installGitSkillFixture(t, homeDir, "sb", "git@github.com:example/mono.git", "b", "main", false, c1, filepath.Join(mono.workDir, "b"))
+
+	mono.commitFiles(t, "v2", map[string]string{
+		"a/" + skillMDFilename: "---\nname: sa\ndescription: A v2.\n---\n",
+		"b/" + skillMDFilename: "---\nname: sb\ndescription: B v2.\n---\n",
+	}, nil)
+
+	var calls atomic.Int32
+
+	resMono := mustUpdate(t, UpdateOptions{
+		HomeDir: homeDir,
+		Skills:  []string{"sa", "sb"},
+		FetchFunc: func(ctx context.Context, _ string, ref, destDir string) (string, string, error) {
+			calls.Add(1)
+
+			return gitx.Fetch(ctx, mono.bareDir, ref, destDir)
+		},
+	})
+	if resMono.ExitCode != 0 || calls.Load() != 1 {
+		t.Fatalf("expected exit=0 and 1 deduplicated fetch, got exit=%d calls=%d", resMono.ExitCode, calls.Load())
+	}
+}

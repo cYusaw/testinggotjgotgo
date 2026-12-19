@@ -1253,6 +1253,12 @@ func isInvalidSCPRepoPath(repoPath string) bool {
 	return hasParentTraversal(repoPath) || strings.Trim(repoPath, "/.") == ""
 }
 
+// ValidateRef rejects Git ref values that start with '-', contain whitespace or
+// control characters, or contain Git revision-spec metacharacters.
+func ValidateRef(ref string) error {
+	return validateRef(ref)
+}
+
 // validateRef rejects leading hyphens, whitespace/control characters, and Git
 // rev-spec metacharacters ("..", "@{", ~^:\?*[]).
 func validateRef(ref string) error {

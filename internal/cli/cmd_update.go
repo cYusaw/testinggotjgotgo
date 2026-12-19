@@ -107,7 +107,7 @@ func runUpdate(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 
 	res, err := library.Update(ctx, opts)
 	if err != nil {
-		return handleUpdateError(env, opts, err)
+		return handleUpdateError(env, parsed, opts, err)
 	}
 
 	return writeUpdateOutput(env, homeDir, res)
@@ -178,11 +178,11 @@ func promptUpdateExecChanges(env *runEnv, items []library.ExecChangeItem) (bool,
 }
 
 // handleUpdateError translates library.Update errors into CLI exit codes.
-func handleUpdateError(env *runEnv, opts library.UpdateOptions, err error) error {
+func handleUpdateError(env *runEnv, parsed *ParsedFlags, opts library.UpdateOptions, err error) error {
 	if execErr, ok := errors.AsType[*library.ExecChangeApprovalError](err); ok {
 		return &UsageError{
 			Message: execErr.Error(),
-			Hint:    "re-run with: " + buildUpdateRerunCommand(opts),
+			Hint:    "re-run with: " + buildUpdateRerunCommand(parsed, opts),
 		}
 	}
 
@@ -213,8 +213,16 @@ func handleUpdateError(env *runEnv, opts library.UpdateOptions, err error) error
 
 // buildUpdateRerunCommand constructs a copy-pasteable re-run command with
 // --yes appended for non-TTY executable-change gate failures.
-func buildUpdateRerunCommand(opts library.UpdateOptions) string {
-	parts := []string{"ars", cmdUpdateName}
+func buildUpdateRerunCommand(parsed *ParsedFlags, opts library.UpdateOptions) string {
+	parts := []string{"ars"}
+
+	if parsed != nil {
+		if v := parsed.Strings["home"]; v != "" {
+			parts = append(parts, "--home", library.ShellQuoteArg(v))
+		}
+	}
+
+	parts = append(parts, cmdUpdateName)
 	for _, s := range opts.Skills {
 		parts = append(parts, library.ShellQuoteArg(s))
 	}
@@ -225,6 +233,14 @@ func buildUpdateRerunCommand(opts library.UpdateOptions) string {
 
 	if opts.Unpin {
 		parts = append(parts, "--unpin")
+	}
+
+	if parsed != nil {
+		for _, boolFlag := range []string{"json", "quiet", "verbose", "no-color"} {
+			if parsed.Bools[boolFlag] {
+				parts = append(parts, "--"+boolFlag)
+			}
+		}
 	}
 
 	parts = append(parts, "--yes")
@@ -245,9 +261,7 @@ func writeUpdateOutput(env *runEnv, homeDir string, res library.UpdateResult) er
 		if err := writeUpdateHuman(env, homeDir, res); err != nil {
 			return err
 		}
-	}
 
-	if !env.global.Quiet {
 		for _, w := range res.Warnings {
 			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 		}
@@ -276,6 +290,10 @@ func writeUpdateJSON(env *runEnv, res library.UpdateResult) error {
 			msg = "update failed"
 		}
 
+		if updated := updatedSkillNames(res.Items); len(updated) > 0 {
+			msg += fmt.Sprintf(" (already updated: %s)", strings.Join(updated, ", "))
+		}
+
 		return &RuntimeError{Message: msg}
 	}
 
@@ -283,6 +301,13 @@ func writeUpdateJSON(env *runEnv, res library.UpdateResult) error {
 	envelope.Actions = toLibraryActionItems(res.Actions)
 	envelope.Warnings = append(envelope.Warnings, res.Warnings...)
 	envelope.Errors = append(envelope.Errors, res.Errors...)
+
+	if len(res.StaleProjects) > 0 {
+		envelope.Warnings = append(
+			envelope.Warnings,
+			fmt.Sprintf("%d stale project(s) in registry were ignored; run 'ars doctor --fix' to clean up.", len(res.StaleProjects)),
+		)
+	}
 
 	if err := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); err != nil {
 		return &RuntimeError{Message: err.Error(), Err: err}
@@ -293,6 +318,20 @@ func writeUpdateJSON(env *runEnv, res library.UpdateResult) error {
 	}
 
 	return nil
+}
+
+// updatedSkillNames returns names of skills that were committed before a
+// batch runtime error.
+func updatedSkillNames(items []library.UpdatedSkillItem) []string {
+	var names []string
+
+	for _, it := range items {
+		if it.Status == library.UpdateStatusUpdated && it.BackupTimestamp != "" {
+			names = append(names, it.Skill)
+		}
+	}
+
+	return names
 }
 
 // writeUpdateHuman selects the human output layout (--diff preview, --dry-run
@@ -378,9 +417,9 @@ func writeUpdateDiffHuman(w io.Writer, res library.UpdateResult) error {
 
 // writeUpdateAppliedHuman prints per-skill outcomes, backups, affected
 // registered project counts, and hints after a real update run.
-func writeUpdateAppliedHuman(env *runEnv, _ string, res library.UpdateResult) error {
+func writeUpdateAppliedHuman(env *runEnv, homeDir string, res library.UpdateResult) error {
 	for _, item := range res.Items {
-		if err := writeOneUpdateLine(env.stdout, item); err != nil {
+		if err := writeOneUpdateLine(env.stdout, homeDir, item); err != nil {
 			return err
 		}
 	}
@@ -397,10 +436,10 @@ func writeUpdateAppliedHuman(env *runEnv, _ string, res library.UpdateResult) er
 }
 
 // writeOneUpdateLine formats one skill's update outcome to w.
-func writeOneUpdateLine(w io.Writer, item library.UpdatedSkillItem) error {
+func writeOneUpdateLine(w io.Writer, homeDir string, item library.UpdatedSkillItem) error {
 	switch item.Status {
 	case library.UpdateStatusUpdated:
-		return writeUpdatedSkillSummary(w, item)
+		return writeUpdatedSkillSummary(w, homeDir, item)
 	case library.UpdateStatusUpToDate:
 		_, err := fmt.Fprintf(w, "Up to date: %s\n", item.Skill)
 
@@ -439,7 +478,7 @@ func writeOneUpdateLine(w io.Writer, item library.UpdatedSkillItem) error {
 
 // writeUpdatedSkillSummary prints the summary, backup timestamp, executable
 // file highlights, and affected registered project count for an updated skill.
-func writeUpdatedSkillSummary(w io.Writer, item library.UpdatedSkillItem) error {
+func writeUpdatedSkillSummary(w io.Writer, homeDir string, item library.UpdatedSkillItem) error {
 	detail := fmt.Sprintf("%d file(s) changed", item.FilesChanged)
 	if item.Kind == schema.KindGit && item.NewCommit != "" {
 		shortSHA := item.NewCommit
@@ -461,7 +500,8 @@ func writeUpdatedSkillSummary(w io.Writer, item library.UpdatedSkillItem) error 
 	}
 
 	if item.BackupTimestamp != "" {
-		if _, err := fmt.Fprintf(w, "  Backup: %s\n", item.BackupTimestamp); err != nil {
+		displayPath := library.BackupDisplayPath(homeDir, item.Skill, "", item.BackupTimestamp)
+		if _, err := fmt.Fprintf(w, "  Backed up to %s (undo with 'ars restore %s')\n", displayPath, item.Skill); err != nil {
 			return err
 		}
 	}

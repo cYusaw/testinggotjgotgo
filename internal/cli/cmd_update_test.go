@@ -14,6 +14,8 @@ import (
 const (
 	testUpdateSkillMD = "SKILL.md"
 	testFlagRef       = "--ref"
+	testFlagYes       = "--yes"
+	testRefV1         = "v1.0.0"
 )
 
 type cliUpdateRepo struct {
@@ -125,7 +127,7 @@ func TestCLI_Update_EmptyStdinAndFlagValidation(t *testing.T) {
 	// Empty stdin with --ref exits 0 as no-op and emits empty MutatingEnvelope under --json.
 	stdout, _ := mustRunCLI(
 		t,
-		[]string{testFlagHome, homeDir, cmdUpdateName, "-", testFlagRef, "v1.0.0", testFlagJSON},
+		[]string{testFlagHome, homeDir, cmdUpdateName, "-", testFlagRef, testRefV1, testFlagJSON},
 		"\n  \r\n",
 		false,
 		ExitOK,
@@ -144,7 +146,7 @@ func TestCLI_Update_EmptyStdinAndFlagValidation(t *testing.T) {
 	mustRunCLI(t, []string{testFlagHome, homeDir, "up", "-", "--unpin"}, "", false, ExitOK)
 
 	// Empty stdin with BOTH --ref and --unpin MUST exit 2 (flag conflict checked before stdin).
-	mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "-", testFlagRef, "v1.0.0", "--unpin"}, "", false, ExitUsage)
+	mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "-", testFlagRef, testRefV1, "--unpin"}, "", false, ExitUsage)
 }
 
 func TestCLI_Update_LocalRefreshDiffDryRunAndAlias(t *testing.T) {
@@ -215,7 +217,7 @@ func TestCLI_Update_GitBatchExecGateAndInteractiveDecline(t *testing.T) {
 	})
 
 	for _, u := range []string{docURL, execURL} {
-		mustRunCLI(t, []string{testFlagHome, homeDir, cmdAddName, u, "--yes"}, "", false, ExitOK)
+		mustRunCLI(t, []string{testFlagHome, homeDir, cmdAddName, u, testFlagYes}, "", false, ExitOK)
 	}
 
 	docRepo.commit(t, "doc v2", map[string]string{
@@ -234,7 +236,7 @@ func TestCLI_Update_GitBatchExecGateAndInteractiveDecline(t *testing.T) {
 
 	// 1. Non-TTY without --yes/--force exits 2 with --yes hint and zero mutations.
 	_, stderr := mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName}, "", false, ExitUsage)
-	if !strings.Contains(stderr, "ars update --yes") {
+	if !strings.Contains(stderr, "--home") || !strings.Contains(stderr, "update --yes") {
 		t.Fatalf("expected re-run hint with --yes, got stderr:\n%s", stderr)
 	}
 
@@ -254,7 +256,7 @@ func TestCLI_Update_GitBatchExecGateAndInteractiveDecline(t *testing.T) {
 	}
 
 	// 3. --yes succeeds for exec-skill with exit 0.
-	stdout, _ = mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "--yes"}, "", false, ExitOK)
+	stdout, _ = mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, testFlagYes}, "", false, ExitOK)
 	if !strings.Contains(stdout, "Updated exec-skill") {
 		t.Fatalf("expected Updated exec-skill, got stdout=%q", stdout)
 	}
@@ -315,5 +317,73 @@ func TestCLI_Update_StdinErrorsQuietAndJSONFindings(t *testing.T) {
 	stdout, stderr = mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "quiet-skill", "--diff"}, "", false, ExitOK)
 	if !strings.Contains(stdout, "v2.") || !strings.Contains(stderr, "--force") {
 		t.Fatalf("expected diff on stdout and --force warning on stderr; stdout=%q stderr=%q", stdout, stderr)
+	}
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestCLI_Update_BackupHintAndDiffJSONLocalEdit(t *testing.T) {
+	t.Parallel()
+
+	const skillName = "bak-skill"
+
+	homeDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), skillName)
+	srcMD := filepath.Join(srcDir, testUpdateSkillMD)
+	writeTestFile(t, srcMD, "---\nname: bak-skill\ndescription: v1.\n---\n")
+
+	mustRunCLI(t, []string{testFlagHome, homeDir, cmdAddName, srcDir}, "", false, ExitOK)
+
+	writeTestFile(t, srcMD, "---\nname: bak-skill\ndescription: v2.\n---\n")
+
+	stdout, _ := mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, skillName}, "", false, ExitOK)
+	if !strings.Contains(stdout, "Backed up to ") || !strings.Contains(stdout, "ars restore "+skillName) {
+		t.Fatalf("expected backup path and undo hint, got stdout:\n%s", stdout)
+	}
+
+	writeTestFile(t, filepath.Join(library.SkillStorePath(homeDir, skillName), testUpdateSkillMD), "---\nname: bak-skill\ndescription: local.\n---\n")
+	writeTestFile(t, srcMD, "---\nname: bak-skill\ndescription: v3.\n---\n")
+
+	stdout, _ = mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, skillName, "--diff", testFlagJSON}, "", false, ExitOK)
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal --diff --json: %v\n%s", err, stdout)
+	}
+
+	if !env.DryRun || len(env.Actions) != 1 || !strings.Contains(env.Actions[0].Diff, "v3.") {
+		t.Fatalf("unexpected --diff --json envelope: %+v", env)
+	}
+
+	if len(env.Warnings) == 0 || !strings.Contains(env.Warnings[0], testFlagForce) {
+		t.Fatalf("expected --force warning in --diff --json warnings, got %+v", env.Warnings)
+	}
+}
+
+func TestCLI_Update_RerunCommandPreservesGlobalFlags(t *testing.T) {
+	t.Parallel()
+
+	rerun := buildUpdateRerunCommand(
+		&ParsedFlags{
+			Strings: map[string]string{"home": "/tmp/alt ars"},
+			Bools:   map[string]bool{"json": true},
+		},
+		library.UpdateOptions{Skills: []string{"bak-skill"}, Ref: testRefV1},
+	)
+
+	for _, want := range []string{testFlagHome, testFlagJSON, testFlagYes, testRefV1} {
+		if !strings.Contains(rerun, want) {
+			t.Fatalf("rerun command %q missing %q", rerun, want)
+		}
 	}
 }

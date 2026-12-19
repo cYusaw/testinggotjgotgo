@@ -21,7 +21,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // UpdateStatus describes the outcome for a single skill during Update.
@@ -284,19 +283,10 @@ func validateUpdateFlags(opts UpdateOptions) error {
 
 // ValidateUpdateRef rejects malformed or option-injecting --ref values.
 func ValidateUpdateRef(ref string) error {
-	if strings.HasPrefix(ref, "-") {
+	if err := gitx.ValidateRef(ref); err != nil {
 		return &UpdateUsageError{
-			Message: fmt.Sprintf("invalid --ref %q: ref must not start with '-'", ref),
+			Message: fmt.Sprintf("invalid --ref %q: %v", ref, err),
 			Hint:    "pass a valid Git branch, tag, or commit SHA",
-		}
-	}
-
-	for _, r := range ref {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return &UpdateUsageError{
-				Message: fmt.Sprintf("invalid --ref %q: ref must not contain whitespace or control characters", ref),
-				Hint:    "pass a valid Git branch, tag, or commit SHA",
-			}
 		}
 	}
 
@@ -693,6 +683,10 @@ func validateLocalSourcePath(homeDir, sourcePath string) (string, error) {
 		return "", errors.New("local skill has no recorded sourcePath")
 	}
 
+	if !filepath.IsAbs(sourcePath) {
+		return "", fmt.Errorf("sourcePath %q must be an absolute path", sourcePath)
+	}
+
 	info, err := os.Stat(sourcePath)
 	if err != nil {
 		return "", fmt.Errorf("sourcePath %q is inaccessible: %w", sourcePath, err)
@@ -702,52 +696,25 @@ func validateLocalSourcePath(homeDir, sourcePath string) (string, error) {
 		return "", fmt.Errorf("sourcePath %q is not a directory", sourcePath)
 	}
 
-	if inside, err := pathResolvesInsideStore(homeDir, sourcePath); err != nil {
+	canonicalSource, err := project.CanonicalRoot(sourcePath)
+	if err != nil {
 		return "", fmt.Errorf("resolve sourcePath %q: %w", sourcePath, err)
-	} else if inside {
+	}
+
+	canonicalStore, err := project.CanonicalStoreDir(homeDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve library store: %w", err)
+	}
+
+	if isPathWithin(canonicalSource, canonicalStore) {
 		return "", fmt.Errorf("sourcePath %q resolves inside library store", sourcePath)
 	}
 
-	if err := verifySkillManifestExists(sourcePath); err != nil {
+	if err := verifySkillManifestExists(canonicalSource); err != nil {
 		return "", fmt.Errorf("sourcePath %q: %w", sourcePath, err)
 	}
 
-	return sourcePath, nil
-}
-
-// pathResolvesInsideStore reports whether targetPath resolves to or inside
-// <homeDir>/store after resolving symlinks.
-func pathResolvesInsideStore(homeDir, targetPath string) (bool, error) {
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return false, err
-	}
-
-	realTarget, err := filepath.EvalSymlinks(absTarget)
-	if err != nil {
-		return false, err
-	}
-
-	absStore, err := filepath.Abs(StoreDir(homeDir))
-	if err != nil {
-		return false, err
-	}
-
-	realStore, err := filepath.EvalSymlinks(absStore)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			realStore = absStore
-		} else {
-			return false, err
-		}
-	}
-
-	rel, err := filepath.Rel(realStore, realTarget)
-	if err != nil {
-		return false, err
-	}
-
-	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".."), nil
+	return canonicalSource, nil
 }
 
 // verifySkillManifestExists checks that SKILL.md exists as a regular file
@@ -833,7 +800,7 @@ func evaluateStagedCandidate(
 		plan.item.Diff = unified
 	}
 
-	if plan.entry.ContentHash != "" && snap.DiskHash != plan.entry.ContentHash {
+	if plan.entry.ContentHash == "" || snap.DiskHash != plan.entry.ContentHash {
 		plan.wasLocallyEdited = true
 	}
 
@@ -886,7 +853,12 @@ func isContainmentError(err error) bool {
 func classifyEvaluatedPlan(opts UpdateOptions, plan *updatePlan, readOnly bool) {
 	if plan.wasLocallyEdited && !opts.Force {
 		if opts.Diff {
-			plan.item.Status = UpdateStatusUpdated
+			if plan.diffSummary.HasChanges() {
+				plan.item.Status = UpdateStatusUpdated
+			} else {
+				plan.item.Status = UpdateStatusUpToDate
+			}
+
 			plan.item.Reason = "local edits detected in store"
 			plan.item.Hint = fmt.Sprintf(
 				"Run 'ars update %s --force' to back up and overwrite local edits",
@@ -1266,16 +1238,11 @@ func appendPlanDiagnostics(res *UpdateResult, item UpdatedSkillItem, readOnly bo
 		} else {
 			res.Warnings = append(res.Warnings, msg)
 		}
-	case UpdateStatusUpdated:
-		if item.Reason != "" {
-			msg := fmt.Sprintf("%s: %s", item.Skill, item.Reason)
-			if item.Hint != "" {
-				msg += " (" + item.Hint + ")"
-			}
-
-			res.Warnings = append(res.Warnings, msg)
+	case UpdateStatusUpdated, UpdateStatusUpToDate:
+		if item.Reason != "" && item.Hint != "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s: %s (%s)", item.Skill, item.Reason, item.Hint))
 		}
-	case UpdateStatusUpToDate, UpdateStatusPinned, UpdateStatusSkippedNonGit:
+	case UpdateStatusPinned, UpdateStatusSkippedNonGit:
 	}
 }
 

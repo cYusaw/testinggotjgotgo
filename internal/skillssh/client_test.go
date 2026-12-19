@@ -1,7 +1,5 @@
 package skillssh
 
-const testQueryReact = testQueryReact
-
 import (
 	"errors"
 	"net/http"
@@ -12,6 +10,8 @@ import (
 
 	"github.com/not-lucky/ars/internal/schema"
 )
+
+const testQueryReact = "react"
 
 func TestValidateBaseURL(t *testing.T) {
 	t.Parallel()

@@ -52,7 +52,7 @@ const (
 	FallbackHint = "You can still install directly via 'ars add owner/repo'"
 
 	maxRedirects = 10
-	baseURLHint  = baseURLHint
+	baseURLHint  = "use an https:// base URL (or http:// on localhost, 127.0.0.1, or ::1)"
 )
 
 // ConfigError reports an invalid client configuration or search parameter.

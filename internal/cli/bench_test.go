@@ -198,7 +198,7 @@ func TestPerformanceBudgets100Skills(t *testing.T) { //nolint:paralleltest // se
 	}{
 		{name: "__complete skills", budget: 100 * time.Millisecond, args: []string{"__complete", "skills"}},
 		{name: "enable", budget: 500 * time.Millisecond, args: []string{"enable", "skill-050"}},
-		{name: "disable", budget: 500 * time.Millisecond, args: []string{"disable", "skill-050"}},
+		{name: "disable", budget: 500 * time.Millisecond, args: []string{"disable", "skill-000"}},
 		{name: benchCmdList, budget: 500 * time.Millisecond, args: []string{benchCmdList}},
 		{name: "show", budget: 500 * time.Millisecond, args: []string{"show", "skill-000"}},
 		{name: testCmdStatus, budget: 500 * time.Millisecond, args: []string{testCmdStatus}},
@@ -208,7 +208,14 @@ func TestPerformanceBudgets100Skills(t *testing.T) { //nolint:paralleltest // se
 		{name: testCmdBudget, budget: 2 * time.Second, args: []string{testCmdBudget, testAllArg}},
 	}
 
-	binEnv := sanitizedProcessEnv([]string{"ARS_HOME=" + arsHome, "NO_COLOR=1"}, nil)
+	isolatedHome := filepath.Dir(arsHome)
+	binEnv := sanitizedProcessEnv([]string{
+		"ARS_HOME=" + arsHome,
+		"HOME=" + isolatedHome,
+		"XDG_CONFIG_HOME=" + filepath.Join(isolatedHome, ".config"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"NO_COLOR=1",
+	}, nil)
 
 	for _, tc := range cases { //nolint:paralleltest // subtests mutate shared projDir state sequentially
 		t.Run(tc.name, func(t *testing.T) {

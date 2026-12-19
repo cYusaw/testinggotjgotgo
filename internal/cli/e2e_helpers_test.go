@@ -354,7 +354,7 @@ func assertSymlinkTarget(t *testing.T, path, wantTarget string) {
 
 	want, err := filepath.EvalSymlinks(wantTarget)
 	if err != nil {
-		want = wantTarget
+		t.Fatalf("eval want target %s: %v", wantTarget, err)
 	}
 
 	if got != want {
@@ -430,8 +430,14 @@ func snapshotDirTree(t *testing.T, root string) map[string]string {
 		}
 
 		target := ""
+
 		if info.Mode()&os.ModeSymlink != 0 {
-			target, _ = os.Readlink(p)
+			var linkErr error
+
+			target, linkErr = os.Readlink(p)
+			if linkErr != nil {
+				return linkErr
+			}
 		}
 
 		snap[rel] = fmt.Sprintf("%v:%d:%d:%s", info.Mode(), info.Size(), info.ModTime().UnixNano(), target)

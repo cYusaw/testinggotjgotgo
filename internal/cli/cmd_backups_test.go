@@ -713,8 +713,15 @@ func TestCLI_Restore_ConcurrentLockDriftExitsFindings(t *testing.T) {
 	seedCLIBackup(t, homeDir, skill, t1, schema.ReasonUpdate, lf.Skills[skill], "v1-body")
 
 	pr, pw := io.Pipe()
+	defer func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	}()
 
-	var outBuf bytes.Buffer
+	var (
+		outBuf   bytes.Buffer
+		driftErr error
+	)
 
 	errWriter := &promptTriggerWriter{
 		marker: "[y/N]: ",
@@ -727,7 +734,7 @@ func TestCLI_Restore_ConcurrentLockDriftExitsFindings(t *testing.T) {
 				InstalledAt: t1.Format(time.RFC3339),
 				UpdatedAt:   t1.Add(time.Minute).Format(time.RFC3339),
 			}
-			_ = schema.SaveLockFile(library.LockFilePath(homeDir), drifted)
+			driftErr = schema.SaveLockFile(library.LockFilePath(homeDir), drifted)
 
 			go func() {
 				_, _ = pw.Write([]byte("y\n"))
@@ -743,6 +750,10 @@ func TestCLI_Restore_ConcurrentLockDriftExitsFindings(t *testing.T) {
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(false),
 	})
+	if driftErr != nil {
+		t.Fatalf("save drifted lockfile: %v", driftErr)
+	}
+
 	if code != ExitFindings {
 		t.Fatalf("expected exit %d on concurrent lock drift, got %d (stderr=%q)", ExitFindings, code, errWriter.String())
 	}

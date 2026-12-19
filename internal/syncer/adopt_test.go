@@ -1,0 +1,236 @@
+package syncer_test
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/syncer"
+)
+
+func writeSkill(t *testing.T, dir, name, body string) {
+	t.Helper()
+
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+
+	content := "---\nname: " + name + "\ndescription: Test skill " + name + "\n---\n\n" + body + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+}
+
+func runGitCmd(t *testing.T, dir string, args ...string) {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper runs fixed git binary
+	cmd.Dir = dir
+
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+}
+
+func TestInitWithAdoptRefusesExistingManifestEvenWithYes(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	runGitCmd(t, projDir, "init")
+	writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "alpha"), "alpha", "Skill alpha")
+	runGitCmd(t, projDir, "add", schema.DefaultTarget)
+	runGitCmd(t, projDir, "commit", "-m", "add skill")
+
+	// First create an existing ars.json.
+	manifestPath := filepath.Join(projDir, project.ManifestFilename)
+	if err := schema.SaveManifest(manifestPath, homeDir, schema.NewManifest()); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+
+	confirmCalled := false
+
+	_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		HomeDir: homeDir,
+		WorkDir: projDir,
+		DirFlag: projDir,
+		Adopt:   true,
+		Yes:     true,
+		ConfirmGitTracked: func([]string) error {
+			confirmCalled = true
+
+			return nil
+		},
+	})
+	if !errors.Is(err, project.ErrManifestExists) {
+		t.Fatalf("expected ErrManifestExists, got %v", err)
+	}
+
+	if confirmCalled {
+		t.Fatal("existing manifest check must run before adoption discovery or prompts")
+	}
+}
+
+func TestInitWithAdoptYesOnUninitializedGitRepo(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	runGitCmd(t, projDir, "init")
+	writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "alpha"), "alpha", "Committed alpha")
+	runGitCmd(t, projDir, "add", schema.DefaultTarget)
+	runGitCmd(t, projDir, "commit", "-m", "add committed skill")
+
+	// Without --yes or --force in non-TTY: must fail with GitTrackedConfirmError and leave zero mutations.
+	_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		HomeDir: homeDir,
+		WorkDir: projDir,
+		DirFlag: projDir,
+		Adopt:   true,
+	})
+	if _, ok := errors.AsType[*library.GitTrackedConfirmError](err); !ok {
+		t.Fatalf("expected GitTrackedConfirmError, got %v", err)
+	}
+
+	if _, statErr := os.Lstat(filepath.Join(projDir, project.ManifestFilename)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("expected zero ars.json written when Git-tracked confirmation fails")
+	}
+
+	// With --yes: adopts skill, omits sourcePath, writes ars.json, and links across all targets.
+	res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		HomeDir: homeDir,
+		WorkDir: projDir,
+		DirFlag: projDir,
+		Targets: []string{schema.DefaultTarget, ".codex/skills"},
+		Adopt:   true,
+		Yes:     true,
+		Now:     func() time.Time { return time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("InitWithAdopt --yes failed: %v", err)
+	}
+
+	if !res.Adopted || len(res.ImportResults) != 1 {
+		t.Fatalf("unexpected adopt result: %+v", res)
+	}
+
+	lf, err := schema.LoadLockFile(library.LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("load lockfile: %v", err)
+	}
+
+	if lf.Skills["alpha"].SourcePath != "" {
+		t.Fatalf("expected empty sourcePath on adopt, got %q", lf.Skills["alpha"].SourcePath)
+	}
+
+	for _, target := range []string{schema.DefaultTarget, ".codex/skills"} {
+		linkPath := filepath.Join(projDir, target, "alpha")
+
+		kind, _, classErr := fsx.ClassifyTargetEntry(linkPath, library.StoreDir(homeDir))
+		if classErr != nil || kind != fsx.EntryManaged {
+			t.Fatalf("expected managed symlink at %s, got kind=%v err=%v", linkPath, kind, classErr)
+		}
+	}
+}
+
+func TestInitOfferAdoptAndYesNeverImpliesAdopt(t *testing.T) {
+	t.Parallel()
+
+	t.Run("yes without adopt leaves unmanaged skills untouched", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		skillDir := filepath.Join(projDir, schema.DefaultTarget, "local-one")
+		writeSkill(t, skillDir, "local-one", "Local skill")
+
+		offerCalled := false
+
+		res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+			HomeDir: homeDir,
+			WorkDir: projDir,
+			DirFlag: projDir,
+			Yes:     true,
+			OfferAdopt: func(int, []string) (bool, error) {
+				offerCalled = true
+
+				return true, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("InitWithAdopt failed: %v", err)
+		}
+
+		if offerCalled || res.Adopted {
+			t.Fatalf("expected --yes alone to never prompt or adopt, got offerCalled=%v adopted=%v", offerCalled, res.Adopted)
+		}
+
+		if res.Init.UnmanagedCount != 1 {
+			t.Fatalf("expected UnmanagedCount=1, got %d", res.Init.UnmanagedCount)
+		}
+	})
+
+	t.Run("declining TTY offer leaves unmanaged skills untouched", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		skillDir := filepath.Join(projDir, schema.DefaultTarget, "local-two")
+		writeSkill(t, skillDir, "local-two", "Local skill")
+
+		res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+			HomeDir: homeDir,
+			WorkDir: projDir,
+			DirFlag: projDir,
+			OfferAdopt: func(count int, targets []string) (bool, error) {
+				if count != 1 || len(targets) != 1 {
+					t.Errorf("unexpected offer args: count=%d targets=%v", count, targets)
+				}
+
+				return false, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("InitWithAdopt failed: %v", err)
+		}
+
+		if res.Adopted || !res.DeclinedOffer {
+			t.Fatalf("expected DeclinedOffer=true, Adopted=false, got %+v", res)
+		}
+
+		kind, _, err := fsx.ClassifyTargetEntry(skillDir, library.StoreDir(homeDir))
+		if err != nil || kind != fsx.EntryUnmanagedDir {
+			t.Fatalf("expected unmanaged dir left untouched, got kind=%v err=%v", kind, err)
+		}
+	})
+
+	t.Run("on-conflict without adopt is rejected", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+			HomeDir:    t.TempDir(),
+			WorkDir:    t.TempDir(),
+			OnConflict: library.ConflictReplace,
+		})
+		if _, ok := errors.AsType[*syncer.OnConflictWithoutAdoptError](err); !ok {
+			t.Fatalf("expected OnConflictWithoutAdoptError, got %v", err)
+		}
+	})
+}

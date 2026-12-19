@@ -1,0 +1,1235 @@
+// File sync.go implements "ars sync" (--fetch, --prune, --apply,
+// --refresh-snapshots, --all-projects), enforcing pre-flight manifest source
+// validation, single combined remote safety review before any mutations,
+// cross-project source deduplication/conflict detection, and idempotent target
+// reconciliation.
+
+package syncer
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/gitx"
+	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
+)
+
+// ProjectSyncStatus represents the per-project outcome in SyncResult.
+type ProjectSyncStatus string
+
+const (
+	// ProjectStatusSynced indicates reconciliation completed cleanly.
+	ProjectStatusSynced ProjectSyncStatus = "synced"
+	// ProjectStatusSkipped indicates a registered project path was missing or unreadable.
+	ProjectStatusSkipped ProjectSyncStatus = "skipped"
+	// ProjectStatusConflict indicates unmanaged conflicts, missing skills, or source conflicts.
+	ProjectStatusConflict ProjectSyncStatus = "conflict"
+	// ProjectStatusError indicates a runtime error reconciling the project.
+	ProjectStatusError ProjectSyncStatus = "error"
+)
+
+// SyncAction records one planned or applied mutation during Sync.
+type SyncAction struct {
+	Kind    string
+	Target  string
+	Detail  string
+	Project string
+}
+
+// ProjectSyncResult reports the reconciliation outcome for one project.
+type ProjectSyncResult struct {
+	Path                string
+	Status              ProjectSyncStatus
+	Detail              string
+	Actions             []SyncAction
+	Conflicts           []project.SymlinkConflict
+	MissingFetchable    []string
+	MissingUnfetchable  []string
+	StaleCount          int
+	ProfileDrifts       []project.ProfileDrift
+	WorktreeWarning     string
+	ExcludeSkippedNoGit bool
+	Warnings            []string
+	Errors              []string
+}
+
+// SyncOptions configures a Sync operation.
+type SyncOptions struct {
+	HomeDir          string
+	ProjectRoot      string
+	Fetch            bool
+	Prune            bool
+	Apply            bool
+	RefreshSnapshots bool
+	AllProjects      bool
+	Yes              bool
+	DryRun           bool
+	Now              func() time.Time
+	ReviewRemote     func(reviews []library.RemoteReviewSummary) error
+	FetchFunc        library.FetchFunc
+	BeforeLockHook   func() error
+}
+
+// SyncResult summarizes the outcome of Sync across one or all projects.
+type SyncResult struct {
+	DryRun        bool
+	AllProjects   bool
+	EmptyRegistry bool
+	Projects      []ProjectSyncResult
+	Actions       []SyncAction
+	Warnings      []string
+	Errors        []string
+	HasFindings   bool
+}
+
+// syncProjectTarget holds a loaded project ready for reconciliation.
+type syncProjectTarget struct {
+	root         string
+	manifestPath string
+	manifest     *schema.Manifest
+}
+
+// desiredFetch represents a validated missing skill to fetch from a manifest
+// sources entry.
+type desiredFetch struct {
+	skill        string
+	repoURL      string
+	canonicalURL string
+	subpath      string
+	ref          string
+	pinned       bool
+	projects     []string
+}
+
+// stagedFetch holds a fetched and validated skill ready to commit under lock.
+type stagedFetch struct {
+	desired      desiredFetch
+	resolvedRef  string
+	commit       string
+	originalName string
+	contentHash  string
+	stagedDir    string
+	snapshot     library.StoreSnapshot
+	review       library.ReviewedSkill
+}
+
+// Sync reconciles target symlinks, optional remote fetches, optional stale
+// symlink pruning, optional snapshot/source refresh, Git hygiene, and
+// projects.json for a single project or all registered projects.
+func Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
+	cfg, lf, nowFn, fetchFn, err := loadSyncDefaults(opts)
+	if err != nil {
+		return SyncResult{}, err
+	}
+
+	doFetch := opts.Fetch || opts.Apply
+	doPrune := opts.Prune || opts.Apply
+	res := newSyncResult(opts)
+
+	targets, skipped, emptyReg, err := loadSyncTargets(opts)
+	if err != nil {
+		return SyncResult{}, err
+	}
+
+	if emptyReg {
+		res.EmptyRegistry = true
+
+		return res, nil
+	}
+
+	res.Projects = append(res.Projects, skipped...)
+	for _, s := range skipped {
+		res.Warnings = append(res.Warnings, s.Warnings...)
+	}
+
+	if len(targets) == 0 {
+		return res, nil
+	}
+
+	staged, stageCleanup, conflictProjects, err := preflightSyncFetches(
+		ctx,
+		opts,
+		doFetch,
+		targets,
+		cfg,
+		lf,
+		fetchFn,
+		&res,
+	)
+	if stageCleanup != nil {
+		defer stageCleanup()
+	}
+
+	if err != nil {
+		return SyncResult{}, err
+	}
+
+	if opts.BeforeLockHook != nil && !opts.DryRun {
+		if err := opts.BeforeLockHook(); err != nil {
+			return SyncResult{}, err
+		}
+	}
+
+	return commitSync(
+		ctx,
+		opts,
+		doPrune,
+		targets,
+		cfg,
+		staged,
+		conflictProjects,
+		res,
+		nowFn(),
+	)
+}
+
+// loadSyncDefaults validates HomeDir, resolves default callbacks, and loads
+// config.json and lock.json.
+func loadSyncDefaults(opts SyncOptions) (*schema.Config, *schema.LockFile, func() time.Time, library.FetchFunc, error) {
+	if opts.HomeDir == "" {
+		return nil, nil, nil, nil, errors.New("home directory must not be empty")
+	}
+
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
+	fetchFn := opts.FetchFunc
+	if fetchFn == nil {
+		fetchFn = gitx.Fetch
+	}
+
+	cfg, err := schema.LoadConfig(library.ConfigFilePath(opts.HomeDir))
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("load config: %w", err)
+	}
+
+	lf, err := schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("load lockfile: %w", err)
+	}
+
+	return cfg, lf, nowFn, fetchFn, nil
+}
+
+// newSyncResult returns a SyncResult with initialized non-nil slices.
+func newSyncResult(opts SyncOptions) SyncResult {
+	return SyncResult{
+		DryRun:      opts.DryRun,
+		AllProjects: opts.AllProjects,
+		Projects:    make([]ProjectSyncResult, 0),
+		Actions:     make([]SyncAction, 0),
+		Warnings:    make([]string, 0),
+		Errors:      make([]string, 0),
+	}
+}
+
+// loadSyncTargets loads either the single project at opts.ProjectRoot or all
+// valid registered projects from projects.json.
+func loadSyncTargets(opts SyncOptions) ([]syncProjectTarget, []ProjectSyncResult, bool, error) {
+	if !opts.AllProjects {
+		if opts.ProjectRoot == "" {
+			return nil, nil, false, project.ErrNotInProject
+		}
+
+		manifestPath := filepath.Join(opts.ProjectRoot, project.ManifestFilename)
+
+		m, err := schema.LoadManifest(manifestPath)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("load manifest: %w", err)
+		}
+
+		return []syncProjectTarget{{
+			root:         opts.ProjectRoot,
+			manifestPath: manifestPath,
+			manifest:     m,
+		}}, nil, false, nil
+	}
+
+	pf, err := schema.LoadProjectsFile(filepath.Join(opts.HomeDir, project.ProjectsFilename))
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("load projects registry: %w", err)
+	}
+
+	if len(pf.Projects) == 0 {
+		return nil, nil, true, nil
+	}
+
+	targets := make([]syncProjectTarget, 0, len(pf.Projects))
+	skipped := make([]ProjectSyncResult, 0)
+
+	for _, root := range slices.Sorted(maps.Keys(pf.Projects)) {
+		manifestPath := filepath.Join(root, project.ManifestFilename)
+
+		m, loadErr := schema.LoadManifest(manifestPath)
+		if loadErr != nil {
+			warn := fmt.Sprintf(
+				"Skipping registered project %s (%v) — run 'ars doctor --fix' to clean stale entries",
+				root,
+				loadErr,
+			)
+			skipped = append(skipped, ProjectSyncResult{
+				Path:     root,
+				Status:   ProjectStatusSkipped,
+				Detail:   loadErr.Error(),
+				Actions:  make([]SyncAction, 0),
+				Warnings: []string{warn},
+				Errors:   make([]string, 0),
+			})
+
+			continue
+		}
+
+		targets = append(targets, syncProjectTarget{
+			root:         root,
+			manifestPath: manifestPath,
+			manifest:     m,
+		})
+	}
+
+	return targets, skipped, false, nil
+}
+
+// preflightSyncFetches validates manifest sources, detects cross-project
+// incompatibilities, fetches missing remote skills outside ~/.ars/.lock, and
+// runs the single combined remote safety review BEFORE any mutations occur.
+func preflightSyncFetches(
+	ctx context.Context,
+	opts SyncOptions,
+	doFetch bool,
+	targets []syncProjectTarget,
+	cfg *schema.Config,
+	lf *schema.LockFile,
+	fetchFn library.FetchFunc,
+	res *SyncResult,
+) ([]stagedFetch, func(), map[string]bool, error) {
+	conflictProjects := make(map[string]bool)
+	if !doFetch {
+		return nil, nil, conflictProjects, nil
+	}
+
+	desired, err := collectDesiredFetches(opts.HomeDir, targets, cfg, lf, conflictProjects, res)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if len(desired) == 0 {
+		return nil, nil, conflictProjects, nil
+	}
+
+	staged, reviews, cleanup, err := fetchAndStageSkills(ctx, opts, desired, lf, fetchFn)
+	if err != nil {
+		return nil, cleanup, nil, err
+	}
+
+	if !opts.DryRun && !opts.Yes {
+		if opts.ReviewRemote == nil {
+			return nil, cleanup, nil, &library.RemoteReviewRequiredError{
+				Hint: buildSyncRerunHint(opts),
+			}
+		}
+
+		if err := opts.ReviewRemote(reviews); err != nil {
+			return nil, cleanup, nil, err
+		}
+	}
+
+	return staged, cleanup, conflictProjects, nil
+}
+
+// collectDesiredFetches inspects all valid projects for missing active skills
+// that have manifest sources entries, validates every source entry, and filters
+// out cross-project incompatible definitions.
+func collectDesiredFetches(
+	homeDir string,
+	targets []syncProjectTarget,
+	cfg *schema.Config,
+	lf *schema.LockFile,
+	conflictProjects map[string]bool,
+	res *SyncResult,
+) ([]desiredFetch, error) {
+	bySkill := make(map[string]*desiredFetch)
+	conflicted := make(map[string]bool)
+
+	for _, t := range targets {
+		resolved := project.ResolveActive(t.manifest, cfg)
+		for _, skillName := range resolved.Active {
+			if isSkillInstalledInStore(homeDir, skillName, lf) {
+				continue
+			}
+
+			srcEntry, hasSource := t.manifest.Sources[skillName]
+			if !hasSource {
+				continue
+			}
+
+			parsed, err := validateAndParseManifestSource(skillName, srcEntry)
+			if err != nil {
+				return nil, err
+			}
+
+			if conflicted[skillName] {
+				conflictProjects[t.root] = true
+
+				continue
+			}
+
+			existing, seen := bySkill[skillName]
+			if !seen {
+				bySkill[skillName] = &desiredFetch{
+					skill:        skillName,
+					repoURL:      parsed.RepoURL,
+					canonicalURL: gitx.CanonicalRepoURL(parsed.RepoURL),
+					subpath:      parsed.Subpath,
+					ref:          parsed.Ref,
+					pinned:       srcEntry.Ref != "",
+					projects:     []string{t.root},
+				}
+
+				continue
+			}
+
+			if !sameDesiredSource(existing, parsed) {
+				conflicted[skillName] = true
+
+				conflictProjects[t.root] = true
+				for _, p := range existing.projects {
+					conflictProjects[p] = true
+				}
+
+				warn := fmt.Sprintf(
+					"Skipping %q: incompatible sources across %s (%s) and %s (%s)",
+					skillName,
+					existing.projects[0],
+					formatSourceDesc(existing.canonicalURL, existing.subpath, existing.ref),
+					t.root,
+					formatSourceDesc(gitx.CanonicalRepoURL(parsed.RepoURL), parsed.Subpath, parsed.Ref),
+				)
+				res.Warnings = append(res.Warnings, warn)
+				res.HasFindings = true
+
+				delete(bySkill, skillName)
+
+				continue
+			}
+
+			existing.projects = append(existing.projects, t.root)
+		}
+	}
+
+	out := make([]desiredFetch, 0, len(bySkill))
+	for _, name := range slices.Sorted(maps.Keys(bySkill)) {
+		out = append(out, *bySkill[name])
+	}
+
+	return out, nil
+}
+
+// isSkillInstalledInStore reports whether skillName is present on disk under
+// ~/.ars/store/.
+func isSkillInstalledInStore(homeDir, skillName string, lf *schema.LockFile) bool {
+	_ = lf
+
+	_, err := os.Lstat(library.SkillStorePath(homeDir, skillName))
+
+	return err == nil
+}
+
+// validateAndParseManifestSource enforces manifest source transport allowlist,
+// ref syntax, and subpath safety.
+func validateAndParseManifestSource(skillName string, entry schema.SourceEntry) (gitx.ParsedSource, error) {
+	if err := naming.ValidateSkillName(skillName); err != nil {
+		return gitx.ParsedSource{}, &library.InvalidSkillNameError{Name: skillName, Err: err}
+	}
+
+	if err := gitx.ValidateManifestSource(entry.Source); err != nil {
+		return gitx.ParsedSource{}, err
+	}
+
+	if entry.Ref != "" {
+		if err := gitx.ValidateRef(entry.Ref); err != nil {
+			return gitx.ParsedSource{}, err
+		}
+	}
+
+	if strings.HasPrefix(entry.Subpath, "-") || strings.Contains(entry.Subpath, "..") {
+		return gitx.ParsedSource{}, &gitx.SourceError{
+			Message: fmt.Sprintf("invalid subpath %q for skill %q", entry.Subpath, skillName),
+			Err:     gitx.ErrInvalidSource,
+		}
+	}
+
+	parsed, err := gitx.ParseSource(entry.Source, entry.Ref, entry.Subpath, "")
+	if err != nil {
+		return gitx.ParsedSource{}, err
+	}
+
+	if parsed.Kind != gitx.SourceKindGit {
+		return gitx.ParsedSource{}, &gitx.SourceError{
+			Message: fmt.Sprintf("manifest source %q for %q is not a remote Git repository", entry.Source, skillName),
+			Err:     gitx.ErrInvalidSource,
+		}
+	}
+
+	return parsed, nil
+}
+
+// sameDesiredSource compares two manifest source definitions for compatibility.
+func sameDesiredSource(a *desiredFetch, b gitx.ParsedSource) bool {
+	return a.canonicalURL == gitx.CanonicalRepoURL(b.RepoURL) &&
+		a.subpath == b.Subpath &&
+		a.ref == b.Ref
+}
+
+// formatSourceDesc formats a concise source identifier for conflict warnings.
+func formatSourceDesc(repoURL, subpath, ref string) string {
+	s := repoURL
+	if subpath != "" {
+		s += ":" + subpath
+	}
+
+	if ref != "" {
+		s += "@" + ref
+	}
+
+	return s
+}
+
+// repoFetchKey deduplicates remote Git fetches within a single sync run.
+type repoFetchKey struct {
+	repoURL string
+	ref     string
+}
+
+// fetchedRepo stores the checkout location and resolved Git metadata.
+type fetchedRepo struct {
+	checkoutDir string
+	resolvedRef string
+	commit      string
+}
+
+// fetchAndStageSkills fetches each unique (repoURL, ref) pair once, validates
+// each skill tree for containment, stages copies, and builds combined remote
+// review summaries.
+func fetchAndStageSkills(
+	ctx context.Context,
+	opts SyncOptions,
+	desired []desiredFetch,
+	lf *schema.LockFile,
+	fetchFn library.FetchFunc,
+) ([]stagedFetch, []library.RemoteReviewSummary, func(), error) {
+	workRoot, cleanup, err := createSyncWorkDir(opts.HomeDir, opts.DryRun)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	repos := make(map[repoFetchKey]fetchedRepo)
+	staged := make([]stagedFetch, 0, len(desired))
+	reviewByKey := make(map[repoFetchKey]*library.RemoteReviewSummary)
+	reviewOrder := make([]repoFetchKey, 0)
+
+	for i, d := range desired {
+		key := repoFetchKey{repoURL: d.repoURL, ref: d.ref}
+
+		fr, ok := repos[key]
+		if !ok {
+			checkoutDir := filepath.Join(workRoot, fmt.Sprintf("repo-%d", len(repos)))
+
+			resolvedRef, commit, fetchErr := fetchFn(ctx, d.repoURL, d.ref, checkoutDir)
+			if fetchErr != nil {
+				return nil, nil, cleanup, fmt.Errorf("fetch %s: %w", d.repoURL, fetchErr)
+			}
+
+			fr = fetchedRepo{
+				checkoutDir: checkoutDir,
+				resolvedRef: cmp.Or(resolvedRef, d.ref),
+				commit:      commit,
+			}
+			repos[key] = fr
+		}
+
+		sf, err := stageFetchedSkill(opts, workRoot, i, d, fr, lf)
+		if err != nil {
+			return nil, nil, cleanup, err
+		}
+
+		staged = append(staged, sf)
+
+		rev, exists := reviewByKey[key]
+		if !exists {
+			rev = &library.RemoteReviewSummary{
+				SourceURL: d.canonicalURL,
+				Ref:       fr.resolvedRef,
+				Commit:    fr.commit,
+				Skills:    make([]library.ReviewedSkill, 0),
+			}
+			reviewByKey[key] = rev
+			reviewOrder = append(reviewOrder, key)
+		}
+
+		rev.Skills = append(rev.Skills, sf.review)
+	}
+
+	reviews := make([]library.RemoteReviewSummary, 0, len(reviewOrder))
+	for _, k := range reviewOrder {
+		reviews = append(reviews, *reviewByKey[k])
+	}
+
+	return staged, reviews, cleanup, nil
+}
+
+// createSyncWorkDir creates either an OS temp dir (for --dry-run, avoiding any
+// writes under ~/.ars/) or a locked StageDir under ~/.ars/.staging/.
+func createSyncWorkDir(homeDir string, dryRun bool) (string, func(), error) {
+	if dryRun {
+		tmp, err := os.MkdirTemp("", "ars-sync-dry-*")
+		if err != nil {
+			return "", nil, fmt.Errorf("create dry-run temp dir: %w", err)
+		}
+
+		return tmp, func() { _ = os.RemoveAll(tmp) }, nil
+	}
+
+	stage, err := library.NewStageDir(homeDir)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return stage.Path, func() { _ = stage.Cleanup() }, nil
+}
+
+// stageFetchedSkill locates a skill inside a fetched checkout, validates its
+// tree for containment, copies it into a staged directory, and builds its
+// review metadata and pre-lock snapshot.
+func stageFetchedSkill(
+	opts SyncOptions,
+	workRoot string,
+	idx int,
+	d desiredFetch,
+	fr fetchedRepo,
+	lf *schema.LockFile,
+) (stagedFetch, error) {
+	skillDir, dirName, err := locateFetchedSkillDir(fr.checkoutDir, d)
+	if err != nil {
+		return stagedFetch{}, err
+	}
+
+	if err := fsx.ValidateSkillTree(skillDir); err != nil {
+		return stagedFetch{}, fmt.Errorf("validate fetched skill %q: %w", d.skill, err)
+	}
+
+	contentHash, err := fsx.HashSkillDir(skillDir)
+	if err != nil {
+		return stagedFetch{}, fmt.Errorf("hash fetched skill %q: %w", d.skill, err)
+	}
+
+	fileCount, totalBytes, execFiles, desc, err := inspectFetchedSkill(skillDir)
+	if err != nil {
+		return stagedFetch{}, err
+	}
+
+	stagedDir := ""
+	if !opts.DryRun {
+		stagedDir = filepath.Join(workRoot, fmt.Sprintf("skill-%d-%s", idx, d.skill))
+		if err := fsx.CopyDirContained(skillDir, stagedDir); err != nil {
+			return stagedFetch{}, fmt.Errorf("stage fetched skill %q: %w", d.skill, err)
+		}
+	}
+
+	snap, err := library.CaptureStoreSnapshot(opts.HomeDir, d.skill, lf, false)
+	if err != nil {
+		return stagedFetch{}, err
+	}
+
+	origName := ""
+	if dirName != "" && dirName != d.skill {
+		origName = dirName
+	}
+
+	return stagedFetch{
+		desired:      d,
+		resolvedRef:  fr.resolvedRef,
+		commit:       fr.commit,
+		originalName: origName,
+		contentHash:  contentHash,
+		stagedDir:    stagedDir,
+		snapshot:     snap,
+		review: library.ReviewedSkill{
+			StoreName:       d.skill,
+			OriginalName:    origName,
+			Description:     desc,
+			FileCount:       fileCount,
+			TotalBytes:      totalBytes,
+			ExecutableFiles: execFiles,
+		},
+	}, nil
+}
+
+// locateFetchedSkillDir resolves the skill directory inside checkoutDir using
+// d.subpath when set, or multi-skill discovery matching d.skill otherwise.
+func locateFetchedSkillDir(checkoutDir string, d desiredFetch) (string, string, error) {
+	if d.subpath != "" {
+		cleanSub := filepath.Clean(filepath.FromSlash(d.subpath))
+		if filepath.IsAbs(cleanSub) || strings.HasPrefix(cleanSub, "..") {
+			return "", "", fmt.Errorf("subpath %q escapes checkout directory", d.subpath)
+		}
+
+		candDir := filepath.Join(checkoutDir, cleanSub)
+
+		info, err := os.Stat(filepath.Join(candDir, "SKILL.md"))
+		if err != nil || info.IsDir() {
+			return "", "", fmt.Errorf("skill %q not found at subpath %q in %s", d.skill, d.subpath, d.canonicalURL)
+		}
+
+		return candDir, filepath.Base(candDir), nil
+	}
+
+	discovered, err := library.DiscoverSkills(checkoutDir, library.DiscoverSourceInfo{
+		Kind:    gitx.SourceKindGit,
+		RepoURL: d.canonicalURL,
+	}, nil)
+	if err != nil {
+		return "", "", err
+	}
+
+	if len(discovered) == 0 {
+		return "", "", &library.NoSkillsFoundError{Source: d.canonicalURL}
+	}
+
+	if len(discovered) == 1 {
+		return discovered[0].AbsDir, discovered[0].DirName, nil
+	}
+
+	matched, err := library.SelectDiscoveredSkills(discovered, []string{d.skill}, false)
+	if err != nil {
+		return "", "", err
+	}
+
+	return matched[0].AbsDir, matched[0].DirName, nil
+}
+
+// inspectFetchedSkill collects file count, total bytes, executable file paths,
+// and frontmatter description for FR-L9 remote review output.
+func inspectFetchedSkill(skillDir string) (int, int64, []string, string, error) {
+	var (
+		fileCount  int
+		totalBytes int64
+		execFiles  []string
+	)
+
+	walkErr := filepath.WalkDir(skillDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if d.IsDir() {
+			if p != skillDir && d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+
+			return nil
+		}
+
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+
+		fileCount++
+		totalBytes += info.Size()
+
+		if info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			rel, relErr := filepath.Rel(skillDir, p)
+			if relErr == nil {
+				execFiles = append(execFiles, filepath.ToSlash(rel))
+			}
+		}
+
+		return nil
+	})
+	if walkErr != nil {
+		return 0, 0, nil, "", fmt.Errorf("inspect fetched skill %q: %w", skillDir, walkErr)
+	}
+
+	slices.Sort(execFiles)
+
+	desc := ""
+
+	if data, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md")); err == nil { //nolint:gosec // validated skill dir
+		if parsed, parseErr := skill.ParseSkillMD(data); parseErr == nil {
+			desc = parsed.Description
+		}
+	}
+
+	return fileCount, totalBytes, execFiles, desc, nil
+}
+
+// buildSyncRerunHint builds the non-TTY re-run command hint with --yes.
+func buildSyncRerunHint(opts SyncOptions) string {
+	parts := []string{"ars", "sync"}
+	if opts.Apply {
+		parts = append(parts, "--apply")
+	} else {
+		if opts.Fetch {
+			parts = append(parts, "--fetch")
+		}
+
+		if opts.Prune {
+			parts = append(parts, "--prune")
+		}
+	}
+
+	if opts.RefreshSnapshots {
+		parts = append(parts, "--refresh-snapshots")
+	}
+
+	if opts.AllProjects {
+		parts = append(parts, "--all-projects")
+	}
+
+	parts = append(parts, "--yes")
+
+	return strings.Join(parts, " ")
+}
+
+// commitSync acquires ~/.ars/.lock (unless DryRun), commits staged fetches,
+// reconciles every target project, refreshes Git hygiene, and updates
+// projects.json.
+func commitSync(
+	ctx context.Context,
+	opts SyncOptions,
+	doPrune bool,
+	targets []syncProjectTarget,
+	cfg *schema.Config,
+	staged []stagedFetch,
+	conflictProjects map[string]bool,
+	res SyncResult,
+	now time.Time,
+) (SyncResult, error) {
+	var lock *fsx.Lock
+
+	if !opts.DryRun {
+		var err error
+
+		lock, err = library.AcquireLibraryLock(ctx, opts.HomeDir, "sync")
+		if err != nil {
+			return SyncResult{}, err
+		}
+
+		defer func() {
+			if lock != nil {
+				_ = lock.Unlock()
+			}
+		}()
+	}
+
+	lf, err := schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
+	if err != nil {
+		return SyncResult{}, fmt.Errorf("reload lockfile: %w", err)
+	}
+
+	fetchedSet, err := commitStagedFetches(opts, staged, lf, &res, now)
+	if err != nil {
+		return SyncResult{}, err
+	}
+
+	for _, t := range targets {
+		projRes, err := reconcileSyncProject(
+			ctx,
+			opts,
+			doPrune,
+			t,
+			cfg,
+			lf,
+			fetchedSet,
+			conflictProjects[t.root],
+			now,
+		)
+		if err != nil {
+			return SyncResult{}, err
+		}
+
+		res.Projects = append(res.Projects, projRes)
+		res.Actions = append(res.Actions, projRes.Actions...)
+		res.Warnings = append(res.Warnings, projRes.Warnings...)
+		res.Errors = append(res.Errors, projRes.Errors...)
+
+		if projRes.Status == ProjectStatusConflict || projRes.Status == ProjectStatusError {
+			res.HasFindings = true
+		}
+	}
+
+	if lock != nil {
+		if err := lock.Unlock(); err != nil {
+			return SyncResult{}, fmt.Errorf("unlock library: %w", err)
+		}
+
+		lock = nil
+	}
+
+	return res, nil
+}
+
+// commitStagedFetches verifies snapshots and installs all staged fetched skills
+// into the store while holding ~/.ars/.lock.
+func commitStagedFetches(
+	opts SyncOptions,
+	staged []stagedFetch,
+	lf *schema.LockFile,
+	res *SyncResult,
+	now time.Time,
+) (map[string]bool, error) {
+	fetchedSet := make(map[string]bool, len(staged))
+	if len(staged) == 0 {
+		return fetchedSet, nil
+	}
+
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	for _, sf := range staged {
+		if opts.DryRun {
+			fetchedSet[sf.desired.skill] = true
+			res.Actions = append(res.Actions, SyncAction{
+				Kind:   "fetch",
+				Target: sf.desired.skill,
+				Detail: fmt.Sprintf("would fetch %q from %s", sf.desired.skill, sf.desired.canonicalURL),
+			})
+
+			continue
+		}
+
+		if err := library.VerifyStoreSnapshot(opts.HomeDir, lf, sf.snapshot); err != nil {
+			return nil, err
+		}
+
+		newEntry := schema.LockEntry{
+			Kind:         schema.KindGit,
+			Source:       sf.desired.canonicalURL,
+			Subpath:      sf.desired.subpath,
+			Ref:          sf.resolvedRef,
+			Commit:       sf.commit,
+			Pinned:       sf.desired.pinned,
+			OriginalName: sf.originalName,
+			ContentHash:  sf.contentHash,
+			InstalledAt:  nowStr,
+			UpdatedAt:    nowStr,
+		}
+
+		if _, err := library.SwapStoreEntry(library.SwapRequest{
+			HomeDir:    opts.HomeDir,
+			Skill:      sf.desired.skill,
+			StagedDir:  sf.stagedDir,
+			TargetKind: schema.KindGit,
+			NewEntry:   newEntry,
+			Now:        now,
+		}, lf); err != nil {
+			return nil, err
+		}
+
+		fetchedSet[sf.desired.skill] = true
+		res.Actions = append(res.Actions, SyncAction{
+			Kind:   "fetch",
+			Target: sf.desired.skill,
+			Detail: fmt.Sprintf("fetched %q from %s", sf.desired.skill, sf.desired.canonicalURL),
+		})
+	}
+
+	return fetchedSet, nil
+}
+
+// reconcileSyncProject reconciles a single project's manifest snapshots,
+// target symlinks, stale pruning, Git hygiene, and projects.json entry.
+func reconcileSyncProject(
+	ctx context.Context,
+	opts SyncOptions,
+	doPrune bool,
+	t syncProjectTarget,
+	cfg *schema.Config,
+	lf *schema.LockFile,
+	fetchedSet map[string]bool,
+	hasCrossProjectConflict bool,
+	now time.Time,
+) (ProjectSyncResult, error) {
+	projTag := ""
+	if opts.AllProjects {
+		projTag = t.root
+	}
+
+	pr := ProjectSyncResult{
+		Path:               t.root,
+		Status:             ProjectStatusSynced,
+		Actions:            make([]SyncAction, 0),
+		Conflicts:          make([]project.SymlinkConflict, 0),
+		MissingFetchable:   make([]string, 0),
+		MissingUnfetchable: make([]string, 0),
+		ProfileDrifts:      make([]project.ProfileDrift, 0),
+		Warnings:           make([]string, 0),
+		Errors:             make([]string, 0),
+	}
+
+	if opts.RefreshSnapshots {
+		if err := refreshManifestSnapshots(opts, t, cfg, lf, projTag, &pr); err != nil {
+			return ProjectSyncResult{}, err
+		}
+	}
+
+	resolved := project.ResolveActive(t.manifest, cfg)
+	pr.ProfileDrifts = resolved.Drifts
+
+	for _, d := range resolved.Drifts {
+		pr.Warnings = append(pr.Warnings, formatProfileDriftWarning(d))
+	}
+
+	linkRes, err := project.LinkSkillsToTargets(
+		t.root,
+		opts.HomeDir,
+		t.manifest.Targets,
+		resolved.Active,
+		opts.DryRun,
+	)
+	if err != nil {
+		return ProjectSyncResult{}, err
+	}
+
+	for _, a := range linkRes.Actions {
+		pr.Actions = append(pr.Actions, SyncAction{
+			Kind:    a.Kind,
+			Target:  a.Target,
+			Detail:  a.Detail,
+			Project: projTag,
+		})
+	}
+
+	pr.Conflicts = append(pr.Conflicts, linkRes.Conflicts...)
+
+	classifyMissingSyncSkills(t.manifest, linkRes.MissingStore, fetchedSet, opts.DryRun, &pr)
+
+	if err := handleSyncStaleSymlinks(opts, doPrune, t, resolved.Active, projTag, &pr); err != nil {
+		return ProjectSyncResult{}, err
+	}
+
+	appendSyncHints(&pr)
+
+	effectiveMode, _ := project.ResolveIgnoreMode(t.manifest, cfg)
+
+	hygieneRes, err := project.RefreshGitHygiene(
+		ctx,
+		t.root,
+		t.manifest.Targets,
+		resolved.Active,
+		effectiveMode,
+		opts.DryRun,
+	)
+	if err != nil {
+		return ProjectSyncResult{}, err
+	}
+
+	for _, a := range hygieneRes.Actions {
+		pr.Actions = append(pr.Actions, SyncAction{
+			Kind:    a.Kind,
+			Target:  a.Target,
+			Detail:  a.Detail,
+			Project: projTag,
+		})
+	}
+
+	pr.WorktreeWarning = hygieneRes.WorktreeWarning
+	pr.ExcludeSkippedNoGit = hygieneRes.ExcludeSkippedNoGit
+
+	if !opts.DryRun {
+		if err := project.RegisterProject(opts.HomeDir, t.root, now); err != nil {
+			return ProjectSyncResult{}, err
+		}
+	}
+
+	finalizeProjectSyncStatus(&pr, hasCrossProjectConflict)
+
+	return pr, nil
+}
+
+// refreshManifestSnapshots updates profileSnapshots (preserving teammate-only
+// snapshots) and sources in ars.json when --refresh-snapshots is set.
+func refreshManifestSnapshots(
+	opts SyncOptions,
+	t syncProjectTarget,
+	cfg *schema.Config,
+	lf *schema.LockFile,
+	projTag string,
+	pr *ProjectSyncResult,
+) error {
+	project.UpdateProfileSnapshots(t.manifest, cfg)
+
+	resolved := project.ResolveActive(t.manifest, cfg)
+	if err := project.SyncManifestSources(t.manifest, resolved.Active, lf); err != nil {
+		return err
+	}
+
+	if !opts.DryRun {
+		if err := schema.SaveManifest(t.manifestPath, opts.HomeDir, t.manifest); err != nil {
+			return fmt.Errorf("save manifest %s: %w", t.manifestPath, err)
+		}
+	}
+
+	pr.Actions = append(pr.Actions, SyncAction{
+		Kind:    "refresh-snapshots",
+		Target:  project.ManifestFilename,
+		Detail:  "refreshed profileSnapshots and sources in " + t.manifestPath,
+		Project: projTag,
+	})
+
+	return nil
+}
+
+// classifyMissingSyncSkills separates missing store skills into fetchable vs
+// unfetchable (ignoring skills scheduled for dry-run fetch).
+func classifyMissingSyncSkills(
+	m *schema.Manifest,
+	missing []string,
+	fetchedSet map[string]bool,
+	dryRun bool,
+	pr *ProjectSyncResult,
+) {
+	for _, skillName := range missing {
+		if dryRun && fetchedSet[skillName] {
+			continue
+		}
+
+		if _, hasSource := m.Sources[skillName]; hasSource {
+			pr.MissingFetchable = append(pr.MissingFetchable, skillName)
+		} else {
+			pr.MissingUnfetchable = append(pr.MissingUnfetchable, skillName)
+		}
+	}
+}
+
+// handleSyncStaleSymlinks either prunes stale managed symlinks (under --prune)
+// or counts them for the default hint.
+func handleSyncStaleSymlinks(
+	opts SyncOptions,
+	doPrune bool,
+	t syncProjectTarget,
+	active []string,
+	projTag string,
+	pr *ProjectSyncResult,
+) error {
+	if doPrune {
+		pruneActions, err := project.PruneStaleManagedSymlinks(
+			t.root,
+			opts.HomeDir,
+			t.manifest.Targets,
+			active,
+			opts.DryRun,
+		)
+		if err != nil {
+			return err
+		}
+
+		for _, a := range pruneActions {
+			pr.Actions = append(pr.Actions, SyncAction{
+				Kind:    a.Kind,
+				Target:  a.Target,
+				Detail:  a.Detail,
+				Project: projTag,
+			})
+		}
+
+		return nil
+	}
+
+	stale, err := project.ListStaleManagedSymlinks(t.root, opts.HomeDir, t.manifest.Targets, active)
+	if err != nil {
+		return err
+	}
+
+	pr.StaleCount = len(stale)
+
+	return nil
+}
+
+// appendSyncHints adds actionable warnings for stale symlinks and fetchable or
+// unfetchable missing skills.
+func appendSyncHints(pr *ProjectSyncResult) {
+	hasFetchable := len(pr.MissingFetchable) > 0
+	hasStale := pr.StaleCount > 0
+
+	switch {
+	case hasFetchable && hasStale:
+		pr.Warnings = append(
+			pr.Warnings,
+			fmt.Sprintf(
+				"Run 'ars sync --apply' to install %d missing skill(s) and remove %d stale symlink(s)",
+				len(pr.MissingFetchable),
+				pr.StaleCount,
+			),
+		)
+	case hasFetchable:
+		pr.Warnings = append(
+			pr.Warnings,
+			fmt.Sprintf("Run 'ars sync --fetch' to install %d missing skill(s)", len(pr.MissingFetchable)),
+		)
+	case hasStale:
+		pr.Warnings = append(
+			pr.Warnings,
+			fmt.Sprintf("Run 'ars sync --prune' to remove %d stale symlink(s)", pr.StaleCount),
+		)
+	}
+
+	for _, s := range pr.MissingUnfetchable {
+		pr.Errors = append(
+			pr.Errors,
+			fmt.Sprintf("active skill %q is not installed and has no remote source (install manually)", s),
+		)
+	}
+
+	for _, s := range pr.MissingFetchable {
+		pr.Errors = append(
+			pr.Errors,
+			fmt.Sprintf("active skill %q is not installed in the store", s),
+		)
+	}
+
+	for _, c := range pr.Conflicts {
+		pr.Errors = append(
+			pr.Errors,
+			fmt.Sprintf("unmanaged %s at %s/%s: %s", c.EntryKind, c.Target, c.Skill, c.Hint),
+		)
+	}
+}
+
+// finalizeProjectSyncStatus sets ProjectSyncResult.Status based on conflicts,
+// missing skills, or cross-project source conflicts.
+func finalizeProjectSyncStatus(pr *ProjectSyncResult, hasCrossProjectConflict bool) {
+	if len(pr.Errors) > 0 || hasCrossProjectConflict {
+		pr.Status = ProjectStatusConflict
+	}
+}
+
+// formatProfileDriftWarning formats a human-readable profile drift message
+// with inline +added, -removed diff.
+func formatProfileDriftWarning(d project.ProfileDrift) string {
+	parts := make([]string, 0, len(d.Added)+len(d.Removed))
+	for _, a := range d.Added {
+		parts = append(parts, "+"+a)
+	}
+
+	for _, r := range d.Removed {
+		parts = append(parts, "-"+r)
+	}
+
+	return fmt.Sprintf("profile %q drifted from manifest snapshot (%s)", d.Profile, strings.Join(parts, ", "))
+}

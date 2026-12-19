@@ -155,6 +155,7 @@ func defaultRegistry() map[string]commandSpec {
 		"remove":  removeCommandSpec(),
 		"restore": restoreCommandSpec(),
 		"targets": targetsCommandSpec(),
+		"update":  updateCommandSpec(),
 		cmdHelpName: {
 			name:    cmdHelpName,
 			summary: "Show help for ars or a specific command",

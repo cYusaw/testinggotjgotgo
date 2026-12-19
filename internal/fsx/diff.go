@@ -148,6 +148,13 @@ func snapshotDir(dir string) (map[string]dirSnapshotEntry, error) {
 		return nil, err
 	}
 
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open root %s: %w", dir, err)
+	}
+
+	defer func() { _ = root.Close() }()
+
 	snap := make(map[string]dirSnapshotEntry, len(entries))
 
 	for _, e := range entries {
@@ -166,7 +173,7 @@ func snapshotDir(dir string) (map[string]dirSnapshotEntry, error) {
 			continue
 		}
 
-		data, err := readRegularSnapshotFile(e.fullPath, e.relPath)
+		data, err := readRegularSnapshotFile(root, e.relPath)
 		if err != nil {
 			return nil, err
 		}
@@ -181,10 +188,11 @@ func snapshotDir(dir string) (map[string]dirSnapshotEntry, error) {
 	return snap, nil
 }
 
-// readRegularSnapshotFile opens path, verifies the opened descriptor is a
+// readRegularSnapshotFile opens relPath confined to root (preventing symlink
+// escape races between walk and read), verifies the opened descriptor is a
 // regular file via f.Stat(), and reads its contents.
-func readRegularSnapshotFile(fullPath, relPath string) ([]byte, error) {
-	f, err := os.Open(fullPath) //nolint:gosec // fullPath comes from collectSkillEntries inside dir
+func readRegularSnapshotFile(root *os.Root, relPath string) ([]byte, error) {
+	f, err := root.Open(filepath.FromSlash(relPath))
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", relPath, err)
 	}

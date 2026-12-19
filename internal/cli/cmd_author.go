@@ -403,7 +403,7 @@ func writeLinkOutput(env *runEnv, res library.LinkResult) error {
 	}
 
 	for _, w := range res.Warnings {
-		_, _ = fmt.Fprintf(env.stderr, "Warning: %s\n", w)
+		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 	}
 
 	return finalizeOptionalEnableHuman(env, res.EnableResult)
@@ -750,11 +750,11 @@ func finalizeOptionalEnableHuman(env *runEnv, enableRes *project.ActivateResult)
 		emitPortabilityNotes(env, enableRes.PortabilityNotes)
 
 		if enableRes.BudgetDelta.Exceeded {
-			_, _ = fmt.Fprintf(env.stderr, "Warning: %s\n", project.FormatBudgetDelta(enableRes.BudgetDelta))
+			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", project.FormatBudgetDelta(enableRes.BudgetDelta))
 		}
 
 		for _, w := range enableRes.BudgetWarnings {
-			_, _ = fmt.Fprintf(env.stderr, "Warning: %s\n", w)
+			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 		}
 	}
 

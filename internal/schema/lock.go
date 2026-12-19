@@ -12,6 +12,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -224,7 +225,17 @@ func SaveLockFile(path string, lf *LockFile) error {
 // LoadBackupEntry reads and validates a backup lock-entry.json file. Unlike
 // LoadLockFile, a missing file returns an error wrapping os.ErrNotExist.
 func LoadBackupEntry(path string) (*BackupEntry, error) {
-	info, err := os.Lstat(path)
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open backup entry dir %s: %w", dir, err)
+	}
+
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Lstat(base)
 	if err != nil {
 		return nil, fmt.Errorf("stat backup entry %s: %w", path, err)
 	}
@@ -233,7 +244,23 @@ func LoadBackupEntry(path string) (*BackupEntry, error) {
 		return nil, fmt.Errorf("%w: backup entry %s", fsx.ErrNotRegularFile, path)
 	}
 
-	data, err := os.ReadFile(path) //nolint:gosec // path is a resolved regular lock-entry.json path
+	f, err := root.Open(base)
+	if err != nil {
+		return nil, fmt.Errorf("open backup entry %s: %w", path, err)
+	}
+
+	defer func() { _ = f.Close() }()
+
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat opened backup entry %s: %w", path, err)
+	}
+
+	if !openedInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: backup entry %s", fsx.ErrNotRegularFile, path)
+	}
+
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("read backup entry %s: %w", path, err)
 	}

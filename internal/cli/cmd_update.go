@@ -483,8 +483,8 @@ func writeUpdatedSkillSummary(w io.Writer, homeDir string, item library.UpdatedS
 	detail := fmt.Sprintf("%d file(s) changed", item.FilesChanged)
 	if item.Kind == schema.KindGit && item.NewCommit != "" {
 		shortSHA := item.NewCommit
-		if len(shortSHA) > 7 {
-			shortSHA = shortSHA[:7]
+		if len(shortSHA) > 12 {
+			shortSHA = shortSHA[:12]
 		}
 
 		detail = fmt.Sprintf("%s@%s, %s", item.NewRef, shortSHA, detail)

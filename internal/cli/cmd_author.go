@@ -145,10 +145,7 @@ func runNew(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		DryRun:      env.global.DryRun,
 	}
 
-	var (
-		res              library.NewResult
-		dryRunEditorArgs []string
-	)
+	var res library.NewResult
 
 	if openEditor {
 		previewOpts := newOpts
@@ -174,7 +171,7 @@ func runNew(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return handleAuthorMutationError(env, cmdNewName, env.global.DryRun, err)
 	}
 
-	return finalizeNewCommand(ctx, env, homeDir, res, dryRunEditorArgs, openEditor)
+	return finalizeNewCommand(ctx, env, homeDir, res, openEditor)
 }
 
 // finalizeNewCommand writes "ars new" output and launches the editor when
@@ -184,10 +181,9 @@ func finalizeNewCommand(
 	env *runEnv,
 	homeDir string,
 	res library.NewResult,
-	dryRunEditorArgs []string,
 	openEditor bool,
 ) error {
-	writeErr := writeNewOutput(env, res, dryRunEditorArgs)
+	writeErr := writeNewOutput(env, res, nil)
 	if writeErr != nil {
 		if _, isFindings := errors.AsType[*FindingsError](writeErr); isFindings && openEditor && !env.global.DryRun {
 			if editErr := runEditOnSkill(ctx, env, homeDir, res.Skill, "", false); editErr != nil {
@@ -564,16 +560,16 @@ func resolveEditSkill(env *runEnv, homeDir string, positionals []string) (string
 		return "", true, nil
 	}
 
-	lf, _ := schema.LoadLockFile(library.LockFilePath(homeDir))
+	lf, err := schema.LoadLockFile(library.LockFilePath(homeDir))
+	if err != nil {
+		return "", false, mapAuthorError(fmt.Errorf("load lock.json: %w", err))
+	}
 
 	items := make([]PickerItem, 0, len(skills))
 	for _, name := range skills {
 		meta := ""
-
-		if lf != nil {
-			if entry, ok := lf.Skills[name]; ok && entry.Kind != "" {
-				meta = string(entry.Kind)
-			}
+		if entry, ok := lf.Skills[name]; ok && entry.Kind != "" {
+			meta = string(entry.Kind)
 		}
 
 		items = append(items, PickerItem{Name: name, Meta: meta})

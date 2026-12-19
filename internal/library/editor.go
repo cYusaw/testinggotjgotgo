@@ -448,6 +448,13 @@ func checkConcurrentEditRace(pre, cur StoreSnapshot) error {
 		}
 	}
 
+	if !pre.InLock && cur.InLock {
+		return &ConcurrentEditError{
+			Skill:  pre.Skill,
+			Detail: "skill lock entry was created while editor was open",
+		}
+	}
+
 	if cur.IsDir != pre.IsDir || cur.IsSymlink != pre.IsSymlink {
 		return &ConcurrentEditError{
 			Skill:  pre.Skill,
@@ -686,7 +693,11 @@ func canonicalContainedExistingPath(skillRootDir, skillName, targetRel, cleanRel
 // validateRelativeEditPath rejects empty, absolute, escaping, or trailing-slash
 // relative paths before os.Root access.
 func validateRelativeEditPath(skillName, relPath string) (string, error) {
-	if relPath == "" || strings.HasSuffix(relPath, "/") || strings.HasSuffix(relPath, string(filepath.Separator)) {
+	slash := filepath.ToSlash(relPath)
+	if relPath == "" ||
+		strings.HasSuffix(slash, "/") ||
+		strings.HasSuffix(slash, "/.") ||
+		strings.HasSuffix(slash, "/..") {
 		return "", &EditPathError{
 			Skill:   skillName,
 			RelPath: relPath,

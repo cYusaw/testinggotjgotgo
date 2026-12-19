@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	testFlagEnable   = "--enable"
 	testSkillEditMe  = "edit-me"
 	testSkillMySkill = "my-skill"
 	testFlagEdit     = "--edit"
@@ -359,7 +360,7 @@ func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{"init", testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	code = Run(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitOK {
 		t.Fatalf("init exit = %d (stderr=%s)", code, stderr.String())
 	}
@@ -372,7 +373,7 @@ func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdNewName, "cskill", "--enable", testFlagDryRun, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	code = Run(t.Context(), []string{cmdNewName, "cskill", testFlagEnable, testFlagDryRun, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitFindings {
 		t.Fatalf("new --enable --dry-run conflict exit = %d, want %d (stderr=%s)", code, ExitFindings, stderr.String())
 	}
@@ -395,7 +396,7 @@ func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = runWithOptions(t.Context(), []string{cmdNewName, "cskill", "--enable", testFlagEdit, testFlagHome, homeDir, "-C", projDir}, runOptions{
+	code = runWithOptions(t.Context(), []string{cmdNewName, "cskill", testFlagEnable, testFlagEdit, testFlagHome, homeDir, "-C", projDir}, runOptions{
 		stdin:       strings.NewReader(""),
 		stdout:      &stdout,
 		stderr:      &stderr,
@@ -408,5 +409,190 @@ func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
 
 	if _, err := os.Stat(markerFile); err != nil {
 		t.Fatalf("expected editor to run despite enable conflict, marker err=%v", err)
+	}
+}
+
+func TestLinkJSONAndIdempotentBranches(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	var stdout, stderr bytes.Buffer
+
+	if code := Run(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%s)", code, stderr.String())
+	}
+
+	extA := writeCLISkill(t, t.TempDir(), "my-link", "---\nname: my-link\ndescription: External A.\n---\n")
+
+	stdout.Reset()
+	stderr.Reset()
+
+	code := Run(t.Context(), []string{cmdLinkName, extA, testFlagEnable, testFlagJSON, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK || !strings.Contains(stdout.String(), `"command":"link"`) || !strings.Contains(stdout.String(), `"actions"`) {
+		t.Fatalf("link --json --enable exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	outsideDir := t.TempDir()
+
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{cmdLinkName, extA, testFlagEnable, testFlagHome, homeDir, "-C", outsideDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK || !strings.Contains(stdout.String(), "already linked") || !strings.Contains(stdout.String(), "ars init") {
+		t.Fatalf("idempotent link exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestLinkConflictAndForceBranches(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	var stdout, stderr bytes.Buffer
+
+	if code := Run(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%s)", code, stderr.String())
+	}
+
+	extA := writeCLISkill(t, t.TempDir(), "my-link", "---\nname: my-link\ndescription: External A.\n---\n")
+
+	extB := writeCLISkill(t, t.TempDir(), "my-link", "---\nname: my-link\ndescription: External B.\n---\n")
+
+	if code := Run(t.Context(), []string{cmdLinkName, extA, testFlagEnable, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+		t.Fatalf("initial link exit = %d (stderr=%s)", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+
+	if code := Run(t.Context(), []string{cmdLinkName, extB, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); code != ExitFindings || !strings.Contains(stderr.String(), testFlagForce) {
+		t.Fatalf("link conflict human exit = %d stderr=%q", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+
+	if code := Run(t.Context(), []string{cmdLinkName, extB, testFlagJSON, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); code != ExitFindings || !strings.Contains(stdout.String(), `"errors"`) {
+		t.Fatalf("link conflict json exit = %d stdout=%q", code, stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+
+	if code := Run(t.Context(), []string{cmdLinkName, extB, testFlagForce, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK || !strings.Contains(stdout.String(), "Saved link-replace backup:") || !strings.Contains(stdout.String(), "Affected registered projects: 1") {
+		t.Fatalf("link --force exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestAuthorJSONConflictsAndExitMappings(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	var stdout, stderr bytes.Buffer
+
+	if code := Run(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%s)", code, stderr.String())
+	}
+
+	// Empty store interactive picker exits 0 with stderr guidance.
+	stdout.Reset()
+	stderr.Reset()
+
+	code := runWithOptions(t.Context(), []string{cmdEditName, testFlagHome, homeDir}, runOptions{
+		stdin:       strings.NewReader(""),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		stdinIsTTY:  new(true),
+		stdoutIsTTY: new(true),
+	})
+	if code != ExitOK || !strings.Contains(stderr.String(), "No skills installed yet") {
+		t.Fatalf("empty picker exit = %d stderr=%q", code, stderr.String())
+	}
+
+	// ars new --enable --json with unmanaged target conflict exits 3.
+	if err := os.MkdirAll(filepath.Join(projDir, ".agents", "skills", "jconf"), 0o750); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{cmdNewName, "jconf", testFlagEnable, testFlagJSON, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitFindings || !strings.Contains(stdout.String(), `"errors"`) {
+		t.Fatalf("new --enable --json conflict exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// LinkTargetError -> ExitUsage (2), DanglingLinkError -> ExitRuntime (1).
+	stdout.Reset()
+	stderr.Reset()
+
+	if c := Run(t.Context(), []string{cmdLinkName, filepath.Join(t.TempDir(), "missing"), testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); c != ExitUsage {
+		t.Fatalf("link missing target exit = %d, want %d", c, ExitUsage)
+	}
+
+	if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), library.SkillStorePath(homeDir, "dangling")); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+
+	if c := Run(t.Context(), []string{cmdPathName, "dangling", testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); c != ExitRuntime {
+		t.Fatalf("path dangling exit = %d, want %d (stderr=%s)", c, ExitRuntime, stderr.String())
+	}
+}
+
+func TestEditCLIUsageAndSavedSummary(t *testing.T) {
+	homeDir := t.TempDir()
+
+	var stdout, stderr bytes.Buffer
+
+	if code := Run(t.Context(), []string{cmdNewName, testSkillEditMe, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+		t.Fatalf("new exit = %d (stderr=%s)", code, stderr.String())
+	}
+
+	t.Setenv("ARS_EDITOR", "true")
+
+	for _, args := range [][]string{
+		{cmdEditName, "a", "b", "c", testFlagHome, homeDir},
+		{cmdEditName, testSkillEditMe, "--create", testFlagHome, homeDir},
+		{cmdEditName, testSkillEditMe, "../escape.md", testFlagDryRun, testFlagHome, homeDir},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+
+		if c := Run(t.Context(), args, strings.NewReader(""), &stdout, &stderr); c != ExitUsage {
+			t.Fatalf("args %v exit = %d, want %d (stderr=%s)", args, c, ExitUsage, stderr.String())
+		}
+	}
+
+	editScript := filepath.Join(t.TempDir(), "append.sh")
+	if err := os.WriteFile(editScript, []byte("#!/bin/sh\nprintf '\\nEdited line.\\n' >> \"$1\"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(append.sh) error = %v", err)
+	}
+
+	//nolint:gosec // Test helper script must be executable by exec.CommandContext.
+	if err := os.Chmod(editScript, 0o700); err != nil {
+		t.Fatalf("Chmod(append.sh) error = %v", err)
+	}
+
+	t.Setenv("ARS_EDITOR", editScript)
+	stdout.Reset()
+	stderr.Reset()
+
+	code := runWithOptions(t.Context(), []string{cmdEditName, testSkillEditMe, testFlagHome, homeDir}, runOptions{
+		stdin:       strings.NewReader(""),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		stdinIsTTY:  new(true),
+		stdoutIsTTY: new(true),
+	})
+	if code != ExitOK || !strings.Contains(stdout.String(), "Saved ") {
+		t.Fatalf("edit saved exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }

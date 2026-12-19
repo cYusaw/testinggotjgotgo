@@ -608,3 +608,148 @@ func TestPathNoSelfSuggestAndNonDirectoryLinkDiagnostic(t *testing.T) {
 		t.Fatalf("expected non-directory *DanglingLinkError, got %v", err)
 	}
 }
+
+func TestLinkDryRunFreshAndForceReplace(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	now := time.Date(2026, 4, 21, 9, 0, 0, 0, time.UTC)
+
+	if _, err := project.Init(t.Context(), project.InitOptions{
+		HomeDir: homeDir,
+		WorkDir: projDir,
+		Targets: []string{"claude-code"},
+	}); err != nil {
+		t.Fatalf("project.Init() error = %v", err)
+	}
+
+	extA := filepath.Join(t.TempDir(), "dry-link")
+	writeExternalSkill(t, extA, "dry-link", "Version A.")
+
+	// Fresh dry-run link should not mutate store.
+	freshRes, err := library.Link(t.Context(), library.LinkOptions{
+		HomeDir:     homeDir,
+		SourcePath:  extA,
+		ProjectRoot: projDir,
+		Enable:      true,
+		DryRun:      true,
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Link(fresh dry-run) error = %v", err)
+	}
+
+	if !freshRes.DryRun || freshRes.Replaced || !freshRes.Enabled {
+		t.Fatalf("unexpected fresh dry-run result: %+v", freshRes)
+	}
+
+	if _, err := os.Lstat(library.SkillStorePath(homeDir, "dry-link")); !os.IsNotExist(err) {
+		t.Fatalf("expected fresh dry-run not to create store symlink")
+	}
+
+	// Commit authored skill and enable in project, then preview --force --dry-run replacement.
+	if _, err := library.New(t.Context(), library.NewOptions{
+		HomeDir:     homeDir,
+		Name:        "dry-link",
+		ProjectRoot: projDir,
+		Enable:      true,
+		Now:         func() time.Time { return now },
+	}); err != nil {
+		t.Fatalf("New(dry-link) error = %v", err)
+	}
+
+	replaceRes, err := library.Link(t.Context(), library.LinkOptions{
+		HomeDir:    homeDir,
+		SourcePath: extA,
+		Force:      true,
+		DryRun:     true,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Link(force dry-run) error = %v", err)
+	}
+
+	if !replaceRes.DryRun || !replaceRes.Replaced || len(replaceRes.AffectedProjects) != 1 {
+		t.Fatalf("expected replaced=true and 1 affected project, got %+v", replaceRes)
+	}
+}
+
+func TestLinkNameOverrideStoreNamesAndErrorStrings(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	extDir := filepath.Join(t.TempDir(), "Raw Dir Name")
+	writeExternalSkill(t, extDir, "custom-name", "Custom override.")
+
+	res, err := library.Link(t.Context(), library.LinkOptions{
+		HomeDir:      homeDir,
+		SourcePath:   extDir,
+		NameOverride: "custom-name",
+	})
+	if err != nil {
+		t.Fatalf("Link(NameOverride) error = %v", err)
+	}
+
+	if res.Skill != "custom-name" || res.OriginalName != "Raw Dir Name" {
+		t.Fatalf("unexpected NameOverride result: %+v", res)
+	}
+
+	if _, err := library.Link(t.Context(), library.LinkOptions{
+		HomeDir:      homeDir,
+		SourcePath:   extDir,
+		NameOverride: "BAD NAME!",
+	}); err == nil {
+		t.Fatal("expected error for invalid NameOverride")
+	}
+
+	// Dotfile in store must be ignored by StoreSkillNames.
+	if err := os.WriteFile(filepath.Join(library.StoreDir(homeDir), ".hidden"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile(.hidden) error = %v", err)
+	}
+
+	names, err := library.StoreSkillNames(homeDir)
+	if err != nil {
+		t.Fatalf("StoreSkillNames() error = %v", err)
+	}
+
+	if !slices.Equal(names, []string{"custom-name"}) {
+		t.Fatalf("StoreSkillNames() = %v, want [custom-name]", names)
+	}
+
+	if _, err := library.Path(homeDir, []string{"BAD NAME!"}); err == nil {
+		t.Fatal("expected *InvalidSkillNameError for invalid Path skill name")
+	} else if _, ok := errors.AsType[*library.InvalidSkillNameError](err); !ok {
+		t.Fatalf("expected *InvalidSkillNameError, got %T: %v", err, err)
+	}
+}
+
+func TestAuthorErrorStringsAndUnwrap(t *testing.T) {
+	t.Parallel()
+
+	baseErr := errors.New("boom")
+
+	if got := (&library.SkillExistsError{Skill: "foo", ExistingKind: schema.KindAuthored}).Error(); !strings.Contains(got, "authored") {
+		t.Fatalf("SkillExistsError.Error() = %q", got)
+	}
+
+	linkErr := &library.LinkTargetError{Path: "/x", Reason: "bad"}
+	if !strings.Contains(linkErr.Error(), "bad") {
+		t.Fatalf("LinkTargetError contract failed: %v", linkErr)
+	}
+
+	editPathErr := &library.EditPathError{Skill: "foo", RelPath: "../x", Reason: "escapes", Err: baseErr}
+	if !strings.Contains(editPathErr.Error(), "escapes") || !errors.Is(editPathErr, baseErr) {
+		t.Fatalf("EditPathError contract failed: %v", editPathErr)
+	}
+
+	exitErr := &library.EditorExitError{Command: "vi", Err: baseErr}
+	if !strings.Contains(exitErr.Error(), "boom") || !errors.Is(exitErr, baseErr) {
+		t.Fatalf("EditorExitError contract failed: %v", exitErr)
+	}
+
+	concErr := &library.ConcurrentEditError{Skill: "foo", Detail: "changed"}
+	if !strings.Contains(concErr.Error(), "changed") {
+		t.Fatalf("ConcurrentEditError.Error() = %q", concErr.Error())
+	}
+}

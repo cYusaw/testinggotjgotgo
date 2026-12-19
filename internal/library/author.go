@@ -195,21 +195,22 @@ func buildNewDryRun(ctx context.Context, opts NewOptions) (NewResult, error) {
 		Warnings: []string{},
 	}
 
-	if err := applyOptionalEnable(
-		ctx,
-		opts.HomeDir,
-		opts.ProjectRoot,
-		opts.Name,
-		schema.KindAuthored,
-		opts.Enable,
-		true,
-		resolveNow(opts.Now),
-		&res.Enabled,
-		&res.EnableResult,
-		&res.OutsideProjectHint,
-	); err != nil {
+	outcome, err := applyOptionalEnable(ctx, optionalEnableRequest{
+		HomeDir:     opts.HomeDir,
+		ProjectRoot: opts.ProjectRoot,
+		SkillName:   opts.Name,
+		Kind:        schema.KindAuthored,
+		Enable:      opts.Enable,
+		DryRun:      true,
+		Now:         resolveNow(opts.Now),
+	})
+	if err != nil {
 		return NewResult{}, err
 	}
+
+	res.Enabled = outcome.Enabled
+	res.EnableResult = outcome.Result
+	res.OutsideProjectHint = outcome.OutsideHint
 
 	return res, nil
 }
@@ -299,21 +300,22 @@ func executeNew(ctx context.Context, opts NewOptions, preSnap StoreSnapshot) (Ne
 		Warnings: []string{},
 	}
 
-	if err := applyOptionalEnable(
-		ctx,
-		opts.HomeDir,
-		opts.ProjectRoot,
-		opts.Name,
-		schema.KindAuthored,
-		opts.Enable,
-		false,
-		now,
-		&res.Enabled,
-		&res.EnableResult,
-		&res.OutsideProjectHint,
-	); err != nil {
+	outcome, err := applyOptionalEnable(ctx, optionalEnableRequest{
+		HomeDir:     opts.HomeDir,
+		ProjectRoot: opts.ProjectRoot,
+		SkillName:   opts.Name,
+		Kind:        schema.KindAuthored,
+		Enable:      opts.Enable,
+		DryRun:      false,
+		Now:         now,
+	})
+	if err != nil {
 		return NewResult{}, fmt.Errorf("skill %q was created in store, but enabling it failed (run 'ars enable %s'): %w", opts.Name, opts.Name, err)
 	}
+
+	res.Enabled = outcome.Enabled
+	res.EnableResult = outcome.Result
+	res.OutsideProjectHint = outcome.OutsideHint
 
 	return res, nil
 }
@@ -358,7 +360,7 @@ func Link(ctx context.Context, opts LinkOptions) (LinkResult, error) {
 	}
 
 	if isSameLinkedTarget(opts.HomeDir, preSnap, canonicalTarget) {
-		return handleIdempotentLink(ctx, opts, storeName, originalName, canonicalTarget)
+		return handleIdempotentLink(ctx, opts, storeName, originalName, canonicalTarget, preSnap)
 	}
 
 	replacing := preSnap.OnDisk || preSnap.InLock
@@ -496,6 +498,7 @@ func handleIdempotentLink(
 	ctx context.Context,
 	opts LinkOptions,
 	storeName, originalName, canonicalTarget string,
+	preSnap StoreSnapshot,
 ) (LinkResult, error) {
 	res := LinkResult{
 		Skill:            storeName,
@@ -547,21 +550,31 @@ func handleIdempotentLink(
 		_ = lock.Unlock()
 	}()
 
-	if err := applyOptionalEnable(
-		ctx,
-		opts.HomeDir,
-		opts.ProjectRoot,
-		storeName,
-		schema.KindLinked,
-		true,
-		false,
-		now,
-		&res.Enabled,
-		&res.EnableResult,
-		&res.OutsideProjectHint,
-	); err != nil {
+	lf, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
+	if err != nil {
+		return LinkResult{}, fmt.Errorf("reload lock.json: %w", err)
+	}
+
+	if err := VerifyStoreSnapshot(opts.HomeDir, lf, preSnap); err != nil {
 		return LinkResult{}, err
 	}
+
+	outcome, err := applyOptionalEnable(ctx, optionalEnableRequest{
+		HomeDir:     opts.HomeDir,
+		ProjectRoot: opts.ProjectRoot,
+		SkillName:   storeName,
+		Kind:        schema.KindLinked,
+		Enable:      true,
+		DryRun:      false,
+		Now:         now,
+	})
+	if err != nil {
+		return LinkResult{}, err
+	}
+
+	res.Enabled = outcome.Enabled
+	res.EnableResult = outcome.Result
+	res.OutsideProjectHint = outcome.OutsideHint
 
 	return res, nil
 }
@@ -599,21 +612,22 @@ func buildLinkDryRun(
 		Warnings:         []string{},
 	}
 
-	if err := applyOptionalEnable(
-		ctx,
-		opts.HomeDir,
-		opts.ProjectRoot,
-		storeName,
-		schema.KindLinked,
-		opts.Enable,
-		true,
-		resolveNow(opts.Now),
-		&res.Enabled,
-		&res.EnableResult,
-		&res.OutsideProjectHint,
-	); err != nil {
+	outcome, err := applyOptionalEnable(ctx, optionalEnableRequest{
+		HomeDir:     opts.HomeDir,
+		ProjectRoot: opts.ProjectRoot,
+		SkillName:   storeName,
+		Kind:        schema.KindLinked,
+		Enable:      opts.Enable,
+		DryRun:      true,
+		Now:         resolveNow(opts.Now),
+	})
+	if err != nil {
 		return LinkResult{}, err
 	}
+
+	res.Enabled = outcome.Enabled
+	res.EnableResult = outcome.Result
+	res.OutsideProjectHint = outcome.OutsideHint
 
 	return res, nil
 }
@@ -675,19 +689,16 @@ func executeLink(
 		Warnings:         append([]string{}, swapRes.Warnings...),
 	}
 
-	if err := applyOptionalEnable(
-		ctx,
-		opts.HomeDir,
-		opts.ProjectRoot,
-		storeName,
-		schema.KindLinked,
-		opts.Enable,
-		false,
-		now,
-		&res.Enabled,
-		&res.EnableResult,
-		&res.OutsideProjectHint,
-	); err != nil {
+	outcome, err := applyOptionalEnable(ctx, optionalEnableRequest{
+		HomeDir:     opts.HomeDir,
+		ProjectRoot: opts.ProjectRoot,
+		SkillName:   storeName,
+		Kind:        schema.KindLinked,
+		Enable:      opts.Enable,
+		DryRun:      false,
+		Now:         now,
+	})
+	if err != nil {
 		backupNote := ""
 		if swapRes.BackupTimestamp != "" {
 			backupNote = fmt.Sprintf(" (backup %s saved)", swapRes.BackupTimestamp)
@@ -701,6 +712,10 @@ func executeLink(
 			err,
 		)
 	}
+
+	res.Enabled = outcome.Enabled
+	res.EnableResult = outcome.Result
+	res.OutsideProjectHint = outcome.OutsideHint
 
 	return res, nil
 }
@@ -806,10 +821,6 @@ func Path(homeDir string, skills []string) ([]string, error) {
 		return []string{canonicalHome}, nil
 	}
 
-	if err := verifySubdirNoSymlinks(homeDir, storeDirName); err != nil {
-		return nil, err
-	}
-
 	knownNames, err := StoreSkillNames(homeDir)
 	if err != nil {
 		return nil, err
@@ -870,7 +881,10 @@ func resolveSkillPath(homeDir, name string, knownNames []string) (string, error)
 // resolveLinkedSkillPath dereferences a linked store symlink and validates that
 // its target exists and is a directory.
 func resolveLinkedSkillPath(name, storePath string) (string, error) {
-	linkTarget, _ := os.Readlink(storePath)
+	linkTarget, err := os.Readlink(storePath)
+	if err != nil {
+		return "", fmt.Errorf("read symlink %q: %w", storePath, err)
+	}
 
 	evalPath, evalErr := filepath.EvalSymlinks(storePath)
 	if evalErr != nil {
@@ -897,26 +911,36 @@ func resolveLinkedSkillPath(name, storePath string) (string, error) {
 	return filepath.Clean(evalPath), nil
 }
 
-// applyOptionalEnable executes or previews project.Enable when enable is true,
-// or populates outsideHint when outside a project.
-func applyOptionalEnable(
-	ctx context.Context,
-	homeDir, projectRoot, skillName string,
-	kind schema.SkillKind,
-	enable, dryRun bool,
-	now time.Time,
-	enabledOut *bool,
-	resultOut **project.ActivateResult,
-	outsideHintOut *string,
-) error {
-	if !enable {
-		return nil
+// optionalEnableRequest holds parameters for enabling or previewing a newly
+// created or linked skill inside an optional project root.
+type optionalEnableRequest struct {
+	HomeDir     string
+	ProjectRoot string
+	SkillName   string
+	Kind        schema.SkillKind
+	Enable      bool
+	DryRun      bool
+	Now         time.Time
+}
+
+// optionalEnableOutcome reports the result of applyOptionalEnable.
+type optionalEnableOutcome struct {
+	Enabled     bool
+	Result      *project.ActivateResult
+	OutsideHint string
+}
+
+// applyOptionalEnable executes or previews project.Enable when req.Enable is
+// true, or returns OutsideHint when outside a project.
+func applyOptionalEnable(ctx context.Context, req optionalEnableRequest) (optionalEnableOutcome, error) {
+	if !req.Enable {
+		return optionalEnableOutcome{}, nil
 	}
 
-	if projectRoot == "" {
-		*outsideHintOut = outsideProjectEnableHint(skillName)
-
-		return nil
+	if req.ProjectRoot == "" {
+		return optionalEnableOutcome{
+			OutsideHint: outsideProjectEnableHint(req.SkillName),
+		}, nil
 	}
 
 	var (
@@ -924,25 +948,25 @@ func applyOptionalEnable(
 		err       error
 	)
 
-	if dryRun {
-		enableRes, err = previewEnableSkill(ctx, homeDir, projectRoot, skillName, kind, now)
+	if req.DryRun {
+		enableRes, err = previewEnableSkill(ctx, req.HomeDir, req.ProjectRoot, req.SkillName, req.Kind, req.Now)
 	} else {
 		enableRes, err = project.Enable(ctx, project.ActivateOptions{
-			HomeDir:     homeDir,
-			ProjectRoot: projectRoot,
-			Skills:      []string{skillName},
-			Now:         now,
+			HomeDir:     req.HomeDir,
+			ProjectRoot: req.ProjectRoot,
+			Skills:      []string{req.SkillName},
+			Now:         req.Now,
 		})
 	}
 
 	if err != nil {
-		return err
+		return optionalEnableOutcome{}, err
 	}
 
-	*enabledOut = true
-	*resultOut = &enableRes
-
-	return nil
+	return optionalEnableOutcome{
+		Enabled: true,
+		Result:  &enableRes,
+	}, nil
 }
 
 // previewEnableSkill runs project.Enable in DryRun mode. When the skill does

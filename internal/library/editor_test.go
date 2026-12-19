@@ -751,3 +751,82 @@ func TestEditInvalidLintMetricsAndConcurrentTypeReplacement(t *testing.T) {
 		t.Fatalf("expected *ConcurrentEditError on dir->symlink replacement, got %v", err)
 	}
 }
+
+func TestEditTrailingDotAndDotDotRejected(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	if _, err := library.New(t.Context(), library.NewOptions{
+		HomeDir: homeDir,
+		Name:    "dot-skill",
+	}); err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	noopScript := writeEditorScript(t, "#!/bin/sh\nexit 0\n")
+	envFn := func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] }
+
+	for _, badRel := range []string{"SKILL.md/.", "newfile/.", "sub/newfile/.."} {
+		for _, dryRun := range []bool{true, false} {
+			_, err := library.Edit(t.Context(), library.EditOptions{
+				HomeDir:   homeDir,
+				Skill:     "dot-skill",
+				RelPath:   badRel,
+				Create:    dryRun,
+				DryRun:    dryRun,
+				LookupEnv: envFn,
+			})
+			if _, ok := errors.AsType[*library.EditPathError](err); !ok {
+				t.Fatalf("Edit(rel=%q, dryRun=%v) expected *EditPathError, got %v", badRel, dryRun, err)
+			}
+		}
+	}
+}
+
+func TestEditConcurrentLockEntryCreation(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skillDir := library.SkillStorePath(homeDir, "untracked")
+
+	if err := os.MkdirAll(skillDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+
+	writeExternalSkill(t, skillDir, "untracked", "Untracked skill.")
+
+	editScript := writeEditorScript(t, "#!/bin/sh\nprintf '\\nUpdated.\\n' >> \"$1\"\n")
+
+	_, err := library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     "untracked",
+		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: editScript}[k] },
+		BeforeRelockHook: func() error {
+			lf, loadErr := schema.LoadLockFile(library.LockFilePath(homeDir))
+			if loadErr != nil {
+				return loadErr
+			}
+
+			lf.Skills["untracked"] = schema.LockEntry{
+				Kind:        schema.KindAuthored,
+				ContentHash: "sha256:concurrent",
+				InstalledAt: "2026-04-21T09:00:00Z",
+				UpdatedAt:   "2026-04-21T09:00:00Z",
+			}
+
+			return schema.SaveLockFile(library.LockFilePath(homeDir), lf)
+		},
+	})
+	if _, ok := errors.AsType[*library.ConcurrentEditError](err); !ok {
+		t.Fatalf("expected *ConcurrentEditError when lock entry is created concurrently, got %v", err)
+	}
+
+	lf, err := schema.LoadLockFile(library.LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("LoadLockFile() error = %v", err)
+	}
+
+	if lf.Skills["untracked"].ContentHash != "sha256:concurrent" {
+		t.Fatalf("concurrent lock entry was overwritten: got %q", lf.Skills["untracked"].ContentHash)
+	}
+}

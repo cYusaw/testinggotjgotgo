@@ -168,14 +168,19 @@ func (e *LinkTargetError) Error() string {
 }
 
 // DanglingLinkError reports a linked store entry whose external target cannot
-// be resolved.
+// be resolved or is not a directory.
 type DanglingLinkError struct {
 	Skill  string
 	Target string
+	Reason string
 }
 
 // Error implements the error interface.
 func (e *DanglingLinkError) Error() string {
+	if e.Target != "" && e.Reason != "" {
+		return fmt.Sprintf("linked skill %q %s %q", e.Skill, e.Reason, e.Target)
+	}
+
 	if e.Target != "" {
 		return fmt.Sprintf("linked skill %q points to missing target %q", e.Skill, e.Target)
 	}

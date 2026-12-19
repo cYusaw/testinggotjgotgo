@@ -644,3 +644,110 @@ func TestEditConcurrentHashUpdateRace(t *testing.T) {
 		t.Fatalf("expected *ConcurrentEditError when updatedAt changed concurrently, got %v", err)
 	}
 }
+
+func TestEditDryRunSymlinkParentEscapeAndInRootCanonicalization(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	if _, err := library.New(t.Context(), library.NewOptions{
+		HomeDir: homeDir,
+		Name:    "sym-dry",
+	}); err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	skillDir := library.SkillStorePath(homeDir, "sym-dry")
+	outsideDir := t.TempDir()
+
+	// Escaping symlinked parent directory under --create --dry-run must be rejected.
+	if err := os.Symlink(outsideDir, filepath.Join(skillDir, "outlink")); err != nil {
+		t.Fatalf("Symlink(outlink) error = %v", err)
+	}
+
+	envFn := func(k string) string { return map[string]string{testEnvArsEditor: "echo"}[k] }
+
+	_, err := library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     "sym-dry",
+		RelPath:   "outlink/new.md",
+		Create:    true,
+		DryRun:    true,
+		LookupEnv: envFn,
+	})
+	if _, ok := errors.AsType[*library.EditPathError](err); !ok {
+		t.Fatalf("expected *EditPathError for escaping parent symlink under --create --dry-run, got %v", err)
+	}
+
+	// Existing in-root symlink under --create --dry-run must resolve to canonical SKILL.md path.
+	if err := os.Symlink("SKILL.md", filepath.Join(skillDir, "alias.md")); err != nil {
+		t.Fatalf("Symlink(alias.md) error = %v", err)
+	}
+
+	res, err := library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     "sym-dry",
+		RelPath:   "alias.md",
+		Create:    true,
+		DryRun:    true,
+		LookupEnv: envFn,
+	})
+	if err != nil {
+		t.Fatalf("Edit(--create --dry-run alias.md) error = %v", err)
+	}
+
+	if filepath.Base(res.TargetPath) != "SKILL.md" {
+		t.Fatalf("expected canonical SKILL.md path for in-root symlink, got %q", res.TargetPath)
+	}
+}
+
+func TestEditInvalidLintMetricsAndConcurrentTypeReplacement(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	if _, err := library.New(t.Context(), library.NewOptions{
+		HomeDir: homeDir,
+		Name:    "lint-edit",
+	}); err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// Editor corrupts frontmatter -> post-edit LintErrors must be > 0.
+	corruptScript := writeEditorScript(t, "#!/bin/sh\nprintf 'no frontmatter\\n' > \"$1\"\n")
+
+	res, err := library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     "lint-edit",
+		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: corruptScript}[k] },
+	})
+	if err != nil {
+		t.Fatalf("Edit(corrupt) error = %v", err)
+	}
+
+	if !res.Changed || res.LintErrors == 0 {
+		t.Fatalf("expected Changed=true and LintErrors>0, got %+v", res)
+	}
+
+	// Concurrent replacement of store directory with a symlink must return *ConcurrentEditError.
+	noopScript := writeEditorScript(t, "#!/bin/sh\nexit 0\n")
+	altDir := filepath.Join(t.TempDir(), "lint-edit")
+	writeExternalSkill(t, altDir, "lint-edit", "External replacement.")
+
+	_, err = library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     "lint-edit",
+		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
+		BeforeRelockHook: func() error {
+			storePath := library.SkillStorePath(homeDir, "lint-edit")
+			if rmErr := os.RemoveAll(storePath); rmErr != nil {
+				return rmErr
+			}
+
+			return os.Symlink(altDir, storePath)
+		},
+	})
+	if _, ok := errors.AsType[*library.ConcurrentEditError](err); !ok {
+		t.Fatalf("expected *ConcurrentEditError on dir->symlink replacement, got %v", err)
+	}
+}

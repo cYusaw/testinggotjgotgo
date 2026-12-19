@@ -145,33 +145,57 @@ func runNew(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		DryRun:      env.global.DryRun,
 	}
 
-	var dryRunEditorArgs []string
+	var (
+		res              library.NewResult
+		dryRunEditorArgs []string
+	)
 
 	if openEditor {
 		previewOpts := newOpts
 		previewOpts.DryRun = true
 
-		if _, err := library.New(ctx, previewOpts); err != nil {
-			return handleAuthorMutationError(env, cmdNewName, env.global.DryRun, err)
+		previewRes, previewErr := library.New(ctx, previewOpts)
+		if previewErr != nil {
+			return handleAuthorMutationError(env, cmdNewName, env.global.DryRun, previewErr)
 		}
 
-		editorArgs, err := previewNewEditorCommand(homeDir, parsed.Positionals[0])
-		if err != nil {
-			return err
+		editorArgs, edErr := previewNewEditorCommand(homeDir, parsed.Positionals[0])
+		if edErr != nil {
+			return edErr
 		}
 
 		if env.global.DryRun {
-			dryRunEditorArgs = editorArgs
+			return writeNewOutput(env, previewRes, editorArgs)
 		}
 	}
 
-	res, err := library.New(ctx, newOpts)
+	res, err = library.New(ctx, newOpts)
 	if err != nil {
 		return handleAuthorMutationError(env, cmdNewName, env.global.DryRun, err)
 	}
 
-	if err := writeNewOutput(env, res, dryRunEditorArgs); err != nil {
-		return err
+	return finalizeNewCommand(ctx, env, homeDir, res, dryRunEditorArgs, openEditor)
+}
+
+// finalizeNewCommand writes "ars new" output and launches the editor when
+// --edit is set (preserving ExitFindings if --enable hit target conflicts).
+func finalizeNewCommand(
+	ctx context.Context,
+	env *runEnv,
+	homeDir string,
+	res library.NewResult,
+	dryRunEditorArgs []string,
+	openEditor bool,
+) error {
+	writeErr := writeNewOutput(env, res, dryRunEditorArgs)
+	if writeErr != nil {
+		if _, isFindings := errors.AsType[*FindingsError](writeErr); isFindings && openEditor && !env.global.DryRun {
+			if editErr := runEditOnSkill(ctx, env, homeDir, res.Skill, "", false); editErr != nil {
+				return editErr
+			}
+		}
+
+		return writeErr
 	}
 
 	if openEditor && !env.global.DryRun {
@@ -226,7 +250,12 @@ func previewNewEditorCommand(homeDir, skillName string) ([]string, error) {
 		return nil, mapAuthorError(err)
 	}
 
-	target := filepath.Join(library.SkillStorePath(homeDir, skillName), "SKILL.md")
+	canonicalHome := homeDir
+	if resolved, canonErr := project.CanonicalRoot(homeDir); canonErr == nil {
+		canonicalHome = resolved
+	}
+
+	target := filepath.Join(library.SkillStorePath(canonicalHome, skillName), "SKILL.md")
 
 	return append(tokens, target), nil
 }
@@ -529,15 +558,25 @@ func resolveEditSkill(env *runEnv, homeDir string, positionals []string) (string
 
 	if len(skills) == 0 {
 		if !env.global.Quiet {
-			_, _ = fmt.Fprintln(env.stdout, "No skills installed yet. Run 'ars new <name>' or 'ars link <path>' to get started.")
+			_, _ = fmt.Fprintln(env.stderr, "No skills installed yet. Run 'ars new <name>' or 'ars link <path>' to get started.")
 		}
 
 		return "", true, nil
 	}
 
+	lf, _ := schema.LoadLockFile(library.LockFilePath(homeDir))
+
 	items := make([]PickerItem, 0, len(skills))
 	for _, name := range skills {
-		items = append(items, PickerItem{Name: name})
+		meta := ""
+
+		if lf != nil {
+			if entry, ok := lf.Skills[name]; ok && entry.Kind != "" {
+				meta = string(entry.Kind)
+			}
+		}
+
+		items = append(items, PickerItem{Name: name, Meta: meta})
 	}
 
 	selections, err := runPickerWithScanner(env.scanner(), env.stderr, items, PickerOptions{
@@ -703,6 +742,10 @@ func finalizeOptionalEnableHuman(env *runEnv, enableRes *project.ActivateResult)
 		emitWorktreeWarning(env, enableRes.WorktreeWarning)
 		emitPortabilityNotes(env, enableRes.PortabilityNotes)
 
+		if enableRes.BudgetDelta.Exceeded {
+			_, _ = fmt.Fprintf(env.stderr, "Warning: %s\n", project.FormatBudgetDelta(enableRes.BudgetDelta))
+		}
+
 		for _, w := range enableRes.BudgetWarnings {
 			_, _ = fmt.Fprintf(env.stderr, "Warning: %s\n", w)
 		}
@@ -712,7 +755,7 @@ func finalizeOptionalEnableHuman(env *runEnv, enableRes *project.ActivateResult)
 		for _, c := range enableRes.Conflicts {
 			_, _ = fmt.Fprintf(
 				env.stderr,
-				"ars: unmanaged %s at %s/%s: %s\n",
+				"error: unmanaged %s at %s/%s: %s\n",
 				c.EntryKind,
 				c.Target,
 				c.Skill,

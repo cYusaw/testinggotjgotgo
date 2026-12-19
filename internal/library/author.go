@@ -103,6 +103,10 @@ func StoreSkillNames(homeDir string) ([]string, error) {
 		seen[name] = struct{}{}
 	}
 
+	if err := verifySubdirNoSymlinks(homeDir, storeDirName); err != nil {
+		return nil, err
+	}
+
 	entries, err := os.ReadDir(StoreDir(homeDir))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read store directory: %w", err)
@@ -196,6 +200,7 @@ func buildNewDryRun(ctx context.Context, opts NewOptions) (NewResult, error) {
 		opts.HomeDir,
 		opts.ProjectRoot,
 		opts.Name,
+		schema.KindAuthored,
 		opts.Enable,
 		true,
 		resolveNow(opts.Now),
@@ -299,6 +304,7 @@ func executeNew(ctx context.Context, opts NewOptions, preSnap StoreSnapshot) (Ne
 		opts.HomeDir,
 		opts.ProjectRoot,
 		opts.Name,
+		schema.KindAuthored,
 		opts.Enable,
 		false,
 		now,
@@ -306,7 +312,7 @@ func executeNew(ctx context.Context, opts NewOptions, preSnap StoreSnapshot) (Ne
 		&res.EnableResult,
 		&res.OutsideProjectHint,
 	); err != nil {
-		return NewResult{}, err
+		return NewResult{}, fmt.Errorf("skill %q was created in store, but enabling it failed (run 'ars enable %s'): %w", opts.Name, opts.Name, err)
 	}
 
 	return res, nil
@@ -521,7 +527,7 @@ func handleIdempotentLink(
 
 	now := resolveNow(opts.Now)
 	if opts.DryRun {
-		enableRes, err := previewEnableSkill(ctx, opts.HomeDir, opts.ProjectRoot, storeName, now)
+		enableRes, err := previewEnableSkill(ctx, opts.HomeDir, opts.ProjectRoot, storeName, schema.KindLinked, now)
 		if err != nil {
 			return LinkResult{}, err
 		}
@@ -546,6 +552,7 @@ func handleIdempotentLink(
 		opts.HomeDir,
 		opts.ProjectRoot,
 		storeName,
+		schema.KindLinked,
 		true,
 		false,
 		now,
@@ -597,6 +604,7 @@ func buildLinkDryRun(
 		opts.HomeDir,
 		opts.ProjectRoot,
 		storeName,
+		schema.KindLinked,
 		opts.Enable,
 		true,
 		resolveNow(opts.Now),
@@ -641,17 +649,17 @@ func executeLink(
 	replacing := preSnap.OnDisk || preSnap.InLock
 	now := resolveNow(opts.Now)
 
-	swapRes, err := swapLinkedEntry(opts.HomeDir, storeName, originalName, canonicalTarget, preSnap, replacing, now, lf)
-	if err != nil {
-		return LinkResult{}, err
-	}
-
 	affected := []string{}
 	if replacing {
 		affected, err = affectedProjectsStrict(opts.HomeDir, storeName, cfg)
 		if err != nil {
 			return LinkResult{}, err
 		}
+	}
+
+	swapRes, err := swapLinkedEntry(opts.HomeDir, storeName, originalName, canonicalTarget, preSnap, replacing, now, lf)
+	if err != nil {
+		return LinkResult{}, err
 	}
 
 	storePath := SkillStorePath(opts.HomeDir, storeName)
@@ -672,6 +680,7 @@ func executeLink(
 		opts.HomeDir,
 		opts.ProjectRoot,
 		storeName,
+		schema.KindLinked,
 		opts.Enable,
 		false,
 		now,
@@ -679,7 +688,18 @@ func executeLink(
 		&res.EnableResult,
 		&res.OutsideProjectHint,
 	); err != nil {
-		return LinkResult{}, err
+		backupNote := ""
+		if swapRes.BackupTimestamp != "" {
+			backupNote = fmt.Sprintf(" (backup %s saved)", swapRes.BackupTimestamp)
+		}
+
+		return LinkResult{}, fmt.Errorf(
+			"skill %q was linked in store%s, but enabling it failed (run 'ars enable %s'): %w",
+			storeName,
+			backupNote,
+			storeName,
+			err,
+		)
 	}
 
 	return res, nil
@@ -824,7 +844,7 @@ func resolveSkillPath(homeDir, name string, knownNames []string) (string, error)
 		if errors.Is(err, os.ErrNotExist) {
 			return "", &SkillNotFoundError{
 				Skill:       name,
-				Suggestions: naming.Suggest(name, knownNames, 3),
+				Suggestions: suggestOtherSkills(name, knownNames),
 			}
 		}
 
@@ -871,7 +891,7 @@ func resolveLinkedSkillPath(name, storePath string) (string, error) {
 	}
 
 	if !targetInfo.IsDir() {
-		return "", &DanglingLinkError{Skill: name, Target: linkTarget}
+		return "", &DanglingLinkError{Skill: name, Target: linkTarget, Reason: "points to non-directory target"}
 	}
 
 	return filepath.Clean(evalPath), nil
@@ -882,6 +902,7 @@ func resolveLinkedSkillPath(name, storePath string) (string, error) {
 func applyOptionalEnable(
 	ctx context.Context,
 	homeDir, projectRoot, skillName string,
+	kind schema.SkillKind,
 	enable, dryRun bool,
 	now time.Time,
 	enabledOut *bool,
@@ -904,7 +925,7 @@ func applyOptionalEnable(
 	)
 
 	if dryRun {
-		enableRes, err = previewEnableSkill(ctx, homeDir, projectRoot, skillName, now)
+		enableRes, err = previewEnableSkill(ctx, homeDir, projectRoot, skillName, kind, now)
 	} else {
 		enableRes, err = project.Enable(ctx, project.ActivateOptions{
 			HomeDir:     homeDir,
@@ -925,11 +946,12 @@ func applyOptionalEnable(
 }
 
 // previewEnableSkill runs project.Enable in DryRun mode. When the skill does
-// not yet exist in the store (e.g. during "new --enable --dry-run"), it avoids
-// failing on a missing store entry while still reporting planned enablement.
+// not yet exist in the store (e.g. during "new --enable --dry-run"), it still
+// inspects project targets for unmanaged conflicts and planned symlink actions.
 func previewEnableSkill(
 	ctx context.Context,
 	homeDir, projectRoot, skillName string,
+	kind schema.SkillKind,
 	now time.Time,
 ) (project.ActivateResult, error) {
 	opts := project.ActivateOptions{
@@ -943,15 +965,83 @@ func previewEnableSkill(
 	res, err := project.Enable(ctx, opts)
 	if err != nil {
 		if _, isAllUnknown := errors.AsType[*project.AllUnknownActivateError](err); isAllUnknown {
-			return project.ActivateResult{
-				EnabledSkills: []string{skillName},
-			}, nil
+			return synthesizeUninstalledEnablePreview(homeDir, projectRoot, skillName, kind)
 		}
 
 		return project.ActivateResult{}, err
 	}
 
 	return res, nil
+}
+
+// synthesizeUninstalledEnablePreview inspects project targets for unmanaged
+// conflicts when dry-running enable for a skill that has not been written to
+// the store yet.
+func synthesizeUninstalledEnablePreview(
+	homeDir, projectRoot, skillName string,
+	kind schema.SkillKind,
+) (project.ActivateResult, error) {
+	m, err := schema.LoadManifest(filepath.Join(projectRoot, project.ManifestFilename))
+	if err != nil {
+		return project.ActivateResult{}, fmt.Errorf("load %s: %w", project.ManifestFilename, err)
+	}
+
+	storeDir, err := project.CanonicalStoreDir(homeDir)
+	if err != nil {
+		return project.ActivateResult{}, err
+	}
+
+	preview := project.ActivateResult{
+		EnabledSkills: []string{skillName},
+		PortabilityNotes: []project.PortabilityNote{
+			{Skill: skillName, Kind: kind},
+		},
+	}
+
+	destPath := filepath.Join(storeDir, skillName)
+	for _, target := range m.Targets {
+		linkPath := filepath.Join(projectRoot, filepath.FromSlash(target), skillName)
+
+		entryKind, _, classifyErr := fsx.ClassifyTargetEntry(linkPath, storeDir)
+		if classifyErr != nil {
+			return project.ActivateResult{}, fmt.Errorf("inspect target %s/%s: %w", target, skillName, classifyErr)
+		}
+
+		switch entryKind {
+		case fsx.EntryUnmanagedDir, fsx.EntryUnmanagedFile, fsx.EntryUnmanagedSymlink:
+			preview.Conflicts = append(preview.Conflicts, project.SymlinkConflict{
+				Target:    target,
+				Skill:     skillName,
+				LinkPath:  linkPath,
+				EntryKind: entryKind,
+				Hint:      "remove or move the unmanaged entry, or run 'ars import' to adopt it",
+			})
+		case fsx.EntryMissing, fsx.EntryManaged, fsx.EntryManagedWrongDest, fsx.EntryManagedDangling:
+			preview.Actions = append(preview.Actions, project.SymlinkAction{
+				Kind:     actionKindLink,
+				Target:   target,
+				Skill:    skillName,
+				LinkPath: linkPath,
+				DestPath: destPath,
+				Detail:   fmt.Sprintf("link %s/%s -> %s", target, skillName, destPath),
+			})
+		}
+	}
+
+	return preview, nil
+}
+
+// suggestOtherSkills returns fuzzy suggestions excluding exact self-matches
+// (e.g. when a skill is listed in lock.json but missing on disk).
+func suggestOtherSkills(name string, knownNames []string) []string {
+	candidates := make([]string, 0, len(knownNames))
+	for _, k := range knownNames {
+		if k != name {
+			candidates = append(candidates, k)
+		}
+	}
+
+	return naming.Suggest(name, candidates, 3)
 }
 
 // isPathWithin reports whether target equals base or is a descendant of base.

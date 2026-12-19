@@ -524,3 +524,87 @@ func TestNewAndIdempotentLinkEnableInsideProjectAndConflict(t *testing.T) {
 		t.Fatalf("expected idempotent link with 1 target conflict, got %+v", idemRes)
 	}
 }
+
+func TestNewDryRunSurfacesTargetConflictAndPathNoSelfSuggest(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	now := time.Date(2026, 3, 17, 9, 0, 0, 0, time.UTC)
+
+	if _, err := project.Init(t.Context(), project.InitOptions{
+		HomeDir: homeDir,
+		WorkDir: projDir,
+		Targets: []string{".claude/skills"},
+		Now:     now,
+	}); err != nil {
+		t.Fatalf("project.Init() error = %v", err)
+	}
+
+	unmanagedDir := filepath.Join(projDir, ".claude", "skills", "dry-conflict")
+	if err := os.MkdirAll(unmanagedDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll(unmanagedDir) error = %v", err)
+	}
+
+	res, err := library.New(t.Context(), library.NewOptions{
+		HomeDir:     homeDir,
+		Name:        "dry-conflict",
+		ProjectRoot: projDir,
+		Enable:      true,
+		DryRun:      true,
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("New(--enable --dry-run) error = %v", err)
+	}
+
+	if res.EnableResult == nil || len(res.EnableResult.Conflicts) != 1 {
+		t.Fatalf("expected dry-run to surface 1 unmanaged conflict, got %+v", res.EnableResult)
+	}
+}
+
+func TestPathNoSelfSuggestAndNonDirectoryLinkDiagnostic(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	// Skill in lock.json but missing on disk must NOT self-suggest its own name.
+	if _, err := library.New(t.Context(), library.NewOptions{
+		HomeDir: homeDir,
+		Name:    "ghost-skill",
+	}); err != nil {
+		t.Fatalf("New(ghost-skill) error = %v", err)
+	}
+
+	if err := os.RemoveAll(library.SkillStorePath(homeDir, "ghost-skill")); err != nil {
+		t.Fatalf("RemoveAll() error = %v", err)
+	}
+
+	_, err := library.Path(homeDir, []string{"ghost-skill"})
+
+	notFound, ok := errors.AsType[*library.SkillNotFoundError](err)
+	if !ok {
+		t.Fatalf("expected *SkillNotFoundError, got %v", err)
+	}
+
+	if slices.Contains(notFound.Suggestions, "ghost-skill") {
+		t.Fatalf("expected no self-suggestion for missing skill, got %v", notFound.Suggestions)
+	}
+
+	// Linked symlink pointing to a regular file must report non-directory reason.
+	fileTarget := filepath.Join(t.TempDir(), "not-a-dir.txt")
+	if err := os.WriteFile(fileTarget, []byte("file"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	if err := os.Symlink(fileTarget, library.SkillStorePath(homeDir, "file-link")); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+
+	_, err = library.Path(homeDir, []string{"file-link"})
+
+	dangling, ok := errors.AsType[*library.DanglingLinkError](err)
+	if !ok || !strings.Contains(dangling.Error(), "non-directory target") {
+		t.Fatalf("expected non-directory *DanglingLinkError, got %v", err)
+	}
+}

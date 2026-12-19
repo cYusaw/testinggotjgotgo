@@ -608,6 +608,8 @@ func previewEditTargetPath(skillRootDir, skillName, targetRel string, create boo
 				Reason:  "target is not a regular file",
 			}
 		}
+
+		return canonicalContainedExistingPath(skillRootDir, skillName, targetRel, cleanRel)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return "", mapEditPathError(skillName, targetRel, statErr)
 	}
@@ -655,6 +657,12 @@ func resolveExistingContainedFile(skillRootDir, skillName, targetRel string) (st
 		}
 	}
 
+	return canonicalContainedExistingPath(skillRootDir, skillName, targetRel, cleanRel)
+}
+
+// canonicalContainedExistingPath resolves symlinks for an existing in-root
+// target and re-verifies containment within skillRootDir.
+func canonicalContainedExistingPath(skillRootDir, skillName, targetRel, cleanRel string) (string, error) {
 	absTarget := filepath.Join(skillRootDir, cleanRel)
 
 	evalPath, err := filepath.EvalSymlinks(absTarget)

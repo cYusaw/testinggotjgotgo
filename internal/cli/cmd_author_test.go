@@ -330,3 +330,83 @@ func TestCLIPathNoArgsQuietAndEditNonZeroExit(t *testing.T) {
 		t.Fatalf("edit failing editor exit = %d, want %d (stderr=%s)", code, ExitRuntime, stderr.String())
 	}
 }
+
+func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	// 1. Malformed editor command (unclosed quote) must exit 2 without creating skill.
+	t.Setenv("ARS_EDITOR", `code "--wait`)
+
+	var stdout, stderr bytes.Buffer
+
+	code := runWithOptions(t.Context(), []string{cmdNewName, "bad-ed-skill", testFlagEdit, testFlagHome, homeDir}, runOptions{
+		stdin:       strings.NewReader(""),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		stdinIsTTY:  new(true),
+		stdoutIsTTY: new(true),
+	})
+	if code != ExitUsage {
+		t.Fatalf("new --edit malformed editor exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
+	}
+
+	if _, err := os.Lstat(library.SkillStorePath(homeDir, "bad-ed-skill")); !os.IsNotExist(err) {
+		t.Fatalf("expected malformed editor preflight not to write skill to disk")
+	}
+
+	// 2. Initialize project with an unmanaged target conflict and verify new --enable --dry-run exits 3.
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{"init", testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("init exit = %d (stderr=%s)", code, stderr.String())
+	}
+
+	unmanagedDir := filepath.Join(projDir, ".agents", "skills", "cskill")
+	if err := os.MkdirAll(unmanagedDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{cmdNewName, "cskill", "--enable", testFlagDryRun, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitFindings {
+		t.Fatalf("new --enable --dry-run conflict exit = %d, want %d (stderr=%s)", code, ExitFindings, stderr.String())
+	}
+
+	// 3. Live new --enable --edit with conflict still launches editor and preserves exit 3.
+	markerFile := filepath.Join(t.TempDir(), "editor-ran")
+	edScript := filepath.Join(t.TempDir(), "touch.sh")
+
+	if err := os.WriteFile(edScript, []byte("#!/bin/sh\ntouch "+markerFile+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(touch.sh) error = %v", err)
+	}
+
+	//nolint:gosec // Test helper script must be executable by exec.CommandContext.
+	if err := os.Chmod(edScript, 0o700); err != nil {
+		t.Fatalf("Chmod(touch.sh) error = %v", err)
+	}
+
+	t.Setenv("ARS_EDITOR", edScript)
+
+	stdout.Reset()
+	stderr.Reset()
+
+	code = runWithOptions(t.Context(), []string{cmdNewName, "cskill", "--enable", testFlagEdit, testFlagHome, homeDir, "-C", projDir}, runOptions{
+		stdin:       strings.NewReader(""),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		stdinIsTTY:  new(true),
+		stdoutIsTTY: new(true),
+	})
+	if code != ExitFindings {
+		t.Fatalf("new --enable --edit conflict exit = %d, want %d (stderr=%s)", code, ExitFindings, stderr.String())
+	}
+
+	if _, err := os.Stat(markerFile); err != nil {
+		t.Fatalf("expected editor to run despite enable conflict, marker err=%v", err)
+	}
+}

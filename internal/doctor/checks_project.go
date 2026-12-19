@@ -197,6 +197,9 @@ func recordWrongDestEntry(
 	wantDest := filepath.Join(st.canonStoreDir, name)
 
 	var fix *pendingFix
+
+	hint := fmt.Sprintf("Restore or reinstall %q in the store, then run 'ars doctor --fix' to repair the symlink.", name)
+
 	if isStoreSkillHealthy(filepath.Join(st.storeDir, name)) {
 		fix = &pendingFix{
 			kind:        fixRepairManagedSymlink,
@@ -204,13 +207,14 @@ func recordWrongDestEntry(
 			dest:        wantDest,
 			description: fmt.Sprintf("repair managed symlink %s -> %s", entryPath, wantDest),
 		}
+		hint = "Run 'ars doctor --fix' to repair the managed symlink in place."
 	}
 
 	st.addFinding(CheckFinding{
 		Check:    CheckMispointedManagedSymlink,
 		Severity: SeverityWarning,
 		Message:  fmt.Sprintf("mispointed managed symlink %s/%s -> %s (expected %s)", normTarget, name, resolved, wantDest),
-		Hint:     "Run 'ars doctor --fix' to repair the managed symlink in place.",
+		Hint:     hint,
 	}, fix)
 }
 

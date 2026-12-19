@@ -297,45 +297,80 @@ func checkRegisteredProjects(st *runState) error {
 	}
 
 	for _, root := range slices.Sorted(maps.Keys(st.projectsFile.Projects)) {
-		manifestPath := filepath.Join(root, project.ManifestFilename)
-
-		if _, err := os.Lstat(manifestPath); err != nil {
-			if isNotExist(err) {
-				st.addFinding(CheckFinding{
-					Check:    CheckStaleProjectEntry,
-					Severity: SeverityInfo,
-					Message:  fmt.Sprintf("registered project %s no longer exists or has no ars.json", root),
-					Hint:     "Run 'ars doctor --fix' to prune stale entries from projects.json.",
-				}, &pendingFix{
-					kind:        fixRemoveStaleProject,
-					projectKey:  root,
-					description: fmt.Sprintf("remove stale project %s from projects.json", root),
-				})
-
-				continue
-			}
-
-			st.addFinding(CheckFinding{
-				Check:    CheckCorruptRegisteredManifest,
-				Severity: SeverityWarning,
-				Message:  fmt.Sprintf("registered project manifest %s is unreadable: %v", manifestPath, err),
-				Hint:     fmt.Sprintf("Fix permissions or repair %s.", manifestPath),
-			}, nil)
-
-			continue
-		}
-
-		if _, err := schema.LoadManifest(manifestPath); err != nil {
-			st.addFinding(CheckFinding{
-				Check:    CheckCorruptRegisteredManifest,
-				Severity: SeverityWarning,
-				Message:  fmt.Sprintf("registered project manifest %s is corrupt: %v", manifestPath, err),
-				Hint:     fmt.Sprintf("Inspect and repair %s.", manifestPath),
-			}, nil)
-		}
+		inspectRegisteredProject(st, root)
 	}
 
 	return nil
+}
+
+// inspectRegisteredProject checks a single projects.json entry for a missing
+// root/manifest (stale-project-entry) or unreadable/corrupt ars.json
+// (corrupt-registered-manifest).
+func inspectRegisteredProject(st *runState, root string) {
+	rootInfo, rootErr := os.Stat(root)
+	if rootErr != nil {
+		if isNotExist(rootErr) {
+			recordStaleProjectEntry(st, root)
+
+			return
+		}
+
+		st.addFinding(CheckFinding{
+			Check:    CheckCorruptRegisteredManifest,
+			Severity: SeverityWarning,
+			Message:  fmt.Sprintf("registered project %s is unreadable: %v", root, rootErr),
+			Hint:     fmt.Sprintf("Fix permissions on %s.", root),
+		}, nil)
+
+		return
+	}
+
+	if !rootInfo.IsDir() {
+		recordStaleProjectEntry(st, root)
+
+		return
+	}
+
+	manifestPath := filepath.Join(root, project.ManifestFilename)
+	if _, err := os.Lstat(manifestPath); err != nil {
+		if isNotExist(err) {
+			recordStaleProjectEntry(st, root)
+
+			return
+		}
+
+		st.addFinding(CheckFinding{
+			Check:    CheckCorruptRegisteredManifest,
+			Severity: SeverityWarning,
+			Message:  fmt.Sprintf("registered project manifest %s is unreadable: %v", manifestPath, err),
+			Hint:     fmt.Sprintf("Fix permissions or repair %s.", manifestPath),
+		}, nil)
+
+		return
+	}
+
+	if _, err := schema.LoadManifest(manifestPath); err != nil {
+		st.addFinding(CheckFinding{
+			Check:    CheckCorruptRegisteredManifest,
+			Severity: SeverityWarning,
+			Message:  fmt.Sprintf("registered project manifest %s is corrupt: %v", manifestPath, err),
+			Hint:     fmt.Sprintf("Inspect and repair %s.", manifestPath),
+		}, nil)
+	}
+}
+
+// recordStaleProjectEntry appends a fixable stale-project-entry finding.
+func recordStaleProjectEntry(st *runState, root string) {
+	st.addFinding(CheckFinding{
+		Check:    CheckStaleProjectEntry,
+		Severity: SeverityInfo,
+		Message:  fmt.Sprintf("registered project %s no longer exists or has no ars.json", root),
+		Hint:     "Run 'ars doctor --fix' to prune stale entries from projects.json.",
+	}, &pendingFix{
+		kind:        fixRemoveStaleProject,
+		projectKey:  root,
+		description: fmt.Sprintf("remove stale project %s from projects.json", root),
+	})
 }
 
 // checkUnattachedProfileSkills checks profiles in config.json that are not

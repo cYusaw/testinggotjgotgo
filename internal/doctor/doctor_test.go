@@ -434,6 +434,15 @@ func assertFixAppliedCleanly(t *testing.T, f fixFixturePaths) {
 	if _, exists := reloadedPF.Projects[f.staleProj]; exists {
 		t.Errorf("expected stale project pruned from projects.json")
 	}
+
+	gitignoreBytes, err := os.ReadFile(filepath.Join(f.projDir, ".gitignore"))
+	if err != nil {
+		t.Fatalf("read rewritten .gitignore: %v", err)
+	}
+
+	if !strings.Contains(string(gitignoreBytes), ".agents/skills/good-skill") {
+		t.Errorf("expected rewritten .gitignore to include active skill, got %q", string(gitignoreBytes))
+	}
 }
 
 func TestRun_ActiveStagingLockSkippedAndUnlockedCleaned(t *testing.T) {
@@ -569,4 +578,104 @@ func TestRun_OutsideProjectRunsLibraryChecksOnly(t *testing.T) {
 	if res.HasBlockingFindings(true) {
 		t.Errorf("info finding must not block even under --strict")
 	}
+}
+
+func TestRun_EdgeCases_MispointedMissingStore_NonDirProjectRoot_DualPreflight(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mispointed active skill missing from store gives restore hint", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		targetDir := filepath.Join(projDir, ".agents", "skills")
+		mustMkdirAll(t, targetDir)
+
+		otherDir := createStoreSkill(t, homeDir, "other-skill", "body")
+
+		ignoreMode := "none"
+		m := schema.NewManifest()
+		m.IgnoreMode = &ignoreMode
+		m.Targets = []string{".agents/skills"}
+		m.Enabled = []string{"missing-skill"}
+		initCleanProject(t, homeDir, projDir, m)
+
+		mustSymlink(t, otherDir, filepath.Join(targetDir, "missing-skill"))
+
+		res, err := doctor.Run(t.Context(), doctor.Options{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			Fix:         true,
+		})
+		if err != nil {
+			t.Fatalf("doctor.Run: %v", err)
+		}
+
+		mispointed := findChecks(res.Checks, doctor.CheckMispointedManagedSymlink)
+		if len(mispointed) != 1 || mispointed[0].Fixed {
+			t.Fatalf("expected 1 unfixed mispointed-managed-symlink, got %+v", mispointed)
+		}
+
+		if !strings.Contains(mispointed[0].Hint, "Restore or reinstall") {
+			t.Errorf("expected restore/reinstall hint, got %q", mispointed[0].Hint)
+		}
+	})
+
+	t.Run("non-directory registered project root is stale-project-entry", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		fileAsRoot := filepath.Join(t.TempDir(), "not-a-dir")
+		mustWriteFile(t, fileAsRoot, "plain file")
+
+		pf := schema.NewProjectsFile()
+		pf.Projects[fileAsRoot] = schema.ProjectEntry{LastSynced: time.Now().UTC().Format(time.RFC3339)}
+
+		if err := schema.SaveProjectsFile(filepath.Join(homeDir, project.ProjectsFilename), pf); err != nil {
+			t.Fatalf("save projects.json: %v", err)
+		}
+
+		res, err := doctor.Run(t.Context(), doctor.Options{HomeDir: homeDir})
+		if err != nil {
+			t.Fatalf("doctor.Run: %v", err)
+		}
+
+		if len(res.Checks) != 1 || res.Checks[0].Check != doctor.CheckStaleProjectEntry {
+			t.Fatalf("expected stale-project-entry for non-dir root, got %+v", res.Checks)
+		}
+	})
+
+	t.Run("preflight probes both project root and home dir", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+
+		ignoreMode := "none"
+		m := schema.NewManifest()
+		m.IgnoreMode = &ignoreMode
+		initCleanProject(t, homeDir, projDir, m)
+
+		var probed []string
+
+		_, err := doctor.Run(t.Context(), doctor.Options{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			CheckSymlink: func(dir string) error {
+				probed = append(probed, dir)
+				if dir == homeDir {
+					return fsx.ErrSymlinkUnsupported
+				}
+
+				return nil
+			},
+		})
+		if !errors.Is(err, fsx.ErrSymlinkUnsupported) {
+			t.Fatalf("expected ErrSymlinkUnsupported from homeDir probe, got %v (probed=%v)", err, probed)
+		}
+
+		if len(probed) != 2 {
+			t.Errorf("expected both projectRoot and homeDir to be probed, got %v", probed)
+		}
+	})
 }

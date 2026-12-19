@@ -183,29 +183,43 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	return buildResult(opts.DryRun, st.findings, verboseLogs), nil
 }
 
-// preflightSymlinkCapability verifies native symlink creation before running
-// any checks or mutations.
+// preflightSymlinkCapability verifies native symlink creation on every active
+// filesystem (project root and library home) before running checks or fixes.
 func preflightSymlinkCapability(opts Options) error {
 	checkFn := opts.CheckSymlink
 	if checkFn == nil {
 		checkFn = fsx.CheckSymlinkCapability
 	}
 
-	probeDir := resolveSymlinkProbeDir(opts.ProjectRoot, opts.HomeDir)
-
-	return checkFn(probeDir)
-}
-
-// resolveSymlinkProbeDir selects an existing directory on the target filesystem
-// for symlink probing without mutating uninitialized directories.
-func resolveSymlinkProbeDir(projectRoot, homeDir string) string {
-	for _, candidate := range []string{projectRoot, homeDir} {
-		if dir := existingDirOrAncestor(candidate); dir != "" {
-			return dir
+	for _, probeDir := range resolveSymlinkProbeDirs(opts.ProjectRoot, opts.HomeDir) {
+		if err := checkFn(probeDir); err != nil {
+			return err
 		}
 	}
 
-	return os.TempDir()
+	return nil
+}
+
+// resolveSymlinkProbeDirs returns deduplicated existing directories for
+// symlink probing across projectRoot and homeDir without mutating uninitialized
+// directories.
+func resolveSymlinkProbeDirs(projectRoot, homeDir string) []string {
+	dirs := make([]string, 0, 2)
+
+	for _, candidate := range []string{projectRoot, homeDir} {
+		dir := existingDirOrAncestor(candidate)
+		if dir == "" || slices.Contains(dirs, dir) {
+			continue
+		}
+
+		dirs = append(dirs, dir)
+	}
+
+	if len(dirs) == 0 {
+		return []string{os.TempDir()}
+	}
+
+	return dirs
 }
 
 // existingDirOrAncestor walks up from path until it finds an existing directory.

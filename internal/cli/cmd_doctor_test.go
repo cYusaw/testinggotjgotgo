@@ -12,6 +12,7 @@ import (
 
 	"github.com/not-lucky/ars/internal/doctor"
 	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -322,4 +323,219 @@ func TestDoctorCLI_UnexpectedArgAndSymlinkPreflightError(t *testing.T) {
 			t.Fatalf("expected Developer Mode hint in runtime error envelope, got %+v", env)
 		}
 	})
+}
+
+func writeCLIDoctorSkill(t *testing.T, homeDir, name, body string) string {
+	t.Helper()
+
+	dir := filepath.Join(homeDir, "store", name)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir skill %s: %v", name, err)
+	}
+
+	content := "---\nname: " + name + "\ndescription: test\n---\n" + body + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	return dir
+}
+
+func setupAllFifteenCLIFixture(t *testing.T) (string, string) {
+	t.Helper()
+
+	homeDir, projDir := setupDoctorFixture(t)
+	targetDir := filepath.Join(projDir, ".agents", "skills")
+
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+
+	goodDir := writeCLIDoctorSkill(t, homeDir, "good-skill", "body")
+	writeCLIDoctorSkill(t, homeDir, "missing-link-skill", "body")
+	writeCLIDoctorSkill(t, homeDir, "mispointed-skill", "body")
+	staleDir := writeCLIDoctorSkill(t, homeDir, "stale-skill", "body")
+	gitDir := writeCLIDoctorSkill(t, homeDir, "git-skill", "original")
+
+	gitOrigHash, err := fsx.HashSkillDir(gitDir)
+	if err != nil {
+		t.Fatalf("hash git skill: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(gitDir, "SKILL.md"), []byte("---\nname: git-skill\ndescription: test\n---\nedited\n"), 0o600); err != nil {
+		t.Fatalf("edit git skill: %v", err)
+	}
+
+	brokenExt := filepath.Join(t.TempDir(), "deleted-ext")
+	if err := os.Symlink(brokenExt, filepath.Join(homeDir, "store", "broken-link")); err != nil {
+		t.Fatalf("symlink broken-link: %v", err)
+	}
+
+	writeCLIDoctorSkill(t, homeDir, "untracked-store-skill", "body")
+	saveAllFifteenCLIMetadata(t, homeDir, projDir, gitOrigHash, brokenExt)
+	populateAllFifteenCLITargets(t, homeDir, targetDir, goodDir, gitDir, staleDir)
+
+	if err := os.MkdirAll(filepath.Join(homeDir, ".staging", "stage-orphan"), 0o750); err != nil {
+		t.Fatalf("mkdir orphan staging: %v", err)
+	}
+
+	return homeDir, projDir
+}
+
+func saveAllFifteenCLIMetadata(t *testing.T, homeDir, projDir, gitOrigHash, brokenExt string) {
+	t.Helper()
+
+	lf := schema.NewLockFile()
+	lf.Skills["good-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["missing-link-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["mispointed-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["stale-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["git-skill"] = schema.LockEntry{
+		Kind:        schema.KindGit,
+		Source:      "https://example.com/repo.git",
+		Ref:         "main",
+		Commit:      strings.Repeat("a", 40),
+		ContentHash: gitOrigHash,
+	}
+	lf.Skills["broken-link"] = schema.LockEntry{Kind: schema.KindLinked, Path: brokenExt}
+	lf.Skills["ghost-lock-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{
+		"attached-prof":   {"good-skill", "git-skill"},
+		"unattached-prof": {"unattached-missing-skill"},
+	}
+
+	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	ignoreMode := "gitignore"
+	m := schema.NewManifest()
+	m.IgnoreMode = &ignoreMode
+	m.Targets = []string{".agents/skills"}
+	m.Profiles = []string{"attached-prof"}
+	m.Enabled = []string{"missing-link-skill", "mispointed-skill", "missing-from-store"}
+	m.Sources["missing-from-store"] = schema.SourceEntry{Source: "org/repo", Subpath: "missing-from-store"}
+	m.ProfileSnapshots["attached-prof"] = []string{"good-skill", "removed-from-prof"}
+
+	if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+
+	corruptProj := t.TempDir()
+	if err := os.WriteFile(filepath.Join(corruptProj, project.ManifestFilename), []byte("{bad"), 0o600); err != nil {
+		t.Fatalf("write corrupt manifest: %v", err)
+	}
+
+	pf := schema.NewProjectsFile()
+	pf.Projects[projDir] = schema.ProjectEntry{LastSynced: time.Now().UTC().Format(time.RFC3339)}
+	pf.Projects[corruptProj] = schema.ProjectEntry{LastSynced: time.Now().UTC().Format(time.RFC3339)}
+	pf.Projects[filepath.Join(t.TempDir(), "deleted")] = schema.ProjectEntry{LastSynced: time.Now().UTC().Format(time.RFC3339)}
+
+	if err := schema.SaveProjectsFile(filepath.Join(homeDir, project.ProjectsFilename), pf); err != nil {
+		t.Fatalf("save projects.json: %v", err)
+	}
+}
+
+func populateAllFifteenCLITargets(t *testing.T, homeDir, targetDir, goodDir, gitDir, staleDir string) {
+	t.Helper()
+
+	links := [][2]string{
+		{goodDir, filepath.Join(targetDir, "good-skill")},
+		{gitDir, filepath.Join(targetDir, "git-skill")},
+		{filepath.Join(homeDir, "store", "deleted-skill"), filepath.Join(targetDir, "deleted-skill")},
+		{goodDir, filepath.Join(targetDir, "mispointed-skill")},
+		{staleDir, filepath.Join(targetDir, "stale-skill")},
+		{filepath.Join(t.TempDir(), "outside"), filepath.Join(targetDir, "ext-link")},
+	}
+
+	for _, pair := range links {
+		if err := os.Symlink(pair[0], pair[1]); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", pair[1], pair[0], err)
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Join(targetDir, "hand-made-skill"), 0o750); err != nil {
+		t.Fatalf("mkdir unmanaged target dir: %v", err)
+	}
+}
+
+func TestDoctorCLI_AllFifteenChecksHumanAndJSON(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupAllFifteenCLIFixture(t)
+
+	code, humanOut, stderr := runTestCLI(
+		t,
+		[]string{testCmdDoctor, testFlagHome, homeDir, "-C", projDir},
+		"",
+	)
+	if code != ExitFindings {
+		t.Fatalf("human exit code = %d, want %d (stderr=%q)", code, ExitFindings, stderr)
+	}
+
+	for _, id := range naming.AllDoctorCheckIDs() {
+		if !strings.Contains(humanOut, id) {
+			t.Errorf("expected check ID %q in human output:\n%s", id, humanOut)
+		}
+	}
+
+	code, jsonOut, stderr := runTestCLI(
+		t,
+		[]string{testCmdDoctor, testJSONArg, testFlagHome, homeDir, "-C", projDir},
+		"",
+	)
+	if code != ExitFindings {
+		t.Fatalf("json exit code = %d, want %d (stderr=%q)", code, ExitFindings, stderr)
+	}
+
+	parsed := decodeDoctorJSON(t, jsonOut)
+
+	seen := make(map[string]bool, len(parsed.Checks))
+	for _, c := range parsed.Checks {
+		seen[c.Check] = true
+	}
+
+	for _, id := range naming.AllDoctorCheckIDs() {
+		if !seen[id] {
+			t.Errorf("expected check ID %q in JSON output, got %+v", id, parsed.Checks)
+		}
+	}
+}
+
+func TestDoctorCLI_VerboseAndQuietFlags(t *testing.T) {
+	t.Parallel()
+
+	homeDir, _, outsideDir := setupStaleProjectAndActiveStaging(t)
+
+	code, stdout, stderr := runTestCLI(
+		t,
+		[]string{testCmdDoctor, testFixArg, testFlagDryRun, testVerboseFlag, testFlagHome, homeDir, "-C", outsideDir},
+		"",
+	)
+	if code != ExitOK {
+		t.Fatalf("verbose dry-run exit=%d stderr=%q", code, stderr)
+	}
+
+	if !strings.Contains(stderr, "verbose: [dry-run] would ") {
+		t.Errorf("expected verbose dry-run log on stderr, got %q", stderr)
+	}
+
+	if stdout == "" {
+		t.Errorf("expected human stdout output without --quiet")
+	}
+
+	code, quietStdout, quietStderr := runTestCLI(
+		t,
+		[]string{testCmdDoctor, testFlagQuiet, testFlagHome, homeDir, "-C", outsideDir},
+		"",
+	)
+	if code != ExitOK || quietStdout != "" || quietStderr != "" {
+		t.Fatalf("quiet expected exit=0 and empty streams, got code=%d stdout=%q stderr=%q", code, quietStdout, quietStderr)
+	}
 }

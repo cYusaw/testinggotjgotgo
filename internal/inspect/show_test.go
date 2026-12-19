@@ -166,3 +166,21 @@ func TestReadSkillFileAndDanglingLinked(t *testing.T) {
 		t.Fatalf("Show(broken-link) = (%d errors, %v), want >=1 error and nil err", showRes.Lint.ErrorCount, err)
 	}
 }
+
+func TestReadSkillFileMissingSkillMD(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(homeDir, project.StoreDirName, "no-readme"), 0o750); err != nil {
+		t.Fatalf("mkdir skill: %v", err)
+	}
+
+	lf := schema.NewLockFile()
+	lf.Skills["no-readme"] = schema.LockEntry{Kind: schema.KindLocal, InstalledAt: testTS1}
+	saveTestLock(t, homeDir, lf)
+
+	_, err := inspect.ReadSkillFile(homeDir, "no-readme", "SKILL.md")
+	if _, ok := errors.AsType[*inspect.InvalidSkillFileError](err); !ok {
+		t.Fatalf("ReadSkillFile missing SKILL.md err = %v, want *InvalidSkillFileError", err)
+	}
+}

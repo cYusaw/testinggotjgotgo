@@ -58,6 +58,10 @@ func Projects(ctx context.Context, homeDir string) (ProjectsResult, error) {
 	}
 
 	for _, root := range roots {
+		if err := ctx.Err(); err != nil {
+			return ProjectsResult{}, err
+		}
+
 		entry := pf.Projects[root]
 		status := inspectRegisteredProject(ctx, homeDir, root, entry.LastSynced, cfg, lockFile)
 

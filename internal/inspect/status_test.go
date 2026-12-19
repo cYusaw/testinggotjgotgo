@@ -185,6 +185,32 @@ func TestStatusNextActionTiers5To8(t *testing.T) {
 		assertStatusNextAction(t, homeDir, projRoot, "ars sync --prune")
 	})
 
+	t.Run("tier-6-mispointed-symlink", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir, projRoot := setupSyncedProject(t)
+		writeTestSkill(t, homeDir, "other", "Other", "Body")
+
+		linkPath := filepath.Join(projRoot, ".agents", "skills", testSkillAlpha)
+		if err := os.Remove(linkPath); err != nil {
+			t.Fatalf("remove symlink: %v", err)
+		}
+
+		canonStore, err := project.CanonicalStoreDir(homeDir)
+		if err != nil {
+			t.Fatalf("CanonicalStoreDir: %v", err)
+		}
+
+		if err := os.Symlink(filepath.Join(canonStore, "other"), linkPath); err != nil {
+			t.Fatalf("symlink mispointed: %v", err)
+		}
+
+		res := assertStatusNextAction(t, homeDir, projRoot, "ars sync")
+		if res.Drift.InSync {
+			t.Fatalf("expected InSync=false for mispointed symlink")
+		}
+	})
+
 	t.Run("tier-6-missing-symlink", func(t *testing.T) {
 		t.Parallel()
 

@@ -214,7 +214,11 @@ func isDanglingLinked(storePath string, entry schema.LockEntry) (bool, string) {
 		return false, ""
 	}
 
-	rawTarget, _ := os.Readlink(storePath)
+	rawTarget, readErr := os.Readlink(storePath)
+	if readErr != nil {
+		// Fall back to the lockfile path if readlink fails transiently.
+		rawTarget = entry.Path
+	}
 
 	targetInfo, statErr := os.Stat(storePath)
 	if statErr != nil || !targetInfo.IsDir() {
@@ -385,37 +389,4 @@ func isSkillNoiseEntry(name string, isDir, isSymlink bool) bool {
 	}
 
 	return strings.HasPrefix(name, "._") || strings.HasSuffix(name, ".pyc")
-}
-
-// resolveContainedTargetDir validates target and ensures no existing path
-// component between projectRoot and the target directory is a symlink.
-func resolveContainedTargetDir(projectRoot, target string) (string, string, error) {
-	norm, err := naming.NormalizeTargetPath(target)
-	if err != nil {
-		return "", "", &project.InvalidTargetError{Target: target, Err: err}
-	}
-
-	cur := filepath.Clean(projectRoot)
-	for seg := range strings.SplitSeq(norm, "/") {
-		cur = filepath.Join(cur, seg)
-
-		info, statErr := os.Lstat(cur)
-		if statErr != nil {
-			if errors.Is(statErr, fs.ErrNotExist) {
-				continue
-			}
-
-			return "", "", fmt.Errorf("lstat %s: %w", cur, statErr)
-		}
-
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", "", fmt.Errorf("%w: target path %q traverses symlink at %s", fsx.ErrPathEscape, norm, cur)
-		}
-
-		if !info.IsDir() {
-			return "", "", fmt.Errorf("target path component %s is not a directory", cur)
-		}
-	}
-
-	return norm, cur, nil
 }

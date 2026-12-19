@@ -150,7 +150,9 @@ func runList(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 
 	if namesOnly {
 		for _, s := range res.Skills {
-			_, _ = fmt.Fprintln(env.stdout, s.Name)
+			if _, err := fmt.Fprintln(env.stdout, s.Name); err != nil {
+				return err
+			}
 		}
 
 		return nil
@@ -160,29 +162,27 @@ func runList(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return nil
 	}
 
-	writeListHuman(env.stdout, res, query)
-
-	return nil
+	return writeListHuman(env.stdout, res, query)
 }
 
 // writeListHuman renders the human-readable list table or empty/zero-match hint.
-func writeListHuman(w io.Writer, res inspect.ListResult, query string) {
+func writeListHuman(w io.Writer, res inspect.ListResult, query string) error {
 	if len(res.Skills) == 0 {
 		if query != "" {
-			_, _ = fmt.Fprintf(w, "No local skills matched '%s'. Run 'ars find %s' to search skills.sh.\n", query, query)
+			_, err := fmt.Fprintf(w, "No local skills matched '%s'. Run 'ars find %s' to search skills.sh.\n", query, query)
 
-			return
+			return err
 		}
 
 		if res.StoreEmpty {
 			writeEmptyStoreQuickStart(w)
 
-			return
+			return nil
 		}
 
-		_, _ = fmt.Fprintln(w, "No matching skills.")
+		_, err := fmt.Fprintln(w, "No matching skills.")
 
-		return
+		return err
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
@@ -208,7 +208,7 @@ func writeListHuman(w io.Writer, res inspect.ListResult, query string) {
 		)
 	}
 
-	_ = tw.Flush()
+	return tw.Flush()
 }
 
 // formatListStateColumn formats the STATE column with optional profile provenance.
@@ -650,14 +650,22 @@ func formatProfileDriftInline(added, removed []string) string {
 	return strings.Join(parts, ", ")
 }
 
-// formatCommaInt formats a non-negative integer with thousands commas.
+// formatCommaInt formats an integer with thousands commas.
 func formatCommaInt(n int) string {
 	s := strconv.Itoa(n)
+
+	prefix := ""
+	if strings.HasPrefix(s, "-") {
+		prefix = "-"
+		s = s[1:]
+	}
+
 	if len(s) <= 3 {
-		return s
+		return prefix + s
 	}
 
 	var b strings.Builder
+	b.WriteString(prefix)
 
 	rem := len(s) % 3
 	if rem > 0 {
@@ -703,17 +711,15 @@ func runProjects(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return nil
 	}
 
-	writeProjectsHuman(env.stdout, res)
-
-	return nil
+	return writeProjectsHuman(env.stdout, res)
 }
 
 // writeProjectsHuman renders the registered projects table and stale-entry hint.
-func writeProjectsHuman(w io.Writer, res inspect.ProjectsResult) {
+func writeProjectsHuman(w io.Writer, res inspect.ProjectsResult) error {
 	if len(res.Projects) == 0 {
-		_, _ = fmt.Fprintln(w, "No registered projects. Run 'ars init' inside a project directory.")
+		_, err := fmt.Fprintln(w, "No registered projects. Run 'ars init' inside a project directory.")
 
-		return
+		return err
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
@@ -724,11 +730,17 @@ func writeProjectsHuman(w io.Writer, res inspect.ProjectsResult) {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", p.Path, p.LastSynced, activeCol, statusCol)
 	}
 
-	_ = tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
 
 	if res.HasStale {
-		_, _ = fmt.Fprintln(w, "Hint: Run 'ars doctor --fix' to prune stale project entries.")
+		_, err := fmt.Fprintln(w, "Hint: Run 'ars doctor --fix' to prune stale project entries.")
+
+		return err
 	}
+
+	return nil
 }
 
 // formatProjectRowStatus returns the ACTIVE and STATUS columns for a project.

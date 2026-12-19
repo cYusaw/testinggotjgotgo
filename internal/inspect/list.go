@@ -92,13 +92,13 @@ func List(opts ListOptions) (ListResult, error) {
 		return ListResult{}, err
 	}
 
-	if len(allSkills) == 0 {
-		return ListResult{Skills: []ListSkill{}, StoreEmpty: true}, nil
-	}
-
 	projCtx, err := loadListProjectContext(opts.ProjectRoot, cfg)
 	if err != nil {
 		return ListResult{}, err
+	}
+
+	if len(allSkills) == 0 {
+		return ListResult{Skills: []ListSkill{}, StoreEmpty: true}, nil
 	}
 
 	var referencedSet map[string]struct{}
@@ -187,8 +187,8 @@ func resolveProfileFilterUnion(cfg *schema.Config, profiles []string) (map[strin
 		return nil, nil
 	}
 
-	known := make([]string, 0, len(cfg.Profiles))
-	if cfg != nil {
+	var known []string
+	if cfg != nil && len(cfg.Profiles) > 0 {
 		known = slices.Sorted(maps.Keys(cfg.Profiles))
 	}
 

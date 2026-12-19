@@ -273,6 +273,10 @@ func evaluateProjectDrift(
 
 	gitHygieneStale, _, err := project.IsGitHygieneStale(ctx, projectRoot, manifest, activeSkills, effectiveMode)
 	if err != nil {
+		if !errors.Is(err, project.ErrCorruptIgnoreBlock) {
+			return driftDetails{}, fmt.Errorf("check git hygiene: %w", err)
+		}
+
 		gitHygieneStale = true
 	}
 
@@ -363,7 +367,7 @@ func inspectActiveTargetLinks(
 	hasMispointed *bool,
 ) error {
 	for _, target := range targets {
-		normTarget, targetDir, err := resolveContainedTargetDir(projectRoot, target)
+		normTarget, targetDir, err := project.ResolveContainedTargetDir(projectRoot, target)
 		if err != nil {
 			return err
 		}

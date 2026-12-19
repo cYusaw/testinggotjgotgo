@@ -15,6 +15,7 @@ import (
 const (
 	testFlagCwd        = "--cwd"
 	testFlagFile       = "--file"
+	testFlagNamesOnly  = "--names-only"
 	testInspectTS1     = "2026-01-01T00:00:00Z"
 	testInspectTS2     = "2026-01-02T00:00:00Z"
 	testInspectRefFile = "references/api.md"
@@ -116,12 +117,12 @@ func TestCLIListSearchMutedSortReverseAndErrors(t *testing.T) {
 		t.Fatalf("quiet zero-match = (%d, %q), want (0, empty)", code, out)
 	}
 
-	code, out, _ = runCLIInspect(t, []string{testFlagHome, homeDir, testFlagCwd, projRoot, "search", testSkillBeta, "--muted", "--names-only"}, "", false, false)
+	code, out, _ = runCLIInspect(t, []string{testFlagHome, homeDir, testFlagCwd, projRoot, "search", testSkillBeta, "--muted", testFlagNamesOnly}, "", false, false)
 	if code != ExitOK || strings.TrimSpace(out) != testSkillBeta {
 		t.Fatalf("search --muted --names-only = (%d, %q)", code, out)
 	}
 
-	code, out, _ = runCLIInspect(t, []string{testFlagHome, homeDir, testFlagCwd, projRoot, backupsSubList, "--sort", "tokens", "--reverse", "--names-only"}, "", false, false)
+	code, out, _ = runCLIInspect(t, []string{testFlagHome, homeDir, testFlagCwd, projRoot, backupsSubList, "--sort", "tokens", "--reverse", testFlagNamesOnly}, "", false, false)
 	if code != ExitOK || strings.Contains(out, "\x1b[") {
 		t.Fatalf("sort reverse = (%d, %q)", code, out)
 	}
@@ -131,7 +132,7 @@ func TestCLIListSearchMutedSortReverseAndErrors(t *testing.T) {
 		t.Fatalf("sort tokens --reverse = %v, want [alpha beta]", lines)
 	}
 
-	code, _, _ = runCLIInspect(t, []string{testFlagHome, homeDir, backupsSubList, "--names-only", testJSONArg}, "", false, false)
+	code, _, _ = runCLIInspect(t, []string{testFlagHome, homeDir, backupsSubList, testFlagNamesOnly, testJSONArg}, "", false, false)
 	if code != ExitUsage {
 		t.Fatalf("--names-only --json exit = %d, want 2", code)
 	}
@@ -280,5 +281,42 @@ func TestCLIProjects(t *testing.T) {
 	var errEnv ErrorEnvelope
 	if err := json.Unmarshal([]byte(out), &errEnv); err != nil || errEnv.Error.Code != ExitUsage {
 		t.Fatalf("unexpected error envelope: %v / %s", err, out)
+	}
+}
+
+func TestCLIListUnusedPipeRemoveAndCheckInSync(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projRoot := setupCLIInspectProject(t)
+	seedInspectTestSkill(t, homeDir, "orphan-skill", "Unused skill", "body")
+
+	lf, err := schema.LoadLockFile(filepath.Join(homeDir, "lock.json"))
+	if err != nil {
+		t.Fatalf("load lock: %v", err)
+	}
+
+	lf.Skills["orphan-skill"] = schema.LockEntry{Kind: schema.KindLocal, InstalledAt: testInspectTS1}
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lock: %v", err)
+	}
+
+	code, unusedOut, _ := runCLIInspect(t, []string{testFlagHome, homeDir, backupsSubList, "--unused", testFlagNamesOnly}, "", false, false)
+	if code != ExitOK || !strings.Contains(unusedOut, "orphan-skill") {
+		t.Fatalf("list --unused --names-only = (%d, %q)", code, unusedOut)
+	}
+
+	code, removeOut, _ := runCLIInspect(t, []string{testFlagHome, homeDir, "remove", "-", testFlagDryRun}, unusedOut, false, false)
+	if code != ExitOK || !strings.Contains(removeOut, "orphan-skill") {
+		t.Fatalf("remove - --dry-run = (%d, %q)", code, removeOut)
+	}
+
+	// Sync project and verify status --check exits 0.
+	if _, err := project.LinkSkillsToTargets(projRoot, homeDir, []string{".agents/skills"}, []string{testSkillAlpha}, false); err != nil {
+		t.Fatalf("LinkSkillsToTargets: %v", err)
+	}
+
+	code, _, _ = runCLIInspect(t, []string{testFlagHome, homeDir, testFlagCwd, projRoot, "status", "--check"}, "", false, false)
+	if code != ExitOK {
+		t.Fatalf("status --check when in sync exit = %d, want 0", code)
 	}
 }

@@ -2,6 +2,7 @@ package inspect_test
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -319,5 +320,43 @@ func assertListOrder(t *testing.T, opts inspect.ListOptions, want []string) {
 
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestListValidationErrorsAndCorruptEmptyStore(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projRoot := setupListFixture(t)
+
+	for _, opts := range []inspect.ListOptions{
+		{HomeDir: homeDir, ProjectRoot: projRoot, Enabled: true, Disabled: true},
+		{HomeDir: homeDir, ProjectRoot: projRoot, Enabled: true, Muted: true},
+		{HomeDir: homeDir, Enabled: true},
+		{HomeDir: homeDir, Kind: "invalid"},
+		{HomeDir: homeDir, SortBy: "invalid"},
+	} {
+		_, err := inspect.List(opts)
+		if _, ok := errors.AsType[*inspect.InvalidFilterError](err); !ok {
+			t.Fatalf("List(%+v) err = %v, want *InvalidFilterError", opts, err)
+		}
+	}
+
+	_, err := inspect.List(inspect.ListOptions{HomeDir: homeDir, Profiles: []string{"cor"}})
+
+	profErr, ok := errors.AsType[*project.UnknownProfileError](err)
+	if !ok || !slices.Contains(profErr.Suggestions, testProfileCore) {
+		t.Fatalf("unknown profile err = %v, want suggestion %q", err, testProfileCore)
+	}
+
+	// Empty store inside a project with corrupt ars.json must fail rather than returning empty.
+	emptyHome := t.TempDir()
+	corruptProj := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(corruptProj, project.ManifestFilename), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt manifest: %v", err)
+	}
+
+	if _, err := inspect.List(inspect.ListOptions{HomeDir: emptyHome, ProjectRoot: corruptProj}); err == nil {
+		t.Fatalf("expected error on corrupt ars.json with empty store, got nil")
 	}
 }

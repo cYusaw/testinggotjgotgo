@@ -110,14 +110,9 @@ func Show(ctx context.Context, opts ShowOptions) (ShowResult, error) {
 
 	desc, metaTokens, bodyTokens := readSkillMeta(storePath)
 
-	refTokens, err := skill.EstimateReferencesTokens(storePath)
+	refTokens, files, err := readShowFilesAndRefs(opts.Skill, storePath, entry)
 	if err != nil {
-		refTokens = 0
-	}
-
-	files, err := listSkillFiles(storePath)
-	if err != nil {
-		files = []FileEntry{}
+		return ShowResult{}, err
 	}
 
 	lintRes, err := lint.Run(ctx, lint.Options{
@@ -312,4 +307,30 @@ func mapSkillFileReadError(skillName, relPath string, err error) error {
 	default:
 		return fmt.Errorf("read %q from skill %q: %w", relPath, skillName, err)
 	}
+}
+
+// readShowFilesAndRefs loads reference token counts and file listings for a
+// skill, tolerating missing or dangling-linked targets while surfacing I/O errors.
+func readShowFilesAndRefs(skillName, storePath string, entry schema.LockEntry) (int, []FileEntry, error) {
+	dangling, _ := isDanglingLinked(storePath, entry)
+
+	refTokens, err := skill.EstimateReferencesTokens(storePath)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) && !dangling {
+			return 0, nil, fmt.Errorf("estimate references tokens for %q: %w", skillName, err)
+		}
+
+		refTokens = 0
+	}
+
+	files, err := listSkillFiles(storePath)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) && !dangling {
+			return 0, nil, fmt.Errorf("list files for %q: %w", skillName, err)
+		}
+
+		files = []FileEntry{}
+	}
+
+	return refTokens, files, nil
 }

@@ -66,29 +66,60 @@ func testSignalDuringStaging(t *testing.T, sig syscall.Signal, wantCode int) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start ars binary: %v", err)
-	}
+	cmdDone := startCmdWithWaiter(t, cmd)
 
-	t.Cleanup(func() {
-		if cmd.Process != nil && cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	})
-
-	waitForFIFOSignal(t, readyFIFO, 10*time.Second)
+	waitForFIFOSignal(t, readyFIFO, cmdDone, 10*time.Second, &stdout, &stderr)
 
 	if err := cmd.Process.Signal(sig); err != nil {
 		t.Fatalf("send signal %v: %v", sig, err)
 	}
 
-	gotCode := waitCmdExitCode(t, cmd)
+	gotCode := waitDoneExitCode(t, cmdDone)
 	if gotCode != wantCode {
 		t.Fatalf("signal %v: exit %d, want %d\nstdout:\n%s\nstderr:\n%s", sig, gotCode, wantCode, stdout.String(), stderr.String())
 	}
 
 	assertCleanLibraryAfterSignal(t, env.arsHome)
+}
+
+// cmdWaiter tracks a started subprocess via a close-on-exit channel so
+// multiple waiters and t.Cleanup can observe termination without draining.
+type cmdWaiter struct {
+	exited chan struct{}
+	err    error
+}
+
+// startCmdWithWaiter starts cmd, registers a cleanup killer/reaper, and returns
+// a cmdWaiter whose exited channel closes when cmd.Wait() completes.
+func startCmdWithWaiter(t *testing.T, cmd *exec.Cmd) *cmdWaiter {
+	t.Helper()
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start ars binary: %v", err)
+	}
+
+	w := &cmdWaiter{exited: make(chan struct{})}
+
+	go func() {
+		w.err = cmd.Wait()
+		close(w.exited)
+	}()
+
+	t.Cleanup(func() {
+		select {
+		case <-w.exited:
+			return
+		default:
+		}
+
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+
+		<-w.exited
+	})
+
+	return w
 }
 
 // createTestFIFO creates a named pipe at path for deterministic IPC.
@@ -102,27 +133,28 @@ func createTestFIFO(t *testing.T, path string) string {
 	return path
 }
 
-// waitCmdExitCode waits for cmd to exit and returns its exit status code.
-func waitCmdExitCode(t *testing.T, cmd *exec.Cmd) int {
+// waitDoneExitCode waits for w to exit and returns its exit status code.
+func waitDoneExitCode(t *testing.T, w *cmdWaiter) int {
 	t.Helper()
 
-	waitErr := cmd.Wait()
-	if waitErr == nil {
+	<-w.exited
+
+	if w.err == nil {
 		return 0
 	}
 
-	if exitErr, ok := errors.AsType[*exec.ExitError](waitErr); ok {
+	if exitErr, ok := errors.AsType[*exec.ExitError](w.err); ok {
 		return exitErr.ExitCode()
 	}
 
-	t.Fatalf("wait ars process: %v", waitErr)
+	t.Fatalf("wait ars process: %v", w.err)
 
 	return -1
 }
 
 // writeSignalFakeGit creates a POSIX sh git stub that writes a marker inside
-// the clone destination, notifies readyFIFO, and blocks on holdFIFO until
-// terminated by a signal.
+// the clone destination, notifies readyFIFO, and execs cat on holdFIFO so no
+// orphaned child process survives termination.
 func writeSignalFakeGit(t *testing.T, binDir string) {
 	t.Helper()
 
@@ -142,8 +174,7 @@ for arg in "$@"; do
       printf "partial\n" > "$dest/.partial-marker"
     fi
     printf "ready\n" > "$ARS_TEST_READY_FIFO"
-    cat "$ARS_TEST_HOLD_FIFO" >/dev/null 2>&1
-    exit 1
+    exec cat "$ARS_TEST_HOLD_FIFO" >/dev/null 2>&1
   fi
 done
 exit 0
@@ -155,16 +186,23 @@ exit 0
 	}
 }
 
-// waitForFIFOSignal blocks until the child writes a line to fifoPath or times out.
-func waitForFIFOSignal(t *testing.T, fifoPath string, timeout time.Duration) {
+// waitForFIFOSignal blocks until the child writes to fifoPath, exits early, or
+// times out, unblocking the reader goroutine cleanly on failure so it never leaks.
+func waitForFIFOSignal(
+	t *testing.T,
+	fifoPath string,
+	cmdDone *cmdWaiter,
+	timeout time.Duration,
+	stdout, stderr *bytes.Buffer,
+) {
 	t.Helper()
 
-	done := make(chan error, 1)
+	readDone := make(chan error, 1)
 
 	go func() {
 		f, err := os.OpenFile(fifoPath, os.O_RDONLY, 0) //nolint:gosec // test-owned temp FIFO
 		if err != nil {
-			done <- err
+			readDone <- err
 
 			return
 		}
@@ -174,15 +212,29 @@ func waitForFIFOSignal(t *testing.T, fifoPath string, timeout time.Duration) {
 		buf := make([]byte, 32)
 
 		_, readErr := f.Read(buf)
-		done <- readErr
+		readDone <- readErr
 	}()
 
+	unblockReader := func() {
+		if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { //nolint:gosec // test-owned temp FIFO
+			_ = w.Close()
+		}
+
+		_ = <-readDone
+	}
+
 	select {
-	case err := <-done:
+	case err := <-readDone:
 		if err != nil {
 			t.Fatalf("read ready FIFO: %v", err)
 		}
+	case <-cmdDone.exited:
+		err := cmdDone.err
+
+		unblockReader()
+		t.Fatalf("child exited before signaling readiness: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	case <-time.After(timeout):
+		unblockReader()
 		t.Fatalf("timed out after %s waiting for staging readiness signal", timeout)
 	}
 }
@@ -326,18 +378,16 @@ func TestConcurrentLockDriftAbortE2E(t *testing.T) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start ars update: %v", err)
-	}
+	cmdDone := startCmdWithWaiter(t, cmd)
 
-	waitForFIFOSignal(t, readyFIFO, 10*time.Second)
+	waitForFIFOSignal(t, readyFIFO, cmdDone, 10*time.Second, &stdout, &stderr)
 
 	const concurrentCommit = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 
 	mutateLockCommitForDrift(t, env.arsHome, "drift-skill", concurrentCommit)
-	releaseFIFOBarrier(t, releaseFIFO)
+	releaseFIFOBarrier(t, releaseFIFO, cmdDone, 10*time.Second)
 
-	gotCode := waitCmdExitCode(t, cmd)
+	gotCode := waitDoneExitCode(t, cmdDone)
 	if gotCode != ExitFindings {
 		t.Fatalf("concurrent lock drift exit %d, want %d\nstdout:\n%s\nstderr:\n%s", gotCode, ExitFindings, stdout.String(), stderr.String())
 	}
@@ -365,17 +415,39 @@ func mutateLockCommitForDrift(t *testing.T, arsHome, skillName, commit string) {
 	}
 }
 
-// releaseFIFOBarrier unblocks a child process waiting on releaseFIFO.
-func releaseFIFOBarrier(t *testing.T, releaseFIFO string) {
+// releaseFIFOBarrier opens releaseFIFO non-blockingly until the child attaches
+// as reader, failing fast if the child exits early or timeout expires.
+func releaseFIFOBarrier(t *testing.T, releaseFIFO string, cmdDone *cmdWaiter, timeout time.Duration) {
 	t.Helper()
 
-	f, err := os.OpenFile(releaseFIFO, os.O_WRONLY, 0) //nolint:gosec // test-owned temp FIFO
-	if err != nil {
-		t.Fatalf("open release FIFO: %v", err)
-	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
 
-	_, _ = f.WriteString("go\n")
-	_ = f.Close()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		f, err := os.OpenFile(releaseFIFO, os.O_WRONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // test-owned temp FIFO
+		if err == nil {
+			_, _ = f.WriteString("go\n")
+			_ = f.Close()
+
+			return
+		}
+
+		if !errors.Is(err, syscall.ENXIO) {
+			t.Fatalf("open release FIFO: %v", err)
+		}
+
+		select {
+		case <-cmdDone.exited:
+			waitErr := cmdDone.err
+			t.Fatalf("child exited before opening release FIFO: %v", waitErr)
+		case <-deadline.C:
+			t.Fatalf("timed out after %s waiting for child to open release FIFO", timeout)
+		case <-ticker.C:
+		}
+	}
 }
 
 // assertDriftAbortedCleanly confirms the store was not overwritten and lock.json
@@ -383,7 +455,7 @@ func releaseFIFOBarrier(t *testing.T, releaseFIFO string) {
 func assertDriftAbortedCleanly(t *testing.T, arsHome, skillName, wantCommit string) {
 	t.Helper()
 
-	storeSkill, err := os.ReadFile(filepath.Join(library.SkillStorePath(arsHome, skillName), "SKILL.md"))
+	storeSkill, err := os.ReadFile(filepath.Join(library.SkillStorePath(arsHome, skillName), testUpdateSkillMD))
 	if err != nil {
 		t.Fatalf("read store SKILL.md: %v", err)
 	}

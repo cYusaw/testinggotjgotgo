@@ -73,9 +73,9 @@ func newE2EEnv(tb testing.TB) *e2eEnv {
 	}
 }
 
-// baseEnv constructs a sanitized subprocess environment isolated to e.homeDir
-// and e.arsHome without mutating the test process environment.
-func (e *e2eEnv) baseEnv(extra ...string) []string {
+// sanitizedProcessEnv strips ambient ARS, Git, editor, and HOME variables and
+// merges defaults followed by caller overrides.
+func sanitizedProcessEnv(defaults, extra []string) []string {
 	strip := map[string]bool{
 		"ARS_HOME":             true,
 		"ARS_EDITOR":           true,
@@ -91,6 +91,9 @@ func (e *e2eEnv) baseEnv(extra ...string) []string {
 		"GIT_INDEX_FILE":       true,
 		"GIT_OBJECT_DIRECTORY": true,
 		"GIT_CONFIG_GLOBAL":    true,
+		"GIT_CONFIG_SYSTEM":    true,
+		"GIT_CONFIG_NOSYSTEM":  true,
+		"GIT_CONFIG_COUNT":     true,
 		"VISUAL":               true,
 		"EDITOR":               true,
 	}
@@ -103,7 +106,7 @@ func (e *e2eEnv) baseEnv(extra ...string) []string {
 		}
 	}
 
-	env := make([]string, 0, len(os.Environ())+len(extra)+4)
+	env := make([]string, 0, len(os.Environ())+len(defaults)+len(extra))
 
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
@@ -114,12 +117,6 @@ func (e *e2eEnv) baseEnv(extra ...string) []string {
 		env = append(env, kv)
 	}
 
-	defaults := []string{
-		"HOME=" + e.homeDir,
-		"ARS_HOME=" + e.arsHome,
-		"XDG_CONFIG_HOME=" + filepath.Join(e.homeDir, ".config"),
-	}
-
 	for _, kv := range defaults {
 		k, _, _ := strings.Cut(kv, "=")
 		if !overrides[k] {
@@ -128,6 +125,19 @@ func (e *e2eEnv) baseEnv(extra ...string) []string {
 	}
 
 	return append(env, extra...)
+}
+
+// baseEnv constructs a sanitized subprocess environment isolated to e.homeDir
+// and e.arsHome without mutating the test process environment.
+func (e *e2eEnv) baseEnv(extra ...string) []string {
+	defaults := []string{
+		"HOME=" + e.homeDir,
+		"ARS_HOME=" + e.arsHome,
+		"XDG_CONFIG_HOME=" + filepath.Join(e.homeDir, ".config"),
+		"GIT_CONFIG_NOSYSTEM=1",
+	}
+
+	return sanitizedProcessEnv(defaults, extra)
 }
 
 // runBin executes the compiled ars binary in workDir with isolated env vars.
@@ -185,20 +195,22 @@ func (e *e2eEnv) mustBin(
 	return stdout, stderr
 }
 
-// runE2EGit runs git in dir with isolated author identity.
+// runE2EGit runs git in dir with sanitized Git env and isolated author identity.
 func runE2EGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 
 	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper runs git on temp dirs
 	cmd.Dir = dir
 
-	cmd.Env = append(os.Environ(),
+	cmd.Env = sanitizedProcessEnv([]string{
+		"HOME=" + dir,
+		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=ARS Test",
 		"GIT_AUTHOR_EMAIL=test@example.com",
 		"GIT_COMMITTER_NAME=ARS Test",
 		"GIT_COMMITTER_EMAIL=test@example.com",
 		"GIT_TERMINAL_PROMPT=0",
-	)
+	}, nil)
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -251,7 +263,7 @@ func writeE2ESkillDir(tb testing.TB, dir, name, description, body string) {
 	}
 
 	content := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s", name, description, body)
-	writeE2EFile(tb, filepath.Join(dir, "SKILL.md"), content)
+	writeE2EFile(tb, filepath.Join(dir, testUpdateSkillMD), content)
 }
 
 // createBareRepoWithFiles creates a local bare Git repo and a linked working
@@ -389,8 +401,8 @@ func (e *e2eEnv) addLocalSkill(t *testing.T, name, desc, body string) string {
 	return srcDir
 }
 
-// snapshotDirTree returns a sorted map of relative paths to file mode + size
-// for verifying zero mutations under --dry-run.
+// snapshotDirTree returns a map of relative paths to file mode, size, mtime,
+// and symlink target for verifying zero mutations under --dry-run.
 func snapshotDirTree(t *testing.T, root string) map[string]string {
 	t.Helper()
 
@@ -399,7 +411,7 @@ func snapshotDirTree(t *testing.T, root string) map[string]string {
 		return snap
 	}
 
-	err := filepath.WalkDir(root, func(p string, _ os.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -409,12 +421,17 @@ func snapshotDirTree(t *testing.T, root string) map[string]string {
 			return relErr
 		}
 
-		info, lErr := os.Lstat(p)
-		if lErr != nil {
-			return lErr
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
 		}
 
-		snap[rel] = fmt.Sprintf("%v:%d:%d", info.Mode(), info.Size(), info.ModTime().UnixNano())
+		target := ""
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, _ = os.Readlink(p)
+		}
+
+		snap[rel] = fmt.Sprintf("%v:%d:%d:%s", info.Mode(), info.Size(), info.ModTime().UnixNano(), target)
 
 		return nil
 	})

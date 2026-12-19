@@ -14,7 +14,10 @@ import (
 	"github.com/not-lucky/ars/internal/schema"
 )
 
-const benchSkillCount = 100
+const (
+	benchSkillCount = 100
+	benchCmdList    = "list"
+)
 
 // setup100SkillFixture generates a 100-skill library and an initialized project
 // with 50 enabled skills inside tb.TempDir().
@@ -62,7 +65,7 @@ func setup100SkillFixture(tb testing.TB) (string, string) {
 		tb.Fatalf("save config.json: %v", err)
 	}
 
-	runFixtureCLI(tb, arsHome, projDir, ExitOK, "init", "--ignore", "none")
+	runFixtureCLI(tb, arsHome, projDir, ExitOK, testCmdInit, testIgnoreArg, testIgnoreNone)
 
 	enableArgs := make([]string, 0, 51)
 	enableArgs = append(enableArgs, "enable")
@@ -110,6 +113,9 @@ func BenchmarkEnable100(b *testing.B) {
 
 	for b.Loop() {
 		runFixtureCLI(b, arsHome, projDir, ExitOK, "enable", "skill-050")
+		b.StopTimer()
+		runFixtureCLI(b, arsHome, projDir, ExitOK, "disable", "skill-050")
+		b.StartTimer()
 	}
 }
 
@@ -118,6 +124,9 @@ func BenchmarkDisable100(b *testing.B) {
 
 	for b.Loop() {
 		runFixtureCLI(b, arsHome, projDir, ExitOK, "disable", "skill-049")
+		b.StopTimer()
+		runFixtureCLI(b, arsHome, projDir, ExitOK, "enable", "skill-049")
+		b.StartTimer()
 	}
 }
 
@@ -125,7 +134,7 @@ func BenchmarkList100(b *testing.B) {
 	arsHome, projDir := setup100SkillFixture(b)
 
 	for b.Loop() {
-		runFixtureCLI(b, arsHome, projDir, ExitOK, backupsSubList)
+		runFixtureCLI(b, arsHome, projDir, ExitOK, benchCmdList)
 	}
 }
 
@@ -141,7 +150,7 @@ func BenchmarkStatus100(b *testing.B) {
 	arsHome, projDir := setup100SkillFixture(b)
 
 	for b.Loop() {
-		runFixtureCLI(b, arsHome, projDir, ExitOK, "status")
+		runFixtureCLI(b, arsHome, projDir, ExitOK, testCmdStatus)
 	}
 }
 
@@ -149,7 +158,7 @@ func BenchmarkDoctor100(b *testing.B) {
 	arsHome, projDir := setup100SkillFixture(b)
 
 	for b.Loop() {
-		runFixtureCLI(b, arsHome, projDir, ExitOK, "doctor")
+		runFixtureCLI(b, arsHome, projDir, ExitOK, testCmdDoctor)
 	}
 }
 
@@ -157,7 +166,7 @@ func BenchmarkSync100(b *testing.B) {
 	arsHome, projDir := setup100SkillFixture(b)
 
 	for b.Loop() {
-		runFixtureCLI(b, arsHome, projDir, ExitOK, "sync")
+		runFixtureCLI(b, arsHome, projDir, ExitOK, testCmdSync)
 	}
 }
 
@@ -165,7 +174,7 @@ func BenchmarkLint100(b *testing.B) {
 	arsHome, projDir := setup100SkillFixture(b)
 
 	for b.Loop() {
-		runFixtureCLI(b, arsHome, projDir, ExitOK, "lint", testAllArg)
+		runFixtureCLI(b, arsHome, projDir, ExitOK, testCmdLint, testAllArg)
 	}
 }
 
@@ -177,9 +186,7 @@ func BenchmarkBudget100(b *testing.B) {
 	}
 }
 
-func TestPerformanceBudgets100Skills(t *testing.T) {
-	t.Parallel()
-
+func TestPerformanceBudgets100Skills(t *testing.T) { //nolint:paralleltest // sequential subtests share and mutate the 100-skill project fixture
 	arsHome, projDir := setup100SkillFixture(t)
 
 	cases := []struct {
@@ -190,26 +197,28 @@ func TestPerformanceBudgets100Skills(t *testing.T) {
 		{name: "__complete skills", budget: 100 * time.Millisecond, args: []string{"__complete", "skills"}},
 		{name: "enable", budget: 500 * time.Millisecond, args: []string{"enable", "skill-050"}},
 		{name: "disable", budget: 500 * time.Millisecond, args: []string{"disable", "skill-050"}},
-		{name: backupsSubList, budget: 500 * time.Millisecond, args: []string{backupsSubList}},
+		{name: benchCmdList, budget: 500 * time.Millisecond, args: []string{benchCmdList}},
 		{name: "show", budget: 500 * time.Millisecond, args: []string{"show", "skill-000"}},
-		{name: "status", budget: 500 * time.Millisecond, args: []string{"status"}},
-		{name: "doctor", budget: 500 * time.Millisecond, args: []string{"doctor"}},
-		{name: "sync", budget: 500 * time.Millisecond, args: []string{"sync"}},
-		{name: "lint", budget: 2 * time.Second, args: []string{"lint", testAllArg}},
+		{name: testCmdStatus, budget: 500 * time.Millisecond, args: []string{testCmdStatus}},
+		{name: testCmdDoctor, budget: 500 * time.Millisecond, args: []string{testCmdDoctor}},
+		{name: testCmdSync, budget: 500 * time.Millisecond, args: []string{testCmdSync}},
+		{name: testCmdLint, budget: 2 * time.Second, args: []string{testCmdLint, testAllArg}},
 		{name: testCmdBudget, budget: 2 * time.Second, args: []string{testCmdBudget, testAllArg}},
 	}
 
-	for _, tc := range cases {
-		start := time.Now()
+	for _, tc := range cases { //nolint:paralleltest // subtests mutate shared projDir state sequentially
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
 
-		runFixtureCLI(t, arsHome, projDir, ExitOK, tc.args...)
+			runFixtureCLI(t, arsHome, projDir, ExitOK, tc.args...)
 
-		elapsed := time.Since(start)
+			elapsed := time.Since(start)
 
-		t.Logf("%-18s %s (budget %s)", tc.name, elapsed.Round(time.Millisecond), tc.budget)
+			t.Logf("%-18s %s (budget %s)", tc.name, elapsed.Round(time.Millisecond), tc.budget)
 
-		if elapsed > tc.budget {
-			t.Errorf("%s took %s, exceeding budget %s for 100 skills", tc.name, elapsed, tc.budget)
-		}
+			if elapsed > tc.budget {
+				t.Errorf("%s took %s, exceeding budget %s for 100 skills", tc.name, elapsed, tc.budget)
+			}
+		})
 	}
 }

@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	testEnvArsEditor = "ARS_EDITOR"
-	testEnvEditor    = "EDITOR"
-	testSkillRef     = "ref-skill"
+	testEnvArsEditor    = "ARS_EDITOR"
+	testEnvEditor       = "EDITOR"
+	testSkillRef        = "ref-skill"
+	testSkillLinkedEdit = "linked-edit"
 )
 
 func TestResolveEditorPrecedence(t *testing.T) {
@@ -489,5 +490,157 @@ func seedStoreSkillWithEntry(t *testing.T, homeDir, name string, entry schema.Lo
 	lf.Skills[name] = entry
 	if err := schema.SaveLockFile(library.LockFilePath(homeDir), lf); err != nil {
 		t.Fatalf("SaveLockFile() error = %v", err)
+	}
+}
+
+func TestEditLocalWithoutSourcePathUpdatesHash(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t0 := time.Date(2026, 3, 16, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+
+	seedStoreSkillWithEntry(t, homeDir, "local-nosrc", schema.LockEntry{
+		Kind:        schema.KindLocal,
+		InstalledAt: t0.Format(time.RFC3339),
+		UpdatedAt:   t0.Format(time.RFC3339),
+	})
+
+	appendScript := writeEditorScript(t, "#!/bin/sh\nprintf '\\nUpdated.\\n' >> \"$1\"\n")
+
+	res, err := library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     "local-nosrc",
+		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: appendScript}[k] },
+		Now:       func() time.Time { return t1 },
+	})
+	if err != nil {
+		t.Fatalf("Edit(local-nosrc) error = %v", err)
+	}
+
+	if !res.Changed || !res.HashUpdated {
+		t.Fatalf("expected Changed=true HashUpdated=true for local without sourcePath, got %+v", res)
+	}
+
+	lf, err := schema.LoadLockFile(library.LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("LoadLockFile() error = %v", err)
+	}
+
+	if lf.Skills["local-nosrc"].UpdatedAt != t1.Format(time.RFC3339) {
+		t.Fatalf("expected updatedAt=%q, got %q", t1.Format(time.RFC3339), lf.Skills["local-nosrc"].UpdatedAt)
+	}
+}
+
+func TestEditLinkedDanglingNonZeroAndSymlinkEscape(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	extDir := filepath.Join(t.TempDir(), testSkillLinkedEdit)
+	writeExternalSkill(t, extDir, testSkillLinkedEdit, "Linked edit skill.")
+
+	if _, err := library.Link(t.Context(), library.LinkOptions{
+		HomeDir:    homeDir,
+		SourcePath: extDir,
+	}); err != nil {
+		t.Fatalf("Link() error = %v", err)
+	}
+
+	noopScript := writeEditorScript(t, "#!/bin/sh\nexit 0\n")
+	failScript := writeEditorScript(t, "#!/bin/sh\nexit 1\n")
+
+	// 1. Valid linked skill always reports Changed=true (post-edit summary) and never adds ContentHash.
+	res, err := library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     testSkillLinkedEdit,
+		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
+	})
+	if err != nil || !res.Changed || res.HashUpdated {
+		t.Fatalf("Edit(linked-edit) = %+v, %v", res, err)
+	}
+
+	// 2. Non-zero editor exit returns *EditorExitError.
+	_, err = library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     testSkillLinkedEdit,
+		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: failScript}[k] },
+	})
+	if _, ok := errors.AsType[*library.EditorExitError](err); !ok {
+		t.Fatalf("expected *EditorExitError, got %v", err)
+	}
+
+	// 3. Symlink inside skill directory pointing outside is rejected by os.Root (both with and without --create).
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("WriteFile(outsideFile) error = %v", err)
+	}
+
+	if err := os.Symlink(outsideFile, filepath.Join(extDir, "escape.md")); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+
+	for _, create := range []bool{false, true} {
+		_, err = library.Edit(t.Context(), library.EditOptions{
+			HomeDir:   homeDir,
+			Skill:     testSkillLinkedEdit,
+			RelPath:   "escape.md",
+			Create:    create,
+			LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
+		})
+		if _, ok := errors.AsType[*library.EditPathError](err); !ok {
+			t.Fatalf("expected *EditPathError for symlink escape (create=%v), got %v", create, err)
+		}
+	}
+
+	// 4. Dangling linked target returns *DanglingLinkError.
+	if err := os.RemoveAll(extDir); err != nil {
+		t.Fatalf("RemoveAll(extDir) error = %v", err)
+	}
+
+	_, err = library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     testSkillLinkedEdit,
+		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
+	})
+	if _, ok := errors.AsType[*library.DanglingLinkError](err); !ok {
+		t.Fatalf("expected *DanglingLinkError, got %v", err)
+	}
+}
+
+func TestEditConcurrentHashUpdateRace(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t0 := time.Date(2026, 3, 16, 10, 0, 0, 0, time.UTC)
+
+	if _, err := library.New(t.Context(), library.NewOptions{
+		HomeDir: homeDir,
+		Name:    "hash-race",
+		Now:     func() time.Time { return t0 },
+	}); err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	noopScript := writeEditorScript(t, "#!/bin/sh\nexit 0\n")
+
+	_, err := library.Edit(t.Context(), library.EditOptions{
+		HomeDir:   homeDir,
+		Skill:     "hash-race",
+		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
+		BeforeRelockHook: func() error {
+			lf, loadErr := schema.LoadLockFile(library.LockFilePath(homeDir))
+			if loadErr != nil {
+				return loadErr
+			}
+
+			entry := lf.Skills["hash-race"]
+			entry.UpdatedAt = t0.Add(time.Minute).Format(time.RFC3339)
+			lf.Skills["hash-race"] = entry
+
+			return schema.SaveLockFile(library.LockFilePath(homeDir), lf)
+		},
+	})
+	if _, ok := errors.AsType[*library.ConcurrentEditError](err); !ok {
+		t.Fatalf("expected *ConcurrentEditError when updatedAt changed concurrently, got %v", err)
 	}
 }

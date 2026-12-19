@@ -136,22 +136,36 @@ func runNew(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	var dryRunEditorArgs []string
-	if openEditor && env.global.DryRun {
-		dryRunEditorArgs, err = previewNewEditorCommand(homeDir, parsed.Positionals[0])
-		if err != nil {
-			return err
-		}
-	}
-
-	res, err := library.New(ctx, library.NewOptions{
+	newOpts := library.NewOptions{
 		HomeDir:     homeDir,
 		Name:        parsed.Positionals[0],
 		Description: parsed.Strings[flagDescription],
 		ProjectRoot: projectRoot,
 		Enable:      enable,
 		DryRun:      env.global.DryRun,
-	})
+	}
+
+	var dryRunEditorArgs []string
+
+	if openEditor {
+		previewOpts := newOpts
+		previewOpts.DryRun = true
+
+		if _, err := library.New(ctx, previewOpts); err != nil {
+			return handleAuthorMutationError(env, cmdNewName, env.global.DryRun, err)
+		}
+
+		editorArgs, err := previewNewEditorCommand(homeDir, parsed.Positionals[0])
+		if err != nil {
+			return err
+		}
+
+		if env.global.DryRun {
+			dryRunEditorArgs = editorArgs
+		}
+	}
+
+	res, err := library.New(ctx, newOpts)
 	if err != nil {
 		return handleAuthorMutationError(env, cmdNewName, env.global.DryRun, err)
 	}

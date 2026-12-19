@@ -24,6 +24,8 @@ import (
 	"unicode"
 )
 
+const errReasonPathEscape = "path escapes skill directory"
+
 // EditOptions configures an interactive or dry-run skill edit session.
 type EditOptions struct {
 	HomeDir string
@@ -470,14 +472,10 @@ func checkConcurrentEditRace(pre, cur StoreSnapshot) error {
 	return nil
 }
 
-// lockEntryIdentityChanged reports whether the identity fields of a lock entry
-// changed between pre-edit and post-edit snapshots.
+// lockEntryIdentityChanged reports whether a lock entry changed concurrently
+// between pre-edit and post-edit snapshots.
 func lockEntryIdentityChanged(pre, cur schema.LockEntry) bool {
-	return cur.Kind != pre.Kind ||
-		cur.InstalledAt != pre.InstalledAt ||
-		cur.Commit != pre.Commit ||
-		cur.Source != pre.Source ||
-		cur.SourcePath != pre.SourcePath
+	return !cur.Equal(pre)
 }
 
 // applyPostEditHashPolicy computes the post-edit content hash and updates
@@ -664,7 +662,17 @@ func resolveExistingContainedFile(skillRootDir, skillName, targetRel string) (st
 		return "", mapEditPathError(skillName, targetRel, err)
 	}
 
-	return filepath.Clean(evalPath), nil
+	cleanEval := filepath.Clean(evalPath)
+	if !isPathWithin(cleanEval, filepath.Clean(skillRootDir)) {
+		return "", &EditPathError{
+			Skill:   skillName,
+			RelPath: targetRel,
+			Reason:  errReasonPathEscape,
+			Err:     fsx.ErrPathEscape,
+		}
+	}
+
+	return cleanEval, nil
 }
 
 // validateRelativeEditPath rejects empty, absolute, escaping, or trailing-slash
@@ -682,7 +690,7 @@ func validateRelativeEditPath(skillName, relPath string) (string, error) {
 		return "", &EditPathError{
 			Skill:   skillName,
 			RelPath: relPath,
-			Reason:  "path escapes skill directory",
+			Reason:  errReasonPathEscape,
 			Err:     fsx.ErrPathEscape,
 		}
 	}
@@ -692,7 +700,7 @@ func validateRelativeEditPath(skillName, relPath string) (string, error) {
 		return "", &EditPathError{
 			Skill:   skillName,
 			RelPath: relPath,
-			Reason:  "path escapes skill directory",
+			Reason:  errReasonPathEscape,
 			Err:     fsx.ErrPathEscape,
 		}
 	}
@@ -705,7 +713,7 @@ func validateRelativeEditPath(skillName, relPath string) (string, error) {
 func mapEditPathError(skillName, relPath string, err error) error {
 	switch {
 	case errors.Is(err, fsx.ErrPathEscape):
-		return &EditPathError{Skill: skillName, RelPath: relPath, Reason: "path escapes skill directory", Err: err}
+		return &EditPathError{Skill: skillName, RelPath: relPath, Reason: errReasonPathEscape, Err: err}
 	case errors.Is(err, fsx.ErrNotRegularFile):
 		return &EditPathError{Skill: skillName, RelPath: relPath, Reason: "target is not a regular file", Err: err}
 	case errors.Is(err, fsx.ErrInvalidPath):

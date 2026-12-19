@@ -14,6 +14,7 @@ import (
 const (
 	testSkillEditMe  = "edit-me"
 	testSkillMySkill = "my-skill"
+	testFlagEdit     = "--edit"
 )
 
 func TestCLINewFlagsAndDryRun(t *testing.T) {
@@ -22,7 +23,7 @@ func TestCLINewFlagsAndDryRun(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{cmdNewName, testSkillMySkill, "--edit", testJSONArg, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code := Run(t.Context(), []string{cmdNewName, testSkillMySkill, testFlagEdit, testJSONArg, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitUsage {
 		t.Fatalf("new --edit --json exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
 	}
@@ -30,7 +31,7 @@ func TestCLINewFlagsAndDryRun(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdNewName, testSkillMySkill, "--edit", testFlagDryRun, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code = Run(t.Context(), []string{cmdNewName, testSkillMySkill, testFlagEdit, testFlagDryRun, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitOK {
 		t.Fatalf("new --edit --dry-run exit = %d, want %d (stderr=%s)", code, ExitOK, stderr.String())
 	}
@@ -234,5 +235,98 @@ func TestCLIEditGuardsAndConfigPrecedence(t *testing.T) {
 
 	if strings.TrimSpace(stdout.String()) != "No changes." {
 		t.Fatalf("expected 'No changes.', got %q", stdout.String())
+	}
+}
+
+func TestCLINewEditNonTTYAndMissingEditorPreflight(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("ARS_EDITOR", "")
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "")
+
+	var stdout, stderr bytes.Buffer
+
+	// Non-TTY new --edit must exit 2 without creating the skill.
+	code := Run(t.Context(), []string{cmdNewName, "non-tty-skill", testFlagEdit, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitUsage {
+		t.Fatalf("new --edit non-TTY exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
+	}
+
+	if _, err := os.Lstat(library.SkillStorePath(homeDir, "non-tty-skill")); !os.IsNotExist(err) {
+		t.Fatalf("expected non-TTY new --edit not to create skill")
+	}
+
+	// TTY new --edit with no editor configured must exit 2 WITHOUT creating the skill on disk.
+	stdout.Reset()
+	stderr.Reset()
+
+	code = runWithOptions(t.Context(), []string{cmdNewName, "no-editor-skill", testFlagEdit, testFlagHome, homeDir}, runOptions{
+		stdin:       strings.NewReader(""),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		stdinIsTTY:  new(true),
+		stdoutIsTTY: new(true),
+	})
+	if code != ExitUsage {
+		t.Fatalf("new --edit no editor exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
+	}
+
+	if _, err := os.Lstat(library.SkillStorePath(homeDir, "no-editor-skill")); !os.IsNotExist(err) {
+		t.Fatalf("expected new --edit with missing editor not to write skill to disk")
+	}
+}
+
+func TestCLIPathNoArgsQuietAndEditNonZeroExit(t *testing.T) {
+	homeDir := t.TempDir()
+
+	if _, err := library.New(t.Context(), library.NewOptions{
+		HomeDir: homeDir,
+		Name:    "path-skill",
+	}); err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// 1. ars path with no args prints canonical homeDir.
+	var stdout, stderr bytes.Buffer
+
+	code := Run(t.Context(), []string{cmdPathName, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK || strings.TrimSpace(stdout.String()) == "" {
+		t.Fatalf("path no-args exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 2. ars path --quiet <skill> still emits path to stdout.
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{cmdPathName, "-q", "path-skill", testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK || !strings.HasSuffix(strings.TrimSpace(stdout.String()), "path-skill") {
+		t.Fatalf("path -q exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 3. ars edit with non-zero editor exit returns ExitRuntime (1).
+	failScript := filepath.Join(t.TempDir(), "fail.sh")
+	if err := os.WriteFile(failScript, []byte("#!/bin/sh\nexit 1\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(fail.sh) error = %v", err)
+	}
+
+	//nolint:gosec // Test helper script must be executable by exec.CommandContext.
+	if err := os.Chmod(failScript, 0o700); err != nil {
+		t.Fatalf("Chmod(fail.sh) error = %v", err)
+	}
+
+	t.Setenv("ARS_EDITOR", failScript)
+
+	stdout.Reset()
+	stderr.Reset()
+
+	code = runWithOptions(t.Context(), []string{cmdEditName, "path-skill", testFlagHome, homeDir}, runOptions{
+		stdin:       strings.NewReader(""),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		stdinIsTTY:  new(true),
+		stdoutIsTTY: new(true),
+	})
+	if code != ExitRuntime {
+		t.Fatalf("edit failing editor exit = %d, want %d (stderr=%s)", code, ExitRuntime, stderr.String())
 	}
 }

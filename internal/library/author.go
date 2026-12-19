@@ -351,7 +351,7 @@ func Link(ctx context.Context, opts LinkOptions) (LinkResult, error) {
 		return LinkResult{}, err
 	}
 
-	if isSameLinkedTarget(preSnap, canonicalTarget) {
+	if isSameLinkedTarget(opts.HomeDir, preSnap, canonicalTarget) {
 		return handleIdempotentLink(ctx, opts, storeName, originalName, canonicalTarget)
 	}
 
@@ -466,14 +466,19 @@ func resolveLinkName(canonicalTarget, nameOverride string) (string, string, erro
 
 // isSameLinkedTarget reports whether snap is already a linked symlink pointing
 // to canonicalTarget.
-func isSameLinkedTarget(snap StoreSnapshot, canonicalTarget string) bool {
+func isSameLinkedTarget(homeDir string, snap StoreSnapshot, canonicalTarget string) bool {
 	if !snap.OnDisk || !snap.IsSymlink || !snap.InLock || snap.LockEntry.Kind != schema.KindLinked {
 		return false
 	}
 
-	resolved, err := project.CanonicalRoot(snap.LinkTarget)
+	target := snap.LinkTarget
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(StoreDir(homeDir), target)
+	}
+
+	resolved, err := project.CanonicalRoot(target)
 	if err != nil {
-		return snap.LinkTarget == canonicalTarget
+		return target == canonicalTarget
 	}
 
 	return resolved == canonicalTarget

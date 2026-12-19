@@ -399,3 +399,128 @@ func writeExternalSkill(t *testing.T, dir, name, desc string) {
 		t.Fatalf("WriteFile(SKILL.md) error = %v", err)
 	}
 }
+
+func TestLinkForceOverExistingLinkedRespectsINV2(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	now := time.Date(2026, 3, 16, 10, 0, 0, 0, time.UTC)
+
+	dirA := filepath.Join(t.TempDir(), "linked-skill")
+	writeExternalSkill(t, dirA, "linked-skill", "Original external dir A.")
+
+	dirB := filepath.Join(t.TempDir(), "linked-skill")
+	writeExternalSkill(t, dirB, "linked-skill", "Replacement external dir B.")
+
+	if _, err := library.Link(t.Context(), library.LinkOptions{
+		HomeDir:    homeDir,
+		SourcePath: dirA,
+		Now:        func() time.Time { return now },
+	}); err != nil {
+		t.Fatalf("initial Link(dirA) error = %v", err)
+	}
+
+	res, err := library.Link(t.Context(), library.LinkOptions{
+		HomeDir:    homeDir,
+		SourcePath: dirB,
+		Force:      true,
+		Now:        func() time.Time { return now.Add(time.Minute) },
+	})
+	if err != nil {
+		t.Fatalf("Link(--force dirB) error = %v", err)
+	}
+
+	if !res.Replaced || res.BackupTimestamp == "" {
+		t.Fatalf("expected replacement with backup, got %+v", res)
+	}
+
+	assertLinkedBackupAndTarget(t, homeDir, dirA, dirB)
+}
+
+func assertLinkedBackupAndTarget(t *testing.T, homeDir, dirA, dirB string) {
+	t.Helper()
+
+	if _, err := os.Stat(filepath.Join(dirA, "SKILL.md")); err != nil {
+		t.Fatalf("external dir A was unexpectedly modified: %v", err)
+	}
+
+	recs, _, err := library.ListBackups(homeDir, "linked-skill")
+	if err != nil || len(recs) != 1 || recs[0].Reason != schema.ReasonLinkReplace {
+		t.Fatalf("expected 1 link-replace backup, got recs=%+v err=%v", recs, err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(recs[0].DirPath, "content")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected linked backup to omit content/, got err=%v", err)
+	}
+
+	canonicalB, err := project.CanonicalRoot(dirB)
+	if err != nil {
+		t.Fatalf("CanonicalRoot(dirB) error = %v", err)
+	}
+
+	paths, err := library.Path(homeDir, []string{"linked-skill"})
+	if err != nil || len(paths) != 1 || paths[0] != canonicalB {
+		t.Fatalf("Path(linked-skill) = %v, %v (want %s)", paths, err, canonicalB)
+	}
+}
+
+func TestNewAndIdempotentLinkEnableInsideProjectAndConflict(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	now := time.Date(2026, 3, 16, 12, 0, 0, 0, time.UTC)
+
+	if _, err := project.Init(t.Context(), project.InitOptions{
+		HomeDir: homeDir,
+		WorkDir: projDir,
+		Targets: []string{".claude/skills"},
+		Now:     now,
+	}); err != nil {
+		t.Fatalf("project.Init() error = %v", err)
+	}
+
+	// 1. New --enable inside project succeeds cleanly.
+	newRes, err := library.New(t.Context(), library.NewOptions{
+		HomeDir:     homeDir,
+		Name:        "enabled-new",
+		ProjectRoot: projDir,
+		Enable:      true,
+		Now:         func() time.Time { return now },
+	})
+	if err != nil || !newRes.Enabled || newRes.EnableResult == nil || len(newRes.EnableResult.Conflicts) != 0 {
+		t.Fatalf("New(--enable) = %+v, %v", newRes, err)
+	}
+
+	// 2. Link then idempotent Link --enable inside project with unmanaged target conflict.
+	extDir := filepath.Join(t.TempDir(), "conflict-skill")
+	writeExternalSkill(t, extDir, "conflict-skill", "Conflict test skill.")
+
+	if _, err := library.Link(t.Context(), library.LinkOptions{
+		HomeDir:    homeDir,
+		SourcePath: extDir,
+		Now:        func() time.Time { return now },
+	}); err != nil {
+		t.Fatalf("initial Link() error = %v", err)
+	}
+
+	unmanagedDir := filepath.Join(projDir, ".claude", "skills", "conflict-skill")
+	if err := os.MkdirAll(unmanagedDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll(unmanagedDir) error = %v", err)
+	}
+
+	idemRes, err := library.Link(t.Context(), library.LinkOptions{
+		HomeDir:     homeDir,
+		SourcePath:  extDir,
+		ProjectRoot: projDir,
+		Enable:      true,
+		Now:         func() time.Time { return now.Add(time.Minute) },
+	})
+	if err != nil {
+		t.Fatalf("idempotent Link(--enable) error = %v", err)
+	}
+
+	if !idemRes.Idempotent || !idemRes.Enabled || idemRes.EnableResult == nil || len(idemRes.EnableResult.Conflicts) != 1 {
+		t.Fatalf("expected idempotent link with 1 target conflict, got %+v", idemRes)
+	}
+}

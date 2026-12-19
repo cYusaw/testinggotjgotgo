@@ -201,7 +201,7 @@ func TestCLI_RemoveForceJSONProjectsAndVerbose(t *testing.T) {
 		t.Fatalf("expected 1 affected project in envelope.Projects, got %+v", env.Projects)
 	}
 
-	if env.Projects[0].Status != "stale" || !strings.Contains(env.Projects[0].Detail, "proj-skill") {
+	if env.Projects[0].Status != projectStatusConflict || !strings.Contains(env.Projects[0].Detail, "proj-skill") {
 		t.Fatalf("unexpected affected project entry: %+v", env.Projects[0])
 	}
 }

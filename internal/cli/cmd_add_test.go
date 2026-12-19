@@ -296,11 +296,8 @@ func TestCLI_AddRemoteDryRunAndVerboseAndRerunFlags(t *testing.T) {
 	}
 }
 
-func TestCLI_EmitPartialAddResult(t *testing.T) {
-	t.Parallel()
-
-	homeDir := t.TempDir()
-	res := library.AddResult{
+func newPartialAddFixture() (library.AddResult, error) {
+	return library.AddResult{
 		Skills: []library.AddSkillResult{
 			{Skill: "first-skill", Kind: "local", Status: "installed"},
 		},
@@ -308,8 +305,14 @@ func TestCLI_EmitPartialAddResult(t *testing.T) {
 			{Kind: "add", Target: "first-skill", Detail: "installed first-skill"},
 		},
 		Warnings: []string{"partial warning"},
-	}
-	cause := errors.New("second skill failed")
+	}, errors.New("second skill failed")
+}
+
+func TestCLI_HandlePartialAddErrorJSON(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	res, cause := newPartialAddFixture()
 
 	if !hasPartialAddResult(res) {
 		t.Fatal("expected hasPartialAddResult to return true")
@@ -322,16 +325,31 @@ func TestCLI_EmitPartialAddResult(t *testing.T) {
 		stderr: &jsonErr,
 		global: GlobalOptions{JSON: true},
 	}
-	emitPartialAddResult(jsonEnv, homeDir, res, cause)
+
+	retErr := handlePartialAddError(jsonEnv, &ParsedFlags{}, homeDir, res, cause)
+	if _, ok := errors.AsType[*FindingsError](retErr); !ok {
+		t.Fatalf("expected *FindingsError in JSON mode to avoid double envelope, got %T: %v", retErr, retErr)
+	}
+
+	if code := handleCommandError(t.Context(), jsonEnv, retErr, true); code != ExitFindings {
+		t.Fatalf("handleCommandError exit = %d, want %d", code, ExitFindings)
+	}
 
 	var env MutatingEnvelope
 	if err := json.Unmarshal(jsonOut.Bytes(), &env); err != nil {
-		t.Fatalf("unmarshal partial add json: %v\n%s", err, jsonOut.String())
+		t.Fatalf("expected single valid JSON envelope on stdout: %v\n%s", err, jsonOut.String())
 	}
 
 	if len(env.Actions) != 1 || len(env.Warnings) != 1 || len(env.Errors) != 1 || !strings.Contains(env.Errors[0], "second skill failed") {
 		t.Fatalf("unexpected partial envelope: %+v", env)
 	}
+}
+
+func TestCLI_HandlePartialAddErrorText(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	res, cause := newPartialAddFixture()
 
 	var textOut, textErr bytes.Buffer
 
@@ -340,7 +358,10 @@ func TestCLI_EmitPartialAddResult(t *testing.T) {
 		stderr: &textErr,
 		global: GlobalOptions{Verbose: true},
 	}
-	emitPartialAddResult(textEnv, homeDir, res, cause)
+
+	if err := handlePartialAddError(textEnv, &ParsedFlags{}, homeDir, res, cause); err == nil || !strings.Contains(err.Error(), "second skill failed") {
+		t.Fatalf("expected propagated error in text mode, got %v", err)
+	}
 
 	if !strings.Contains(textOut.String(), `Installed "first-skill"`) {
 		t.Fatalf("expected installed skill line on stdout, got:\n%s", textOut.String())

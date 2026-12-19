@@ -18,11 +18,12 @@ import (
 )
 
 const (
-	cmdAddName          = "add"
-	flagSkill           = "skill"
-	flagRef             = "ref"
-	flagSubpath         = "subpath"
-	projectStatusSynced = "synced"
+	cmdAddName            = "add"
+	flagSkill             = "skill"
+	flagRef               = "ref"
+	flagSubpath           = "subpath"
+	projectStatusSynced   = "synced"
+	projectStatusConflict = "conflict"
 )
 
 // addCommandSpec returns the commandSpec for "ars add".
@@ -135,7 +136,7 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	res, err := library.Add(ctx, opts)
 	if err != nil {
 		if hasPartialAddResult(res) {
-			emitPartialAddResult(env, homeDir, res, err)
+			return handlePartialAddError(env, parsed, homeDir, res, err)
 		}
 
 		return handleAddError(env, parsed, err)
@@ -463,17 +464,24 @@ func hasPartialAddResult(res library.AddResult) bool {
 	return len(res.Skills) > 0 || len(res.Actions) > 0 || len(res.Warnings) > 0
 }
 
-// emitPartialAddResult reports already-committed skills, actions, and warnings
-// when a multi-skill add or post-commit enable fails mid-way.
-func emitPartialAddResult(env *runEnv, homeDir string, res library.AddResult, cause error) {
+// handlePartialAddError reports already-committed skills, actions, and warnings
+// when a multi-skill add or post-commit enable fails mid-way. In --json mode it
+// writes a single MutatingEnvelope and returns FindingsError to prevent a
+// second JSON envelope from being emitted on stdout.
+func handlePartialAddError(env *runEnv, parsed *ParsedFlags, homeDir string, res library.AddResult, cause error) error {
 	emitVerboseLibraryActions(env, res.Actions, res.DryRun)
 
 	if env.global.JSON {
 		envelope, _ := buildAddEnvelope(res)
 		envelope.Errors = append(envelope.Errors, cause.Error())
-		_ = WriteJSON(env.stdout, envelope, env.stdoutIsTTY)
 
-		return
+		if writeErr := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); writeErr != nil {
+			return &RuntimeError{Message: writeErr.Error(), Err: writeErr}
+		}
+
+		_, _ = fmt.Fprintf(env.stderr, "ars: %s\n", cause.Error())
+
+		return &FindingsError{}
 	}
 
 	if !env.global.Quiet {
@@ -481,12 +489,16 @@ func emitPartialAddResult(env *runEnv, homeDir string, res library.AddResult, ca
 			_, _ = fmt.Fprintf(env.stderr, "%s\n", note)
 		}
 
-		_ = writeAddHumanLines(env, homeDir, res)
+		if writeErr := writeAddHumanLines(env, homeDir, res); writeErr != nil {
+			return &RuntimeError{Message: writeErr.Error(), Err: writeErr}
+		}
 	}
 
 	for _, w := range res.Warnings {
 		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 	}
+
+	return handleAddError(env, parsed, cause)
 }
 
 // buildAddEnvelope constructs the MutatingEnvelope for an AddResult and

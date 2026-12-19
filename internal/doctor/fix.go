@@ -91,12 +91,7 @@ func previewFixLogs(findings []trackedFinding) []string {
 			continue
 		}
 
-		desc := fx.description
-		if desc == "" {
-			desc = "remove orphaned staging directory " + fx.path
-		}
-
-		logs = append(logs, "[dry-run] would "+desc)
+		logs = append(logs, "[dry-run] would "+fx.description)
 	}
 
 	return logs
@@ -324,12 +319,20 @@ func applyRemoveOrphanedStaging(fx *pendingFix) (bool, string, error) {
 		return false, fmt.Sprintf("skipped active staging directory %s (lock held)", fx.path), nil
 	}
 
-	removeErr := os.RemoveAll(fx.path)
+	if removeErr := os.RemoveAll(fx.path); removeErr != nil {
+		_ = lk.Unlock()
+
+		return false, "", fmt.Errorf("remove orphaned staging directory %s: %w", fx.path, removeErr)
+	}
+
+	// Unlink the lock file while still holding the advisory lock on Unix to
+	// avoid an unlock-then-unlink race; retry after Unlock on Windows where
+	// open handles block deletion.
 	lockRemoveErr := os.Remove(fx.stagingLock)
 	unlockErr := lk.Unlock()
 
-	if removeErr != nil {
-		return false, "", fmt.Errorf("remove orphaned staging directory %s: %w", fx.path, removeErr)
+	if lockRemoveErr != nil && !isNotExist(lockRemoveErr) {
+		lockRemoveErr = os.Remove(fx.stagingLock)
 	}
 
 	if lockRemoveErr != nil && !isNotExist(lockRemoveErr) {

@@ -42,9 +42,7 @@ func runLibraryChecks(ctx context.Context, st *runState) error {
 		return err
 	}
 
-	if err := checkRegisteredProjects(st); err != nil {
-		return err
-	}
+	checkRegisteredProjects(st)
 
 	return checkUnattachedProfileSkills(st)
 }
@@ -276,6 +274,7 @@ func checkOrphanedStaging(st *runState) error {
 			kind:        fixRemoveOrphanedStaging,
 			path:        dirPath,
 			stagingLock: lockPath,
+			description: "remove orphaned staging directory " + dirPath,
 		})
 	}
 
@@ -312,16 +311,14 @@ func isStagingLockHeld(lockPath string) (bool, error) {
 // checkRegisteredProjects checks every entry in projects.json for missing
 // directories/manifests (stale-project-entry) or unreadable/corrupt manifests
 // (corrupt-registered-manifest).
-func checkRegisteredProjects(st *runState) error {
+func checkRegisteredProjects(st *runState) {
 	if st.isIgnored(CheckStaleProjectEntry) && st.isIgnored(CheckCorruptRegisteredManifest) {
-		return nil
+		return
 	}
 
 	for _, root := range slices.Sorted(maps.Keys(st.projectsFile.Projects)) {
 		inspectRegisteredProject(st, root)
 	}
-
-	return nil
 }
 
 // inspectRegisteredProject checks a single projects.json entry for a missing

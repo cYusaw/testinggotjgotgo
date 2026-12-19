@@ -68,8 +68,10 @@ func runDoctor(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return mapDoctorError(err)
 	}
 
-	for _, warning := range res.Warnings {
-		emitWorktreeWarning(env, warning)
+	if !env.global.Quiet {
+		for _, warning := range res.Warnings {
+			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", warning)
+		}
 	}
 
 	if env.global.Verbose && !env.global.Quiet {

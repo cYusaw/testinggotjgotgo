@@ -127,7 +127,9 @@ func inspectSingleTarget(
 		}
 	}
 
-	return checkMissingTargetSymlinks(st, normTarget, targetDir, activeSkills, present)
+	checkMissingTargetSymlinks(st, normTarget, targetDir, activeSkills, present)
+
+	return nil
 }
 
 // classifyAndRecordTargetEntry classifies a single entry inside a target
@@ -144,6 +146,12 @@ func classifyAndRecordTargetEntry(
 
 	switch kind {
 	case fsx.EntryManagedDangling:
+		if activeSet[name] && storeEntryExists(filepath.Join(st.storeDir, name)) {
+			// Active linked skill whose external directory is temporarily missing:
+			// reported by broken-linked-skill; keep the project symlink intact.
+			return nil
+		}
+
 		st.addFinding(CheckFinding{
 			Check:    CheckDanglingManagedSymlink,
 			Severity: SeverityError,
@@ -240,9 +248,9 @@ func checkMissingTargetSymlinks(
 	normTarget, targetDir string,
 	activeSkills []string,
 	present map[string]bool,
-) error {
+) {
 	if st.isIgnored(CheckMissingTargetSymlink) {
-		return nil
+		return
 	}
 
 	for _, skillName := range activeSkills {
@@ -271,8 +279,14 @@ func checkMissingTargetSymlinks(
 			description: fmt.Sprintf("create target symlink %s -> %s", linkPath, wantDest),
 		})
 	}
+}
 
-	return nil
+// storeEntryExists reports whether storePath exists via os.Lstat (so linked
+// skills with a temporarily missing external target still return true).
+func storeEntryExists(storePath string) bool {
+	_, err := os.Lstat(storePath)
+
+	return err == nil
 }
 
 // isStoreSkillHealthy reports whether storePath exists and resolves to an

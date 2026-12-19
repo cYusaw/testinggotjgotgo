@@ -539,3 +539,45 @@ func TestDoctorCLI_VerboseAndQuietFlags(t *testing.T) {
 		t.Fatalf("quiet expected exit=0 and empty streams, got code=%d stdout=%q stderr=%q", code, quietStdout, quietStderr)
 	}
 }
+
+func TestDoctorCLI_HelpAndJSONQuiet(t *testing.T) {
+	t.Parallel()
+
+	t.Run("doctor --help succeeds", func(t *testing.T) {
+		t.Parallel()
+
+		code, stdout, stderr := runTestCLI(t, []string{testCmdDoctor, "--help"}, "")
+		if code != ExitOK || !strings.Contains(stdout, "ars doctor") || stderr != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+
+	t.Run("help doctor succeeds", func(t *testing.T) {
+		t.Parallel()
+
+		code, stdout, stderr := runTestCLI(t, []string{"help", testCmdDoctor}, "")
+		if code != ExitOK || !strings.Contains(stdout, "--ignore") || stderr != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+
+	t.Run("--json --quiet still emits valid JSON to stdout", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir, _, outsideDir := setupStaleProjectAndActiveStaging(t)
+
+		code, stdout, stderr := runTestCLI(
+			t,
+			[]string{testCmdDoctor, testJSONArg, testFlagQuiet, testFlagHome, homeDir, "-C", outsideDir},
+			"",
+		)
+		if code != ExitOK || stderr != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+
+		out := decodeDoctorJSON(t, stdout)
+		if len(out.Checks) != 1 || out.Checks[0].Check != doctor.CheckStaleProjectEntry {
+			t.Fatalf("unexpected --json --quiet output: %+v", out)
+		}
+	})
+}

@@ -16,6 +16,8 @@ import (
 	"github.com/not-lucky/ars/internal/schema"
 )
 
+const testDefaultTarget = ".agents/skills"
+
 func mustMkdirAll(t *testing.T, dir string) {
 	t.Helper()
 
@@ -131,7 +133,7 @@ func saveAllFifteenLibraryFiles(t *testing.T, homeDir, projDir, gitOrigHash, bro
 
 	cfg := schema.NewConfig()
 	cfg.Profiles = map[string][]string{
-		"attached-prof":   {"good-skill", "git-skill"},
+		"attached-prof":   {"good-skill", "git-skill", "attached-missing-skill"},
 		"unattached-prof": {"unattached-missing-skill"},
 	}
 
@@ -142,7 +144,7 @@ func saveAllFifteenLibraryFiles(t *testing.T, homeDir, projDir, gitOrigHash, bro
 	ignoreMode := "gitignore"
 	m := schema.NewManifest()
 	m.IgnoreMode = &ignoreMode
-	m.Targets = []string{".agents/skills"}
+	m.Targets = []string{testDefaultTarget}
 	m.Profiles = []string{"attached-prof"}
 	m.Enabled = []string{"missing-link-skill", "mispointed-skill", "missing-from-store"}
 	m.Sources["missing-from-store"] = schema.SourceEntry{Source: "org/repo", Subpath: "missing-from-store"}
@@ -190,11 +192,57 @@ func TestRun_AllFifteenChecksDetected(t *testing.T) {
 	}
 
 	assertAllCheckIDsPresent(t, res.Checks)
+	assertCheckSeveritiesAndCounts(t, res)
 	assertMissingStoreSeverities(t, res.Checks)
 	assertProfileDriftMessage(t, res.Checks)
 
 	if !res.HasBlockingFindings(false) {
 		t.Errorf("expected blocking errors")
+	}
+}
+
+func assertCheckSeveritiesAndCounts(t *testing.T, res doctor.Result) {
+	t.Helper()
+
+	wantSev := map[string]doctor.Severity{
+		doctor.CheckDanglingManagedSymlink:    doctor.SeverityError,
+		doctor.CheckBrokenLinkedSkill:         doctor.SeverityError,
+		doctor.CheckMissingTargetSymlink:      doctor.SeverityWarning,
+		doctor.CheckMispointedManagedSymlink:  doctor.SeverityWarning,
+		doctor.CheckStaleManagedSymlink:       doctor.SeverityWarning,
+		doctor.CheckUnmanagedSymlink:          doctor.SeverityWarning,
+		doctor.CheckGitHygieneStale:           doctor.SeverityWarning,
+		doctor.CheckLockStoreMismatch:         doctor.SeverityWarning,
+		doctor.CheckCorruptRegisteredManifest: doctor.SeverityWarning,
+		doctor.CheckOrphanedStaging:           doctor.SeverityInfo,
+		doctor.CheckProfileSnapshotDrift:      doctor.SeverityInfo,
+		doctor.CheckLocallyEditedGitSkill:     doctor.SeverityInfo,
+		doctor.CheckUnmanagedTargetDir:        doctor.SeverityInfo,
+		doctor.CheckStaleProjectEntry:         doctor.SeverityInfo,
+	}
+
+	var errs, warns, infos int
+
+	for _, c := range res.Checks {
+		if want, ok := wantSev[c.Check]; ok && c.Severity != want {
+			t.Errorf("check %q severity = %q, want %q", c.Check, c.Severity, want)
+		}
+
+		switch c.Severity {
+		case doctor.SeverityError:
+			errs++
+		case doctor.SeverityWarning:
+			warns++
+		case doctor.SeverityInfo:
+			infos++
+		}
+	}
+
+	if res.ErrorCount != errs || res.WarningCount != warns || res.InfoCount != infos {
+		t.Errorf(
+			"counts = (%d,%d,%d), want (%d,%d,%d)",
+			res.ErrorCount, res.WarningCount, res.InfoCount, errs, warns, infos,
+		)
 	}
 }
 
@@ -217,28 +265,28 @@ func assertMissingStoreSeverities(t *testing.T, checks []doctor.CheckFinding) {
 	t.Helper()
 
 	missingFindings := findChecks(checks, doctor.CheckMissingStoreSkill)
-	if len(missingFindings) != 2 {
-		t.Fatalf("expected 2 missing-store-skill findings, got %+v", missingFindings)
+	if len(missingFindings) != 3 {
+		t.Fatalf("expected 3 missing-store-skill findings (enabled, attached profile, unattached profile), got %+v", missingFindings)
 	}
 
-	var sawError, sawInfo bool
+	var errorCount, infoCount int
 
 	for _, f := range missingFindings {
 		if f.Severity == doctor.SeverityError {
-			sawError = true
+			errorCount++
 
-			if !strings.Contains(f.Hint, "ars sync --fetch") {
+			if strings.Contains(f.Message, "missing-from-store") && !strings.Contains(f.Hint, "ars sync --fetch") {
 				t.Errorf("expected ars sync --fetch hint, got %q", f.Hint)
 			}
 		}
 
 		if f.Severity == doctor.SeverityInfo {
-			sawInfo = true
+			infoCount++
 		}
 	}
 
-	if !sawError || !sawInfo {
-		t.Errorf("expected both error and info missing-store-skill findings, got %+v", missingFindings)
+	if errorCount != 2 || infoCount != 1 {
+		t.Errorf("expected 2 error and 1 info missing-store-skill findings, got %+v", missingFindings)
 	}
 }
 
@@ -296,7 +344,7 @@ func setupFixFixture(t *testing.T) fixFixturePaths {
 	ignoreMode := "gitignore"
 	m := schema.NewManifest()
 	m.IgnoreMode = &ignoreMode
-	m.Targets = []string{".agents/skills"}
+	m.Targets = []string{testDefaultTarget}
 	m.Enabled = []string{"good-skill", "other-skill"}
 	initCleanProject(t, homeDir, projDir, m)
 
@@ -390,6 +438,31 @@ func assertDryRunLeavesDiskUntouched(t *testing.T, f fixFixturePaths) {
 
 	if _, err := os.Lstat(f.danglingManaged); err != nil {
 		t.Fatalf("dry-run must not remove %s: %v", f.danglingManaged, err)
+	}
+
+	if _, err := os.Lstat(f.staleLink); err != nil {
+		t.Fatalf("dry-run must not remove %s: %v", f.staleLink, err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(f.targetDir, "other-skill")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run must not create missing target symlink, err=%v", err)
+	}
+
+	if _, err := os.Stat(f.orphanStaging); err != nil {
+		t.Fatalf("dry-run must not remove orphan staging %s: %v", f.orphanStaging, err)
+	}
+
+	if _, err := os.Stat(filepath.Join(f.projDir, ".gitignore")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run must not write .gitignore, err=%v", err)
+	}
+
+	pf, err := schema.LoadProjectsFile(filepath.Join(f.homeDir, project.ProjectsFilename))
+	if err != nil {
+		t.Fatalf("load projects.json after dry-run: %v", err)
+	}
+
+	if _, exists := pf.Projects[f.staleProj]; !exists {
+		t.Errorf("dry-run must not prune stale project entry")
 	}
 }
 
@@ -596,7 +669,7 @@ func TestRun_EdgeCases_MispointedMissingStore_NonDirProjectRoot_DualPreflight(t 
 		ignoreMode := "none"
 		m := schema.NewManifest()
 		m.IgnoreMode = &ignoreMode
-		m.Targets = []string{".agents/skills"}
+		m.Targets = []string{testDefaultTarget}
 		m.Enabled = []string{"missing-skill"}
 		initCleanProject(t, homeDir, projDir, m)
 
@@ -731,5 +804,56 @@ func TestRun_BrokenLinkedSkillAndGitSymlinkBoundaries(t *testing.T) {
 
 	if edited := findChecks(res.Checks, doctor.CheckLocallyEditedGitSkill); len(edited) != 0 {
 		t.Errorf("expected symlinked KindGit entry to not be dereferenced, got %+v", edited)
+	}
+}
+
+func TestRun_ActiveBrokenLinkedSkillPreservesTargetSymlinkOnFix(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	targetDir := filepath.Join(projDir, ".agents", "skills")
+	mustMkdirAll(t, targetDir)
+
+	missingExt := filepath.Join(t.TempDir(), "gone-ext")
+	storeLink := filepath.Join(homeDir, "store", "linked-skill")
+	mustSymlink(t, missingExt, storeLink)
+
+	lf := schema.NewLockFile()
+	lf.Skills["linked-skill"] = schema.LockEntry{Kind: schema.KindLinked, Path: missingExt}
+
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	ignoreMode := "none"
+	m := schema.NewManifest()
+	m.IgnoreMode = &ignoreMode
+	m.Targets = []string{testDefaultTarget}
+	m.Enabled = []string{"linked-skill"}
+	initCleanProject(t, homeDir, projDir, m)
+
+	projLink := filepath.Join(targetDir, "linked-skill")
+	mustSymlink(t, storeLink, projLink)
+
+	res, err := doctor.Run(t.Context(), doctor.Options{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Fix:         true,
+	})
+	if err != nil {
+		t.Fatalf("doctor.Run: %v", err)
+	}
+
+	if len(findChecks(res.Checks, doctor.CheckBrokenLinkedSkill)) != 1 {
+		t.Fatalf("expected broken-linked-skill error, got %+v", res.Checks)
+	}
+
+	if len(findChecks(res.Checks, doctor.CheckDanglingManagedSymlink)) != 0 {
+		t.Errorf("active broken linked skill must not also emit dangling-managed-symlink: %+v", res.Checks)
+	}
+
+	if _, err := os.Lstat(projLink); err != nil {
+		t.Errorf("project target symlink for active broken linked skill must stay intact: %v", err)
 	}
 }

@@ -293,7 +293,7 @@ _ars() {
         COMPREPLY=( $(compgen -W "{{LINT_RULES}}" -- "$cur") )
       elif [[ "$prev" == "ignoreMode" ]]; then
         COMPREPLY=( $(compgen -W "{{IGNORE_MODES}}" -- "$cur") )
-      elif [[ "$subcmd" == "get" || "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" || "$subcmd" == "unset" ]]; then
+      elif [[ $pos_after_sub -eq 0 && ( "$subcmd" == "get" || "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" || "$subcmd" == "unset" ) ]]; then
         COMPREPLY=( $(compgen -W "{{CONFIG_KEYS}}" -- "$cur") )
       fi
       ;;
@@ -460,7 +460,7 @@ _ars() {
         compadd -a lint_rules
       elif [[ "$prev" == "ignoreMode" ]]; then
         compadd -a ignore_modes
-      elif [[ "$subcmd" == "get" || "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" || "$subcmd" == "unset" ]]; then
+      elif (( pos_after_sub == 0 )) && [[ "$subcmd" == "get" || "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" || "$subcmd" == "unset" ]]; then
         compadd -a config_keys
       fi
       ;;
@@ -682,8 +682,8 @@ complete -c ars -n '__ars_is_subcmd targets add; or __ars_is_subcmd target add' 
 complete -c ars -n '__ars_is_cmd enable disable remove rm update up show edit path lint budget' -a '(__ars_dynamic skills)'
 complete -c ars -n '__ars_is_cmd restore backups backup' -a '(__ars_dynamic backup-skills)'
 complete -c ars -n '__ars_is_subcmd profile show delete; or __ars_is_subcmd profiles show delete' -a '(__ars_dynamic profiles)'
-complete -c ars -n '(__ars_is_subcmd profile add rm remove; or __ars_is_subcmd profiles add rm remove); and test (__ars_pos_count) -eq 2' -a '(__ars_dynamic profiles)'
-complete -c ars -n '(__ars_is_subcmd profile add rm remove; or __ars_is_subcmd profiles add rm remove); and test (__ars_pos_count) -ge 3' -a '(__ars_dynamic skills)'
+complete -c ars -n 'begin; __ars_is_subcmd profile add rm remove; or __ars_is_subcmd profiles add rm remove; end; and test (__ars_pos_count) -eq 2' -a '(__ars_dynamic profiles)'
+complete -c ars -n 'begin; __ars_is_subcmd profile add rm remove; or __ars_is_subcmd profiles add rm remove; end; and test (__ars_pos_count) -ge 3' -a '(__ars_dynamic skills)'
 complete -c ars -n '__ars_is_subcmd targets rm remove; or __ars_is_subcmd target rm remove' -a '(__ars_dynamic targets)'
 `
 
@@ -817,7 +817,7 @@ Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
                     if (-not $subcmd) { $candidates = @('list','get','set','add','rm','remove','unset','path') }
                     elseif ($prev -eq 'lint.ignoreRules') { $candidates = $lintRules }
                     elseif ($prev -eq 'ignoreMode') { $candidates = $ignoreModes }
-                    elseif ($subcmd -in @('get','set','add','rm','remove','unset')) { $candidates = $configKeys }
+                    elseif ($posAfterSub -eq 0 -and $subcmd -in @('get','set','add','rm','remove','unset')) { $candidates = $configKeys }
                 }
             }
         }

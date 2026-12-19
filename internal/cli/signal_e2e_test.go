@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -218,11 +217,25 @@ func waitForFIFOSignal(
 	}()
 
 	unblockReader := func() {
-		if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { //nolint:gosec // test-owned temp FIFO
-			_ = w.Close()
-		}
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
 
-		<-readDone
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+
+		for {
+			if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { //nolint:gosec // test-owned temp FIFO
+				_ = w.Close()
+			}
+
+			select {
+			case <-readDone:
+				return
+			case <-deadline.C:
+				return
+			case <-ticker.C:
+			}
+		}
 	}
 
 	select {
@@ -495,8 +508,8 @@ for arg in "$@"; do
     break
   fi
 done
-exec %s "$@"
-`, strconv.Quote(realGit))
+exec '%s' "$@"
+`, strings.ReplaceAll(realGit, "'", "'\\''"))
 
 	gitPath := filepath.Join(binDir, "git")
 	if err := os.WriteFile(gitPath, []byte(script), 0o700); err != nil { //nolint:gosec // test executable wrapper in temp dir

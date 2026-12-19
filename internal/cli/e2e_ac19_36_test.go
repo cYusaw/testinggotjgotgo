@@ -967,9 +967,7 @@ func testAC35SyncApplyAllProjectsAndWarnings(t *testing.T) {
 	allOut, allErr := env.mustBin(t, env.rootDir, ExitOK, nil, testCmdSync, testFlagAllProj, "--prune", testJSONArg)
 	allEnv := decodeJSONObject[MutatingEnvelope](t, allOut)
 
-	if len(allEnv.Projects) < 3 {
-		t.Fatalf("expected >= 3 projects in sync --all-projects --json, got %+v", allEnv.Projects)
-	}
+	assertAC35ProjectAttribution(t, allEnv.Projects, proj, projSecond, projDeleted)
 
 	if !strings.Contains(allOut+allErr, "doctor --fix") {
 		t.Errorf("expected doctor --fix hint for deleted project:\n%s\n%s", allOut, allErr)
@@ -1137,7 +1135,7 @@ func assertAC27IgnoreRulesPruning(t *testing.T, env *e2eEnv) {
 	env.mustBin(t, "", ExitOK, nil, testCmdConfig, testSubAdd, testKeyIgnoreRules, "overlapping-trigger", "body-too-long", "body-too-long")
 
 	rulesOut, _ := env.mustBin(t, "", ExitOK, nil, testCmdConfig, testSubGet, testKeyIgnoreRules)
-	if !strings.Contains(rulesOut, "body-too-long") || strings.Index(rulesOut, "body-too-long") > strings.Index(rulesOut, "overlapping-trigger") {
+	if strings.Count(rulesOut, "body-too-long") != 1 || strings.Index(rulesOut, "body-too-long") > strings.Index(rulesOut, "overlapping-trigger") {
 		t.Errorf("expected sorted deduplicated ignoreRules, got:\n%s", rulesOut)
 	}
 
@@ -1182,5 +1180,35 @@ func assertAC32NoOpEdit(t *testing.T, env *e2eEnv) {
 
 	if lfAfter.Skills["e2e-alpha"].UpdatedAt != updatedBefore {
 		t.Fatalf("no-op edit modified updatedAt: %q -> %q", updatedBefore, lfAfter.Skills["e2e-alpha"].UpdatedAt)
+	}
+}
+
+// assertAC35ProjectAttribution verifies sync --all-projects --json attributes every registered project.
+func assertAC35ProjectAttribution(t *testing.T, projects []ProjectResult, proj, projSecond, projDeleted string) {
+	t.Helper()
+
+	byPath := make(map[string]ProjectResult, len(projects))
+	for _, pr := range projects {
+		byPath[filepath.Clean(pr.Path)] = pr
+	}
+
+	for _, active := range []string{proj, projSecond} {
+		pr, ok := byPath[filepath.Clean(active)]
+		if !ok {
+			t.Fatalf("missing active project %s in sync --all-projects --json: %+v", active, projects)
+		}
+
+		if pr.Status == "skipped" || pr.Status == "error" {
+			t.Errorf("unexpected status for active project %s: %+v", active, pr)
+		}
+	}
+
+	delPr, ok := byPath[filepath.Clean(projDeleted)]
+	if !ok {
+		t.Fatalf("missing deleted project %s in sync --all-projects --json: %+v", projDeleted, projects)
+	}
+
+	if delPr.Status != "skipped" {
+		t.Errorf("expected deleted project %s status=skipped, got %+v", projDeleted, delPr)
 	}
 }

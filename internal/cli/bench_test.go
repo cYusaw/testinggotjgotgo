@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -206,11 +208,13 @@ func TestPerformanceBudgets100Skills(t *testing.T) { //nolint:paralleltest // se
 		{name: testCmdBudget, budget: 2 * time.Second, args: []string{testCmdBudget, testAllArg}},
 	}
 
+	binEnv := sanitizedProcessEnv([]string{"ARS_HOME=" + arsHome, "NO_COLOR=1"}, nil)
+
 	for _, tc := range cases { //nolint:paralleltest // subtests mutate shared projDir state sequentially
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Now()
 
-			runFixtureCLI(t, arsHome, projDir, ExitOK, tc.args...)
+			runFixtureBin(t, arsHome, projDir, binEnv, ExitOK, tc.args...)
 
 			elapsed := time.Since(start)
 
@@ -220,5 +224,37 @@ func TestPerformanceBudgets100Skills(t *testing.T) { //nolint:paralleltest // se
 				t.Errorf("%s took %s, exceeding budget %s for 100 skills", tc.name, elapsed, tc.budget)
 			}
 		})
+	}
+}
+
+// runFixtureBin invokes the compiled arsTestBin subprocess so performance budget
+// assertions include real process startup and CLI execution latency.
+func runFixtureBin(t *testing.T, arsHome, projDir string, env []string, wantCode int, args ...string) {
+	t.Helper()
+
+	fullArgs := append([]string{testFlagHome, arsHome, "-C", projDir}, args...)
+
+	cmd := exec.CommandContext(t.Context(), arsTestBin, fullArgs...) //nolint:gosec // test-built ars binary
+	cmd.Env = env
+
+	var stdout, stderr bytes.Buffer
+
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	gotCode := 0
+
+	if err != nil {
+		exitErr, ok := errors.AsType[*exec.ExitError](err)
+		if !ok {
+			t.Fatalf("exec ars %v: %v", args, err)
+		}
+
+		gotCode = exitErr.ExitCode()
+	}
+
+	if gotCode != wantCode {
+		t.Fatalf("ars %v: exit %d, want %d\nstdout:\n%s\nstderr:\n%s", args, gotCode, wantCode, stdout.String(), stderr.String())
 	}
 }

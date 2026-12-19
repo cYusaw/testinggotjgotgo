@@ -197,12 +197,16 @@ func waitForFIFOSignal(
 ) {
 	t.Helper()
 
-	readDone := make(chan error, 1)
+	readDone := make(chan struct{})
+
+	var readErr error
 
 	go func() {
+		defer close(readDone)
+
 		f, err := os.OpenFile(fifoPath, os.O_RDONLY, 0) //nolint:gosec // test-owned temp FIFO
 		if err != nil {
-			readDone <- err
+			readErr = err
 
 			return
 		}
@@ -210,9 +214,7 @@ func waitForFIFOSignal(
 		defer func() { _ = f.Close() }()
 
 		buf := make([]byte, 32)
-
-		_, readErr := f.Read(buf)
-		readDone <- readErr
+		_, readErr = f.Read(buf)
 	}()
 
 	unblockReader := func() {
@@ -220,13 +222,13 @@ func waitForFIFOSignal(
 			_ = w.Close()
 		}
 
-		_ = <-readDone
+		<-readDone
 	}
 
 	select {
-	case err := <-readDone:
-		if err != nil {
-			t.Fatalf("read ready FIFO: %v", err)
+	case <-readDone:
+		if readErr != nil {
+			t.Fatalf("read ready FIFO: %v", readErr)
 		}
 	case <-cmdDone.exited:
 		err := cmdDone.err

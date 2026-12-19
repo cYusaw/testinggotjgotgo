@@ -82,6 +82,11 @@ func checkBrokenLinkedSkills(st *runState, storeEntries map[string]os.DirEntry) 
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(storeEntries)) {
+		entry, ok := st.lockFile.Skills[name]
+		if !ok || entry.Kind != schema.KindLinked {
+			continue
+		}
+
 		storePath := filepath.Join(st.storeDir, name)
 
 		info, err := os.Lstat(storePath)
@@ -97,28 +102,44 @@ func checkBrokenLinkedSkills(st *runState, storeEntries map[string]os.DirEntry) 
 			continue
 		}
 
-		if _, statErr := os.Stat(storePath); statErr != nil {
-			if !isNotExist(statErr) {
-				return fmt.Errorf("stat linked skill %s: %w", storePath, statErr)
-			}
-
-			target, _ := os.Readlink(storePath)
-			msg := fmt.Sprintf("linked skill %q points to missing directory %s", name, target)
-
-			if target == "" {
-				msg = fmt.Sprintf("linked skill %q points to a missing directory", name)
-			}
-
-			st.addFinding(CheckFinding{
-				Check:    CheckBrokenLinkedSkill,
-				Severity: SeverityError,
-				Message:  msg,
-				Hint:     fmt.Sprintf("Run 'ars remove %s' or restore the external directory.", name),
-			}, nil)
+		targetInfo, statErr := os.Stat(storePath)
+		if statErr == nil && targetInfo.IsDir() {
+			continue
 		}
+
+		if statErr != nil && !isNotExist(statErr) {
+			return fmt.Errorf("stat linked skill %s: %w", storePath, statErr)
+		}
+
+		target, _ := os.Readlink(storePath)
+		msg := formatBrokenLinkedMessage(name, target, statErr == nil)
+
+		st.addFinding(CheckFinding{
+			Check:    CheckBrokenLinkedSkill,
+			Severity: SeverityError,
+			Message:  msg,
+			Hint:     fmt.Sprintf("Run 'ars remove %s' or restore the external directory.", name),
+		}, nil)
 	}
 
 	return nil
+}
+
+// formatBrokenLinkedMessage formats a clear diagnostic for a broken linked skill.
+func formatBrokenLinkedMessage(name, target string, targetExistsNonDir bool) string {
+	if targetExistsNonDir {
+		if target != "" {
+			return fmt.Sprintf("linked skill %q points to non-directory %s", name, target)
+		}
+
+		return fmt.Sprintf("linked skill %q does not point to a directory", name)
+	}
+
+	if target != "" {
+		return fmt.Sprintf("linked skill %q points to missing directory %s", name, target)
+	}
+
+	return fmt.Sprintf("linked skill %q points to a missing directory", name)
 }
 
 // checkLockStoreMismatch detects lockfile entries missing from the store and
@@ -179,16 +200,16 @@ func checkLocallyEditedGitSkills(ctx context.Context, st *runState, storeEntries
 
 		storePath := filepath.Join(st.storeDir, name)
 
-		info, err := os.Stat(storePath)
+		info, err := os.Lstat(storePath)
 		if err != nil {
 			if isNotExist(err) {
 				continue
 			}
 
-			return fmt.Errorf("stat git skill %s: %w", storePath, err)
+			return fmt.Errorf("lstat git skill %s: %w", storePath, err)
 		}
 
-		if !info.IsDir() {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			continue
 		}
 

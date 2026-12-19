@@ -267,6 +267,7 @@ func checkMissingTargetSymlinks(
 			kind:        fixCreateTargetSymlink,
 			path:        linkPath,
 			dest:        wantDest,
+			target:      normTarget,
 			targetDir:   targetDir,
 			description: fmt.Sprintf("create target symlink %s -> %s", linkPath, wantDest),
 		})
@@ -276,11 +277,12 @@ func checkMissingTargetSymlinks(
 }
 
 // isStoreSkillHealthy reports whether storePath exists and resolves to an
-// existing entry (so missing store skills and broken linked skills return false).
+// existing directory (so missing store skills, non-directory entries, and
+// broken linked skills return false).
 func isStoreSkillHealthy(storePath string) bool {
-	_, err := os.Stat(storePath)
+	info, err := os.Stat(storePath)
 
-	return err == nil
+	return err == nil && info.IsDir()
 }
 
 // checkProjectGitHygiene checks whether the project's managed Git ignore block

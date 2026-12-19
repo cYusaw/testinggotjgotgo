@@ -679,3 +679,57 @@ func TestRun_EdgeCases_MispointedMissingStore_NonDirProjectRoot_DualPreflight(t 
 		}
 	})
 }
+
+func TestRun_BrokenLinkedSkillAndGitSymlinkBoundaries(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	storeDir := filepath.Join(homeDir, "store")
+	mustMkdirAll(t, storeDir)
+
+	// 1. Untracked broken symlink in store/ should only report lock-store-mismatch, not broken-linked-skill.
+	mustSymlink(t, filepath.Join(t.TempDir(), "missing"), filepath.Join(storeDir, "stray-link"))
+
+	// 2. KindLinked pointing to a regular file (not a directory) must report broken-linked-skill.
+	fileTarget := filepath.Join(t.TempDir(), "plain-file")
+	mustWriteFile(t, fileTarget, "not a dir")
+	mustSymlink(t, fileTarget, filepath.Join(storeDir, "file-link"))
+
+	// 3. KindGit replaced with a symlink to a dir should not crash or dereference in locally-edited-git-skill.
+	extDir := t.TempDir()
+	mustWriteFile(t, filepath.Join(extDir, "SKILL.md"), "---\nname: git-sym\ndescription: test\n---\nbody\n")
+	mustSymlink(t, extDir, filepath.Join(storeDir, "git-sym"))
+
+	lf := schema.NewLockFile()
+	lf.Skills["file-link"] = schema.LockEntry{Kind: schema.KindLinked, Path: fileTarget}
+	lf.Skills["git-sym"] = schema.LockEntry{
+		Kind:        schema.KindGit,
+		Source:      "https://example.com/repo.git",
+		Ref:         "main",
+		Commit:      strings.Repeat("b", 40),
+		ContentHash: "sha256:" + strings.Repeat("0", 64),
+	}
+
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	res, err := doctor.Run(t.Context(), doctor.Options{HomeDir: homeDir})
+	if err != nil {
+		t.Fatalf("doctor.Run: %v", err)
+	}
+
+	broken := findChecks(res.Checks, doctor.CheckBrokenLinkedSkill)
+	if len(broken) != 1 || !strings.Contains(broken[0].Message, "file-link") {
+		t.Fatalf("expected exactly 1 broken-linked-skill for file-link, got %+v", broken)
+	}
+
+	mismatches := findChecks(res.Checks, doctor.CheckLockStoreMismatch)
+	if len(mismatches) != 1 || !strings.Contains(mismatches[0].Message, "stray-link") {
+		t.Fatalf("expected 1 lock-store-mismatch for stray-link, got %+v", mismatches)
+	}
+
+	if edited := findChecks(res.Checks, doctor.CheckLocallyEditedGitSkill); len(edited) != 0 {
+		t.Errorf("expected symlinked KindGit entry to not be dereferenced, got %+v", edited)
+	}
+}

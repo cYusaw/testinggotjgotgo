@@ -5,6 +5,8 @@ package doctor
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +15,10 @@ import (
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 )
+
+// tempLinkRandomBytes is the entropy length (16 hex chars) for atomic symlink
+// replacement temporary names.
+const tempLinkRandomBytes = 8
 
 // fixKind identifies a safe local doctor mutation.
 type fixKind int
@@ -31,6 +37,7 @@ type pendingFix struct {
 	kind          fixKind
 	path          string
 	dest          string
+	target        string
 	targetDir     string
 	stagingLock   string
 	projectKey    string
@@ -42,18 +49,18 @@ type pendingFix struct {
 // applyOrPreviewFixes either records dry-run verbose logs (writing nothing to
 // disk and keeping Fixed=false) or acquires the library lock and applies all
 // pending safe local fixes.
-func applyOrPreviewFixes(ctx context.Context, st *runState, dryRun bool) ([]string, error) {
+func applyOrPreviewFixes(ctx context.Context, st *runState, dryRun bool) ([]string, []string, error) {
 	if !hasPendingFixes(st.findings) {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	if dryRun {
-		return previewFixLogs(st.findings), nil
+		return previewFixLogs(st.findings), nil, nil
 	}
 
 	lk, err := acquireDoctorLock(ctx, st.homeDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	defer func() {
@@ -114,14 +121,15 @@ func acquireDoctorLock(ctx context.Context, homeDir string) (*fsx.Lock, error) {
 }
 
 // applyFixesLocked executes all pending fixes while holding ~/.ars/.lock.
-func applyFixesLocked(ctx context.Context, st *runState) ([]string, error) {
+func applyFixesLocked(ctx context.Context, st *runState) ([]string, []string, error) {
 	logs := make([]string, 0)
+	warnings := make([]string, 0)
 
 	var staleProjectIndices []int
 
 	for i := range st.findings {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		fx := st.findings[i].fix
@@ -135,9 +143,9 @@ func applyFixesLocked(ctx context.Context, st *runState) ([]string, error) {
 			continue
 		}
 
-		applied, logLine, err := applySingleFix(ctx, st, fx)
+		applied, logLine, warning, err := applySingleFix(ctx, st, fx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		if applied {
@@ -147,38 +155,50 @@ func applyFixesLocked(ctx context.Context, st *runState) ([]string, error) {
 		if logLine != "" {
 			logs = append(logs, logLine)
 		}
+
+		if warning != "" {
+			warnings = append(warnings, warning)
+		}
 	}
 
 	if len(staleProjectIndices) > 0 {
 		prunedLogs, err := applyStaleProjectFixes(st, staleProjectIndices)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		logs = append(logs, prunedLogs...)
 	}
 
-	return logs, nil
+	return logs, warnings, nil
 }
 
 // applySingleFix executes one non-registry fix and reports whether it was
-// applied along with a verbose diagnostic message.
-func applySingleFix(ctx context.Context, st *runState, fx *pendingFix) (bool, string, error) {
+// applied along with optional verbose diagnostic and warning messages.
+func applySingleFix(ctx context.Context, st *runState, fx *pendingFix) (bool, string, string, error) {
 	switch fx.kind {
 	case fixUnlinkManaged:
-		return applyUnlinkManaged(st.storeDir, fx)
+		applied, logLine, err := applyUnlinkManaged(st.storeDir, fx)
+
+		return applied, logLine, "", err
 	case fixCreateTargetSymlink:
-		return applyCreateTargetSymlink(st.storeDir, fx)
+		applied, logLine, err := applyCreateTargetSymlink(st, fx)
+
+		return applied, logLine, "", err
 	case fixRepairManagedSymlink:
-		return applyRepairManagedSymlink(st.storeDir, fx)
+		applied, logLine, err := applyRepairManagedSymlink(st.storeDir, fx)
+
+		return applied, logLine, "", err
 	case fixRefreshGitHygiene:
 		return applyRefreshGitHygiene(ctx, st, fx)
 	case fixRemoveOrphanedStaging:
-		return applyRemoveOrphanedStaging(fx)
+		applied, logLine, err := applyRemoveOrphanedStaging(fx)
+
+		return applied, logLine, "", err
 	case fixRemoveStaleProject:
-		return false, "", nil
+		return false, "", "", nil
 	default:
-		return false, "", nil
+		return false, "", "", nil
 	}
 }
 
@@ -205,14 +225,19 @@ func applyUnlinkManaged(storeDir string, fx *pendingFix) (bool, string, error) {
 	return true, fx.description, nil
 }
 
-// applyCreateTargetSymlink creates a missing target symlink only if the entry
-// is still absent on disk.
-func applyCreateTargetSymlink(storeDir string, fx *pendingFix) (bool, string, error) {
-	if err := os.MkdirAll(fx.targetDir, 0o750); err != nil {
-		return false, "", fmt.Errorf("create target directory %s: %w", fx.targetDir, err)
+// applyCreateTargetSymlink re-verifies target containment under projectRoot
+// and creates a missing target symlink only if the entry is still absent.
+func applyCreateTargetSymlink(st *runState, fx *pendingFix) (bool, string, error) {
+	_, targetDir, err := project.ResolveContainedTargetDir(st.projectRoot, fx.target)
+	if err != nil {
+		return false, "", fmt.Errorf("re-verify target %q: %w", fx.target, err)
 	}
 
-	kind, _, err := fsx.ClassifyTargetEntry(fx.path, storeDir)
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		return false, "", fmt.Errorf("create target directory %s: %w", targetDir, err)
+	}
+
+	kind, _, err := fsx.ClassifyTargetEntry(fx.path, st.storeDir)
 	if err != nil {
 		return false, "", fmt.Errorf("re-classify %s: %w", fx.path, err)
 	}
@@ -228,8 +253,8 @@ func applyCreateTargetSymlink(storeDir string, fx *pendingFix) (bool, string, er
 	return true, fx.description, nil
 }
 
-// applyRepairManagedSymlink replaces a mispointed managed symlink in place
-// after re-verifying it is still managed.
+// applyRepairManagedSymlink atomically replaces a mispointed managed symlink
+// via a sibling temporary symlink + rename after re-verifying it is managed.
 func applyRepairManagedSymlink(storeDir string, fx *pendingFix) (bool, string, error) {
 	kind, _, err := fsx.ClassifyTargetEntry(fx.path, storeDir)
 	if err != nil {
@@ -240,35 +265,56 @@ func applyRepairManagedSymlink(storeDir string, fx *pendingFix) (bool, string, e
 		return false, fmt.Sprintf("skipped %s (no longer a mispointed managed symlink)", fx.path), nil
 	}
 
-	if err := fsx.UnlinkOnly(fx.path); err != nil {
-		return false, "", fmt.Errorf("unlink mispointed symlink %s: %w", fx.path, err)
-	}
-
-	if err := os.Symlink(fx.dest, fx.path); err != nil {
-		return false, "", fmt.Errorf("recreate symlink %s -> %s: %w", fx.path, fx.dest, err)
+	if err := atomicReplaceSymlink(fx.path, fx.dest); err != nil {
+		return false, "", err
 	}
 
 	return true, fx.description, nil
 }
 
-// applyRefreshGitHygiene rewrites the managed Git ignore block for the project.
-func applyRefreshGitHygiene(ctx context.Context, st *runState, fx *pendingFix) (bool, string, error) {
-	if _, err := project.RefreshGitHygiene(
+// atomicReplaceSymlink creates a temporary sibling symlink pointing to dest
+// and renames it over linkPath so failure never leaves linkPath deleted.
+func atomicReplaceSymlink(linkPath, dest string) error {
+	var raw [tempLinkRandomBytes]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Errorf("generate temporary symlink name: %w", err)
+	}
+
+	tmpPath := filepath.Join(filepath.Dir(linkPath), ".ars-link-tmp-"+hex.EncodeToString(raw[:]))
+	if err := os.Symlink(dest, tmpPath); err != nil {
+		return fmt.Errorf("create temporary symlink %s -> %s: %w", tmpPath, dest, err)
+	}
+
+	if err := os.Rename(tmpPath, linkPath); err != nil {
+		_ = os.Remove(tmpPath)
+
+		return fmt.Errorf("replace symlink %s -> %s: %w", linkPath, dest, err)
+	}
+
+	return nil
+}
+
+// applyRefreshGitHygiene rewrites the managed Git ignore block for the project
+// and returns any linked-worktree warning emitted by RefreshGitHygiene.
+func applyRefreshGitHygiene(ctx context.Context, st *runState, fx *pendingFix) (bool, string, string, error) {
+	res, err := project.RefreshGitHygiene(
 		ctx,
 		st.projectRoot,
 		st.manifest.Targets,
 		fx.activeSkills,
 		fx.effectiveMode,
 		false,
-	); err != nil {
-		return false, "", fmt.Errorf("refresh git hygiene: %w", err)
+	)
+	if err != nil {
+		return false, "", "", fmt.Errorf("refresh git hygiene: %w", err)
 	}
 
-	return true, fx.description, nil
+	return true, fx.description, res.WorktreeWarning, nil
 }
 
-// applyRemoveOrphanedStaging acquires the per-staging lock non-blockingly and
-// deletes the directory only when no concurrent process holds the lock.
+// applyRemoveOrphanedStaging acquires the per-staging lock non-blockingly,
+// removes the staging directory and unlinks the lock file while still holding
+// the lock to avoid an unlock-then-unlink race.
 func applyRemoveOrphanedStaging(fx *pendingFix) (bool, string, error) {
 	lk, acquired, err := fsx.TryLock(fx.stagingLock)
 	if err != nil {
@@ -280,19 +326,19 @@ func applyRemoveOrphanedStaging(fx *pendingFix) (bool, string, error) {
 	}
 
 	removeErr := os.RemoveAll(fx.path)
-	unlockErr := lk.Unlock()
 	lockRemoveErr := os.Remove(fx.stagingLock)
+	unlockErr := lk.Unlock()
 
 	if removeErr != nil {
 		return false, "", fmt.Errorf("remove orphaned staging directory %s: %w", fx.path, removeErr)
 	}
 
-	if unlockErr != nil {
-		return false, "", fmt.Errorf("unlock staging lock %s: %w", fx.stagingLock, unlockErr)
-	}
-
 	if lockRemoveErr != nil && !isNotExist(lockRemoveErr) {
 		return false, "", fmt.Errorf("remove staging lock %s: %w", fx.stagingLock, lockRemoveErr)
+	}
+
+	if unlockErr != nil {
+		return false, "", fmt.Errorf("unlock staging lock %s: %w", fx.stagingLock, unlockErr)
 	}
 
 	return true, "removed orphaned staging directory " + fx.path, nil

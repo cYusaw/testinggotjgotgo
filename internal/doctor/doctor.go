@@ -87,6 +87,7 @@ type Result struct {
 	WarningCount int            `json:"warningCount"`
 	InfoCount    int            `json:"infoCount"`
 	VerboseLogs  []string       `json:"-"`
+	Warnings     []string       `json:"-"`
 }
 
 // HasBlockingFindings reports whether the doctor run has any remaining unfixed
@@ -169,18 +170,22 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	var verboseLogs []string
+	var (
+		verboseLogs []string
+		warnings    []string
+	)
 
 	if opts.Fix {
-		logs, err := applyOrPreviewFixes(ctx, st, opts.DryRun)
+		logs, warns, err := applyOrPreviewFixes(ctx, st, opts.DryRun)
 		if err != nil {
 			return Result{}, err
 		}
 
 		verboseLogs = logs
+		warnings = warns
 	}
 
-	return buildResult(opts.DryRun, st.findings, verboseLogs), nil
+	return buildResult(opts.DryRun, st.findings, verboseLogs, warnings), nil
 }
 
 // preflightSymlinkCapability verifies native symlink creation on every active
@@ -315,7 +320,7 @@ func (s *runState) addFinding(f CheckFinding, fix *pendingFix) {
 }
 
 // buildResult sorts findings deterministically and tallies unfixed counts.
-func buildResult(dryRun bool, tracked []trackedFinding, verboseLogs []string) Result {
+func buildResult(dryRun bool, tracked []trackedFinding, verboseLogs, warnings []string) Result {
 	checks := make([]CheckFinding, 0, len(tracked))
 	for _, item := range tracked {
 		checks = append(checks, item.finding)
@@ -333,6 +338,7 @@ func buildResult(dryRun bool, tracked []trackedFinding, verboseLogs []string) Re
 		DryRun:      dryRun,
 		Checks:      checks,
 		VerboseLogs: verboseLogs,
+		Warnings:    warnings,
 	}
 
 	for _, c := range checks {

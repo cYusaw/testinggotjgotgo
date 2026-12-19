@@ -89,7 +89,7 @@ func TestHiddenCompleteCommand_TopicsAndSilentFailure(t *testing.T) {
 		t.Fatalf("SaveManifest: %v", err)
 	}
 
-	backupDir := filepath.Join(homeDir, "backups", "skills", "react-20261219T120000Z")
+	backupDir := filepath.Join(homeDir, "backups", completion.TopicSkills, "react-20261219T120000Z")
 	if err := os.MkdirAll(backupDir, 0o750); err != nil {
 		t.Fatalf("MkdirAll backupDir: %v", err)
 	}
@@ -100,8 +100,8 @@ func TestHiddenCompleteCommand_TopicsAndSilentFailure(t *testing.T) {
 		want string
 	}{
 		{
-			name: "skills",
-			args: []string{testFlagHome, homeDir, cmdHiddenCompleteName, "skills"},
+			name: completion.TopicSkills,
+			args: []string{testFlagHome, homeDir, cmdHiddenCompleteName, completion.TopicSkills},
 			want: "go-style\nreact\n",
 		},
 		{
@@ -127,6 +127,21 @@ func TestHiddenCompleteCommand_TopicsAndSilentFailure(t *testing.T) {
 		{
 			name: "unknown topic silent",
 			args: []string{testFlagHome, homeDir, cmdHiddenCompleteName, "unknown-topic"},
+			want: "",
+		},
+		{
+			name: "invalid flag silent",
+			args: []string{cmdHiddenCompleteName, "--badflag", completion.TopicSkills},
+			want: "",
+		},
+		{
+			name: "empty home flag silent",
+			args: []string{cmdHiddenCompleteName, testFlagHome, "", completion.TopicSkills},
+			want: "",
+		},
+		{
+			name: "help flag silent",
+			args: []string{cmdHiddenCompleteName, "--help"},
 			want: "",
 		},
 	}
@@ -162,7 +177,7 @@ func TestHiddenCompleteCommand_TopicsAndSilentFailure(t *testing.T) {
 	// --json rejected with exit 2.
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{testFlagHome, homeDir, cmdHiddenCompleteName, "skills", testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code := Run(t.Context(), []string{testFlagHome, homeDir, cmdHiddenCompleteName, completion.TopicSkills, testJSONArg}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitUsage {
 		t.Errorf("__complete --json exit = %d, want %d", code, ExitUsage)
 	}

@@ -207,6 +207,10 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 
 	defs := append(GlobalFlagDefs(), spec.flags...)
 
+	if spec.hidden {
+		return dispatchHiddenCommand(ctx, env, spec, rest, defs)
+	}
+
 	parsed, err := ParseFlags(rest, defs)
 	if err != nil {
 		return handleCommandError(ctx, env, err, hasJSONFlag(rest, defs))
@@ -232,6 +236,35 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 
 		return ExitOK
 	}
+
+	if err := spec.run(ctx, env, parsed); err != nil {
+		return handleCommandError(ctx, env, err, global.JSON)
+	}
+
+	return ExitOK
+}
+
+// dispatchHiddenCommand executes a hidden internal command (such as __complete)
+// while upholding its silent-failure contract on invalid flags or --help, while
+// still rejecting --json with ExitUsage.
+func dispatchHiddenCommand(ctx context.Context, env *runEnv, spec commandSpec, rest []string, defs []FlagDef) int {
+	if hasJSONFlag(rest, defs) {
+		return handleCommandError(ctx, env, &UsageError{
+			Message: fmt.Sprintf("command %q does not support --json", spec.name),
+		}, true)
+	}
+
+	parsed, err := ParseFlags(rest, defs)
+	if err != nil {
+		return ExitOK
+	}
+
+	global, err := ResolveGlobalOptions(parsed)
+	if err != nil || global.Help {
+		return ExitOK
+	}
+
+	env.global = global
 
 	if err := spec.run(ctx, env, parsed); err != nil {
 		return handleCommandError(ctx, env, err, global.JSON)

@@ -295,39 +295,98 @@ func runFindInteractiveAdd(
 		return err
 	}
 
+	worstCode := ExitOK
+
 	for _, sel := range selections {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
 		chosen := res.Results[sel.Index]
-		addOpts := library.AddOptions{
-			HomeDir:     homeDir,
-			RawSource:   chosen.URL,
-			Cwd:         workDir,
-			ProjectRoot: projectRoot,
-			Enable:      enable,
-			Yes:         env.global.Yes,
-			DryRun:      env.global.DryRun,
-			ReviewRemote: func(review library.RemoteReviewSummary) error {
-				return promptRemoteReview(env, review)
-			},
+
+		itemCode, aborted := addSelectedSkill(ctx, env, homeDir, workDir, projectRoot, chosen.URL, enable)
+		if aborted {
+			return &AbortError{}
 		}
 
-		syntheticParsed := &ParsedFlags{
-			Positionals: []string{chosen.URL},
-			Bools:       map[string]bool{flagEnable: enable},
-		}
+		worstCode = mergeFindAddExitCode(worstCode, itemCode)
+	}
 
-		addRes, addErr := library.Add(ctx, addOpts)
-		if addErr != nil {
-			if hasPartialAddResult(addRes) {
-				return handlePartialAddError(env, syntheticParsed, homeDir, addRes, addErr)
-			}
-
-			return handleAddError(env, syntheticParsed, addErr)
-		}
-
-		if writeErr := writeAddOutput(env, homeDir, addRes); writeErr != nil {
-			return writeErr
-		}
+	if worstCode != ExitOK {
+		return &reportedExitError{code: worstCode}
 	}
 
 	return nil
+}
+
+// addSelectedSkill installs a single skill chosen from the find picker via
+// library.Add, reporting per-item errors immediately so remaining selections
+// can still proceed unless the user explicitly aborts.
+func addSelectedSkill(
+	ctx context.Context,
+	env *runEnv,
+	homeDir, workDir, projectRoot, sourceURL string,
+	enable bool,
+) (int, bool) {
+	addOpts := library.AddOptions{
+		HomeDir:     homeDir,
+		RawSource:   sourceURL,
+		Cwd:         workDir,
+		ProjectRoot: projectRoot,
+		Enable:      enable,
+		Yes:         env.global.Yes,
+		DryRun:      env.global.DryRun,
+		ReviewRemote: func(review library.RemoteReviewSummary) error {
+			return promptRemoteReview(env, review)
+		},
+	}
+
+	syntheticParsed := &ParsedFlags{
+		Positionals: []string{sourceURL},
+		Bools:       map[string]bool{flagEnable: enable},
+	}
+
+	addRes, addErr := library.Add(ctx, addOpts)
+	if addErr != nil {
+		if _, ok := errors.AsType[*AbortError](addErr); ok {
+			return ExitFindings, true
+		}
+
+		var mapped error
+		if hasPartialAddResult(addRes) {
+			mapped = handlePartialAddError(env, syntheticParsed, homeDir, addRes, addErr)
+		} else {
+			mapped = handleAddError(env, syntheticParsed, addErr)
+		}
+
+		return handleCommandError(ctx, env, mapped, false), false
+	}
+
+	if writeErr := writeAddOutput(env, homeDir, addRes); writeErr != nil {
+		return handleCommandError(ctx, env, writeErr, false), false
+	}
+
+	return ExitOK, false
+}
+
+// mergeFindAddExitCode retains the highest-severity non-zero exit code across
+// multiple selected installs (ExitRuntime > ExitUsage > ExitFindings > ExitOK).
+func mergeFindAddExitCode(current, next int) int {
+	if next == ExitOK {
+		return current
+	}
+
+	if current == ExitOK {
+		return next
+	}
+
+	if current == ExitRuntime || next == ExitRuntime {
+		return ExitRuntime
+	}
+
+	if current == ExitUsage || next == ExitUsage {
+		return ExitUsage
+	}
+
+	return next
 }

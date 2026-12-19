@@ -382,3 +382,67 @@ func TestInitWithAdoptValidationAndDryRunBatchConflicts(t *testing.T) {
 		}
 	})
 }
+
+func TestInitWithAdoptDryRunThreeTargetRenameAndReplaceDedup(t *testing.T) {
+	t.Parallel()
+
+	targets := []string{schema.DefaultTarget, ".claude/skills", testCodexTarget}
+
+	cases := []struct {
+		name       string
+		mode       library.ConflictMode
+		wantStatus library.ImportStatus
+		wantSkill  string
+	}{
+		{
+			name:       "rename deduplicates identical alternate copies",
+			mode:       library.ConflictRename,
+			wantStatus: library.ImportStatusRenamed,
+			wantSkill:  "tri-skill-2",
+		},
+		{
+			name:       "replace deduplicates identical alternate copies",
+			mode:       library.ConflictReplace,
+			wantStatus: library.ImportStatusReplaced,
+			wantSkill:  "tri-skill",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			homeDir := t.TempDir()
+			projDir := t.TempDir()
+			writeSkill(t, filepath.Join(projDir, targets[0], "tri-skill"), "tri-skill", "Version A")
+			writeSkill(t, filepath.Join(projDir, targets[1], "tri-skill"), "tri-skill", "Version B")
+			writeSkill(t, filepath.Join(projDir, targets[2], "tri-skill"), "tri-skill", "Version B")
+
+			res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+				HomeDir:    homeDir,
+				WorkDir:    projDir,
+				DirFlag:    projDir,
+				Targets:    targets,
+				Adopt:      true,
+				DryRun:     true,
+				OnConflict: tc.mode,
+				Yes:        true,
+			})
+			if err != nil {
+				t.Fatalf("dry-run %s failed: %v", tc.mode, err)
+			}
+
+			if len(res.ImportResults) != 3 {
+				t.Fatalf("expected 3 import results, got %+v", res.ImportResults)
+			}
+
+			if res.ImportResults[1].Status != tc.wantStatus || res.ImportResults[1].Skill != tc.wantSkill {
+				t.Fatalf("expected second copy %s/%s, got %+v", tc.wantStatus, tc.wantSkill, res.ImportResults[1])
+			}
+
+			if res.ImportResults[2].Status != library.ImportStatusDeduplicated || res.ImportResults[2].Skill != tc.wantSkill {
+				t.Fatalf("expected third copy deduplicated to %s, got %+v", tc.wantSkill, res.ImportResults[2])
+			}
+		})
+	}
+}

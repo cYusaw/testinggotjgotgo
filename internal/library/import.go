@@ -1035,7 +1035,16 @@ func resolveImportConflictItem(
 			item.originalName = item.candidate.DirName
 		}
 
+		prevHash := liveByName[item.finalName]
+		if prevHash != "" && liveByHash[prevHash] == item.finalName {
+			delete(liveByHash, prevHash)
+		}
+
 		liveByName[item.finalName] = item.contentHash
+
+		if _, exists := liveByHash[item.contentHash]; !exists {
+			liveByHash[item.contentHash] = item.finalName
+		}
 
 		return item, nil
 

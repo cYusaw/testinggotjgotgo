@@ -1288,7 +1288,12 @@ func appendDryRunFetchedLinks(
 	wantDest := filepath.Join(canonStoreDir, skillName)
 
 	for _, target := range t.manifest.Targets {
-		linkPath := filepath.Join(t.root, target, skillName)
+		normTarget, targetDir, err := project.ResolveContainedTargetDir(t.root, target)
+		if err != nil {
+			return err
+		}
+
+		linkPath := filepath.Join(targetDir, skillName)
 
 		kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
 		if err != nil {
@@ -1299,8 +1304,8 @@ func appendDryRunFetchedLinks(
 		case fsx.EntryMissing:
 			pr.Actions = append(pr.Actions, SyncAction{
 				Kind:    "link",
-				Target:  target + "/" + skillName,
-				Detail:  fmt.Sprintf("link %s into %s", skillName, target),
+				Target:  normTarget + "/" + skillName,
+				Detail:  fmt.Sprintf("link %s into %s", skillName, normTarget),
 				Project: projTag,
 			})
 		case fsx.EntryManaged, fsx.EntryManagedDangling:
@@ -1310,26 +1315,26 @@ func appendDryRunFetchedLinks(
 
 			pr.Actions = append(pr.Actions, SyncAction{
 				Kind:    "repair-link",
-				Target:  target + "/" + skillName,
-				Detail:  fmt.Sprintf("repair managed symlink for %s in %s", skillName, target),
+				Target:  normTarget + "/" + skillName,
+				Detail:  fmt.Sprintf("repair managed symlink for %s in %s", skillName, normTarget),
 				Project: projTag,
 			})
 		case fsx.EntryManagedWrongDest:
 			pr.Actions = append(pr.Actions, SyncAction{
 				Kind:    "repair-link",
-				Target:  target + "/" + skillName,
-				Detail:  fmt.Sprintf("repair managed symlink for %s in %s", skillName, target),
+				Target:  normTarget + "/" + skillName,
+				Detail:  fmt.Sprintf("repair managed symlink for %s in %s", skillName, normTarget),
 				Project: projTag,
 			})
 		case fsx.EntryUnmanagedDir, fsx.EntryUnmanagedFile, fsx.EntryUnmanagedSymlink:
 			pr.Conflicts = append(pr.Conflicts, project.SymlinkConflict{
-				Target:    target,
+				Target:    normTarget,
 				Skill:     skillName,
 				LinkPath:  linkPath,
 				EntryKind: kind,
 				Hint: fmt.Sprintf(
 					"Run 'ars import %s/%s --move --on-conflict replace' to adopt it, or rename/remove it manually",
-					target,
+					normTarget,
 					skillName,
 				),
 			})

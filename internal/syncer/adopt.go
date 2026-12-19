@@ -17,6 +17,7 @@ import (
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/gitx"
 	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -502,11 +503,19 @@ func handleDryRunIntraBatchConflict(
 	return false
 }
 
-// nextDryRunRename picks the first free <base>-N suffix not in reserved.
+// nextDryRunRename picks the first free valid <base>-N suffix not in reserved,
+// truncating base as needed to stay within the 64-character store-name limit.
 func nextDryRunRename(base string, reserved map[string]struct{}) string {
 	for n := 2; ; n++ {
-		cand := fmt.Sprintf("%s-%d", base, n)
-		if _, taken := reserved[cand]; !taken {
+		suffix := fmt.Sprintf("-%d", n)
+		prefix := base
+
+		if len(prefix)+len(suffix) > naming.MaxIdentifierLength {
+			prefix = strings.TrimRight(prefix[:naming.MaxIdentifierLength-len(suffix)], "-")
+		}
+
+		cand := prefix + suffix
+		if _, taken := reserved[cand]; !taken && naming.ValidateSkillName(cand) == nil {
 			return cand
 		}
 	}

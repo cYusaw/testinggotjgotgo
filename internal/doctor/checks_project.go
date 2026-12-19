@@ -268,7 +268,6 @@ func checkMissingTargetSymlinks(
 			path:        linkPath,
 			dest:        wantDest,
 			target:      normTarget,
-			targetDir:   targetDir,
 			description: fmt.Sprintf("create target symlink %s -> %s", linkPath, wantDest),
 		})
 	}

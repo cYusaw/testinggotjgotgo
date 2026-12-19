@@ -38,7 +38,6 @@ type pendingFix struct {
 	path          string
 	dest          string
 	target        string
-	targetDir     string
 	stagingLock   string
 	projectKey    string
 	effectiveMode string

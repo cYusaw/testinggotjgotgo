@@ -268,3 +268,152 @@ type Action struct {
 	Detail string
 	Diff   string
 }
+
+// NoSkillsFoundError reports that no directories containing SKILL.md were
+// discovered in the requested source.
+type NoSkillsFoundError struct {
+	Source string
+}
+
+// Error implements the error interface.
+func (e *NoSkillsFoundError) Error() string {
+	return fmt.Sprintf("no skills containing SKILL.md found in %q", e.Source)
+}
+
+// SkillSelectorError reports a --skill (or skills.sh) selector that matched
+// either zero or multiple discovered skills.
+type SkillSelectorError struct {
+	Selector  string
+	Matches   []string
+	Available []string
+}
+
+// Error implements the error interface.
+func (e *SkillSelectorError) Error() string {
+	if len(e.Matches) > 1 {
+		return fmt.Sprintf(
+			"skill selector %q matched multiple skills: %s",
+			e.Selector,
+			strings.Join(e.Matches, ", "),
+		)
+	}
+
+	if len(e.Available) > 0 {
+		return fmt.Sprintf(
+			"skill selector %q did not match any discovered skill (available: %s)",
+			e.Selector,
+			strings.Join(e.Available, ", "),
+		)
+	}
+
+	return fmt.Sprintf("skill selector %q did not match any discovered skill", e.Selector)
+}
+
+// SelectorRequiredError reports that multiple skills were discovered in a
+// non-interactive session without --skill or --all.
+type SelectorRequiredError struct {
+	Candidates []string
+}
+
+// Error implements the error interface.
+func (e *SelectorRequiredError) Error() string {
+	return fmt.Sprintf(
+		"multiple skills found (%s); specify --skill <name> or --all",
+		strings.Join(e.Candidates, ", "),
+	)
+}
+
+// SelectorFlagConflictError reports combining mutually exclusive --skill and
+// --all flags.
+type SelectorFlagConflictError struct{}
+
+// Error implements the error interface.
+func (e *SelectorFlagConflictError) Error() string {
+	return "--skill and --all cannot be used together"
+}
+
+// NameOverrideMultipleError reports passing --name when more than one skill is
+// selected for installation.
+type NameOverrideMultipleError struct {
+	Count int
+}
+
+// Error implements the error interface.
+func (e *NameOverrideMultipleError) Error() string {
+	return fmt.Sprintf("--name can only be used when installing a single skill (got %d)", e.Count)
+}
+
+// DuplicateStoreNameError reports that two or more selected skills normalize
+// to the same store name.
+type DuplicateStoreNameError struct {
+	StoreName string
+	RelPaths  []string
+}
+
+// Error implements the error interface.
+func (e *DuplicateStoreNameError) Error() string {
+	return fmt.Sprintf(
+		"multiple selected skills normalize to store name %q (%s)",
+		e.StoreName,
+		strings.Join(e.RelPaths, ", "),
+	)
+}
+
+// AddCollisionError reports a store collision during Add (either same-source
+// with changed content without --force, or different-source which is always
+// refused even with --force).
+type AddCollisionError struct {
+	Skill         string
+	SameSource    bool
+	ExistingKind  schema.SkillKind
+	ChangeSummary string
+	Hint          string
+}
+
+// Error implements the error interface.
+func (e *AddCollisionError) Error() string {
+	if e.SameSource {
+		if e.ChangeSummary != "" {
+			return fmt.Sprintf("skill %q already exists with different content (%s)", e.Skill, e.ChangeSummary)
+		}
+
+		return fmt.Sprintf("skill %q already exists from the same source with different content", e.Skill)
+	}
+
+	if e.ExistingKind != "" {
+		return fmt.Sprintf("skill %q already exists from a different source (kind: %s)", e.Skill, e.ExistingKind)
+	}
+
+	return fmt.Sprintf("skill %q already exists from a different source", e.Skill)
+}
+
+// RemoteReviewRequiredError reports that installing a remote source in
+// non-interactive mode requires --yes.
+type RemoteReviewRequiredError struct {
+	Hint string
+}
+
+// Error implements the error interface.
+func (e *RemoteReviewRequiredError) Error() string {
+	return "non-interactive terminal: remote install requires --yes"
+}
+
+// AllUnknownRemoveError reports that every skill requested for removal was
+// absent from the library store and zero skills were removed.
+type AllUnknownRemoveError struct {
+	Unknown []UnknownRemoveItem
+}
+
+// Error implements the error interface.
+func (e *AllUnknownRemoveError) Error() string {
+	if len(e.Unknown) == 1 {
+		return fmt.Sprintf("skill %q not found in library store", e.Unknown[0].Name)
+	}
+
+	names := make([]string, 0, len(e.Unknown))
+	for _, u := range e.Unknown {
+		names = append(names, u.Name)
+	}
+
+	return "skills not found in library store: " + strings.Join(names, ", ")
+}

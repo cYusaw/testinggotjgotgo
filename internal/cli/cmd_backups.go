@@ -370,9 +370,6 @@ func runBackups(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 }
 
-// parseBackupsSubcommand resolves the subcommand for "ars backups", treating
-// bare "ars backups" and valid single-skill "ars backups <skill>" (without
-// prune-only flags) as "list".
 // hasPruneOnlyFlags reports whether any prune-only flag (--keep, --all,
 // --force) was explicitly provided on the command line (regardless of value).
 func hasPruneOnlyFlags(parsed *ParsedFlags) bool {
@@ -383,6 +380,9 @@ func hasPruneOnlyFlags(parsed *ParsedFlags) bool {
 	return keepSet || allSet || forceSet
 }
 
+// parseBackupsSubcommand resolves the subcommand for "ars backups", treating
+// bare "ars backups" and valid single-skill "ars backups <skill>" (without
+// prune-only flags) as "list".
 func parseBackupsSubcommand(positionals []string, parsed *ParsedFlags) (string, []string) {
 	if len(positionals) == 0 {
 		return backupsSubList, nil

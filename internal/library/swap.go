@@ -123,12 +123,12 @@ func SwapStoreEntry(req SwapRequest, lf *schema.LockFile) (SwapResult, error) {
 // prepareSwap validates swap preconditions, ensures the store directory exists,
 // and checks symlink capability before vacating an existing store entry.
 func prepareSwap(req SwapRequest, lf *schema.LockFile) error {
-	if err := naming.ValidateSkillName(req.Skill); err != nil {
-		return &InvalidSkillNameError{Name: req.Skill, Err: err}
-	}
-
 	if lf == nil {
 		return errors.New("lockfile must not be nil")
+	}
+
+	if err := validateSwapRequest(req); err != nil {
+		return err
 	}
 
 	if lf.Skills == nil {
@@ -137,6 +137,22 @@ func prepareSwap(req SwapRequest, lf *schema.LockFile) error {
 
 	if err := ensureSubdirNoSymlinks(req.HomeDir, storeDirName); err != nil {
 		return err
+	}
+
+	if req.TargetKind == schema.KindLinked {
+		if err := fsx.CheckSymlinkCapability(StoreDir(req.HomeDir)); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// validateSwapRequest performs pure non-I/O validation of SwapRequest fields
+// before any filesystem directories are created.
+func validateSwapRequest(req SwapRequest) error {
+	if err := naming.ValidateSkillName(req.Skill); err != nil {
+		return &InvalidSkillNameError{Name: req.Skill, Err: err}
 	}
 
 	if !schema.IsValidSkillKind(req.NewEntry.Kind) {
@@ -152,10 +168,14 @@ func prepareSwap(req SwapRequest, lf *schema.LockFile) error {
 			return fmt.Errorf("linked target path %q for %q must be an absolute path", req.LinkTarget, req.Skill)
 		}
 
-		if err := fsx.CheckSymlinkCapability(StoreDir(req.HomeDir)); err != nil {
-			return err
+		if req.LinkTarget != req.NewEntry.Path {
+			return fmt.Errorf("linked target path %q does not match lock entry path %q for %q", req.LinkTarget, req.NewEntry.Path, req.Skill)
 		}
-	} else if req.StagedDir == "" {
+
+		return nil
+	}
+
+	if req.StagedDir == "" {
 		return fmt.Errorf("staged directory for %q must not be empty", req.Skill)
 	}
 
@@ -290,24 +310,24 @@ func resolveBackupLockEntry(req SwapRequest, storePath string, state vacatedStor
 	ts := now.UTC().Format(time.RFC3339)
 
 	if state.wasSymlink {
-		var entry schema.LockEntry
-		if req.ExistingEntry != nil {
-			entry = *req.ExistingEntry
+		if req.ExistingEntry != nil && req.ExistingEntry.Kind == schema.KindLinked {
+			entry := *req.ExistingEntry
+			entry.Path = state.oldLinkTarget
+			entry.InstalledAt = cmp.Or(entry.InstalledAt, ts)
+
+			return entry, nil
 		}
 
-		entry.Kind = schema.KindLinked
-		entry.Path = state.oldLinkTarget
-		entry.InstalledAt = cmp.Or(entry.InstalledAt, ts)
-		entry.Source = ""
-		entry.Subpath = ""
-		entry.Ref = ""
-		entry.Pinned = false
-		entry.Commit = ""
-		entry.SourcePath = ""
-		entry.ContentHash = ""
-		entry.UpdatedAt = ""
+		installedAt := ts
+		if req.ExistingEntry != nil {
+			installedAt = cmp.Or(req.ExistingEntry.InstalledAt, ts)
+		}
 
-		return entry, nil
+		return schema.LockEntry{
+			Kind:        schema.KindLinked,
+			Path:        state.oldLinkTarget,
+			InstalledAt: installedAt,
+		}, nil
 	}
 
 	hasValidCopyEntry := req.ExistingEntry != nil &&

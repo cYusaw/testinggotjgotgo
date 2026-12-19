@@ -537,6 +537,10 @@ func validateBackupSelector(skill, selector string) error {
 // loadBackupRecord reads lock-entry.json and computes file count and disk size
 // for a single backup directory.
 func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) {
+	if err := verifyBackupDirContained(dirPath, "backup directory"); err != nil {
+		return BackupRecord{}, err
+	}
+
 	entryPath := filepath.Join(dirPath, lockEntryName)
 
 	metaInfo, statErr := os.Lstat(entryPath)
@@ -640,15 +644,15 @@ func measureDir(dir string) (int, int64, error) {
 // numericSuffix) descending, breaking ties by skill name and directory name.
 func sortBackupRecords(records []BackupRecord) {
 	slices.SortFunc(records, func(a, b BackupRecord) int {
-		ta, suffA := backupSortKey(a)
-		tb, suffB := backupSortKey(b)
+		ta, dirA, suffA := backupSortKey(a)
+		tb, dirB, suffB := backupSortKey(b)
 
-		if !ta.Equal(tb) {
-			if ta.After(tb) {
-				return -1
-			}
+		if c := compareTimesDesc(ta, tb); c != 0 {
+			return c
+		}
 
-			return 1
+		if c := compareTimesDesc(dirA, dirB); c != 0 {
+			return c
 		}
 
 		if suffA != suffB {
@@ -663,14 +667,28 @@ func sortBackupRecords(records []BackupRecord) {
 	})
 }
 
-// backupSortKey extracts the RFC3339 backedUpAt timestamp (falling back to the
-// directory timestamp) and numeric collision suffix for newest-first sorting.
-func backupSortKey(rec BackupRecord) (time.Time, int) {
-	dirTime, suffix, _ := naming.ParseBackupTimestamp(rec.Timestamp)
-
-	if parsed, err := time.Parse(time.RFC3339, rec.BackedUpAt); err == nil {
-		return parsed.UTC(), suffix
+// compareTimesDesc orders newer instants first.
+func compareTimesDesc(a, b time.Time) int {
+	if a.Equal(b) {
+		return 0
 	}
 
-	return dirTime.UTC(), suffix
+	if a.After(b) {
+		return -1
+	}
+
+	return 1
+}
+
+// backupSortKey extracts the RFC3339 backedUpAt timestamp (falling back to the
+// directory timestamp), the directory timestamp, and numeric collision suffix.
+func backupSortKey(rec BackupRecord) (time.Time, time.Time, int) {
+	dirTime, suffix, _ := naming.ParseBackupTimestamp(rec.Timestamp)
+	dirUTC := dirTime.UTC()
+
+	if parsed, err := time.Parse(time.RFC3339, rec.BackedUpAt); err == nil {
+		return parsed.UTC(), dirUTC, suffix
+	}
+
+	return dirUTC, dirUTC, suffix
 }

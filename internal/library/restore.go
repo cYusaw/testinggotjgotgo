@@ -303,8 +303,6 @@ func buildRestoreDryRun(
 	}, nil
 }
 
-// executeRestore performs the stage-then-lock restoration, pre-restore backup,
-// two-step swap, lock commit, affected project count, and post-restore lint.
 // stagedRestore holds the pre-lock staged content directory and its verified
 // hash so post-lock commit can detect concurrent backup mutation.
 type stagedRestore struct {
@@ -313,6 +311,8 @@ type stagedRestore struct {
 	cleanup     func()
 }
 
+// executeRestore performs the stage-then-lock restoration, pre-restore backup,
+// two-step swap, lock commit, affected project count, and post-restore lint.
 func executeRestore(
 	ctx context.Context,
 	opts RestoreOptions,
@@ -550,7 +550,11 @@ func verifyBackupMetaUnderLock(selected BackupRecord) error {
 		return fmt.Errorf("reload backup metadata %q: %w", entryPath, err)
 	}
 
-	if be.Skill != selected.Skill || !be.Entry.Equal(selected.Entry) {
+	metaChanged := be.Skill != selected.Skill ||
+		be.Reason != selected.Reason ||
+		be.BackedUpAt != selected.BackedUpAt ||
+		!be.Entry.Equal(selected.Entry)
+	if metaChanged {
 		return &LockDriftError{
 			Skill:  selected.Skill,
 			Detail: fmt.Sprintf("backup %s metadata changed while waiting for lock", selected.Timestamp),

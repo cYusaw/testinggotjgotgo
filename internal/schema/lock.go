@@ -109,9 +109,20 @@ func (e LockEntry) Equal(other LockEntry) bool {
 		e.InstalledAt == other.InstalledAt &&
 		e.UpdatedAt == other.UpdatedAt
 
-	return fieldsMatch && maps.EqualFunc(e.extra, other.extra, func(a, b jsontext.Value) bool {
-		return bytes.Equal(a, b)
-	})
+	return fieldsMatch && maps.EqualFunc(e.extra, other.extra, jsonValuesEqual)
+}
+
+// jsonValuesEqual compares two raw JSON values after canonicalizing whitespace
+// and object key ordering, falling back to raw byte equality if invalid JSON.
+func jsonValuesEqual(a, b jsontext.Value) bool {
+	ca := a.Clone()
+	cb := b.Clone()
+
+	if ca.Canonicalize() == nil && cb.Canonicalize() == nil {
+		return bytes.Equal(ca, cb)
+	}
+
+	return bytes.Equal(a, b)
 }
 
 // LockFile represents ~/.ars/lock.json.

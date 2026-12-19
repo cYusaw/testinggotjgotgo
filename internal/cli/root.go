@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -34,6 +33,7 @@ const cmdVersionName = "version"
 type commandSpec struct {
 	name    string
 	aliases []string
+	hidden  bool
 	summary string
 	usage   string
 	flags   []FlagDef
@@ -141,30 +141,33 @@ func resolveTTY(stream any, override *bool) bool {
 // defaultRegistry builds the built-in top-level command table.
 func defaultRegistry() map[string]commandSpec {
 	return map[string]commandSpec{
-		"add":      addCommandSpec(),
-		"backups":  backupsCommandSpec(),
-		"budget":   budgetCommandSpec(),
-		"config":   configCommandSpec(),
-		"disable":  disableCommandSpec(),
-		"doctor":   doctorCommandSpec(),
-		"edit":     editCommandSpec(),
-		"enable":   enableCommandSpec(),
-		"import":   importCommandSpec(),
-		"init":     initCommandSpec(),
-		"link":     linkCommandSpec(),
-		"lint":     lintCommandSpec(),
-		"list":     listCommandSpec(),
-		"new":      newCommandSpec(),
-		"path":     pathCommandSpec(),
-		"profile":  profileCommandSpec(),
-		"projects": projectsCommandSpec(),
-		"remove":   removeCommandSpec(),
-		"restore":  restoreCommandSpec(),
-		"show":     showCommandSpec(),
-		"status":   statusCommandSpec(),
-		"sync":     syncCommandSpec(),
-		"targets":  targetsCommandSpec(),
-		"update":   updateCommandSpec(),
+		"__complete": hiddenCompleteCommandSpec(),
+		"add":        addCommandSpec(),
+		"backups":    backupsCommandSpec(),
+		"budget":     budgetCommandSpec(),
+		"completion": completionCommandSpec(),
+		"config":     configCommandSpec(),
+		"disable":    disableCommandSpec(),
+		"doctor":     doctorCommandSpec(),
+		"edit":       editCommandSpec(),
+		"enable":     enableCommandSpec(),
+		"find":       findCommandSpec(),
+		"import":     importCommandSpec(),
+		"init":       initCommandSpec(),
+		"link":       linkCommandSpec(),
+		"lint":       lintCommandSpec(),
+		"list":       listCommandSpec(),
+		"new":        newCommandSpec(),
+		"path":       pathCommandSpec(),
+		"profile":    profileCommandSpec(),
+		"projects":   projectsCommandSpec(),
+		"remove":     removeCommandSpec(),
+		"restore":    restoreCommandSpec(),
+		"show":       showCommandSpec(),
+		"status":     statusCommandSpec(),
+		"sync":       syncCommandSpec(),
+		"targets":    targetsCommandSpec(),
+		"update":     updateCommandSpec(),
 		cmdHelpName: {
 			name:    cmdHelpName,
 			summary: "Show help for ars or a specific command",
@@ -498,7 +501,7 @@ func runHelp(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 	target := parsed.Positionals[0]
 
 	spec, ok := lookupCommand(env.registry, target)
-	if !ok {
+	if !ok || spec.hidden {
 		return &UsageError{
 			Message:     fmt.Sprintf("unknown command %q", target),
 			Suggestions: naming.Suggest(target, registeredCommandNames(env.registry), 3),
@@ -532,9 +535,20 @@ func writeVersionOutput(env *runEnv) error {
 	return nil
 }
 
-// registeredCommandNames returns the sorted list of top-level command names.
+// registeredCommandNames returns the sorted list of visible top-level command names.
 func registeredCommandNames(registry map[string]commandSpec) []string {
-	return slices.Sorted(maps.Keys(registry))
+	names := make([]string, 0, len(registry))
+	for name, spec := range registry {
+		if spec.hidden {
+			continue
+		}
+
+		names = append(names, name)
+	}
+
+	slices.Sort(names)
+
+	return names
 }
 
 // printRootUsage writes the top-level usage banner and sorted command summary.

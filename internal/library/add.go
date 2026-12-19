@@ -484,7 +484,13 @@ func buildAddPlans(
 		return nil, &NameOverrideMultipleError{Count: len(selected)}
 	}
 
-	plans := make([]plannedAddItem, 0, len(selected))
+	type namedCandidate struct {
+		cand         DiscoveredSkill
+		storeName    string
+		originalName string
+	}
+
+	named := make([]namedCandidate, 0, len(selected))
 	seenNames := make(map[string][]string, len(selected))
 
 	for _, sel := range selected {
@@ -495,25 +501,11 @@ func buildAddPlans(
 
 		relLabel := cmp.Or(sel.Candidate.RelSubpath, sel.Candidate.DirName)
 		seenNames[storeName] = append(seenNames[storeName], relLabel)
-
-		if err := fsx.ValidateSkillTree(sel.Candidate.AbsDir); err != nil {
-			return nil, fmt.Errorf("unsafe skill %q: %w", storeName, err)
-		}
-
-		contentHash := sel.Candidate.ContentHash
-		if contentHash == "" {
-			contentHash, err = fsx.HashSkillDir(sel.Candidate.AbsDir)
-			if err != nil {
-				return nil, fmt.Errorf("hash skill %q: %w", storeName, err)
-			}
-		}
-
-		plan, err := classifyAddPlan(opts, src, sourceInfo, sel.Candidate, storeName, originalName, contentHash, lf)
-		if err != nil {
-			return nil, err
-		}
-
-		plans = append(plans, plan)
+		named = append(named, namedCandidate{
+			cand:         sel.Candidate,
+			storeName:    storeName,
+			originalName: originalName,
+		})
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(seenNames)) {
@@ -523,6 +515,31 @@ func buildAddPlans(
 				RelPaths:  seenNames[name],
 			}
 		}
+	}
+
+	plans := make([]plannedAddItem, 0, len(named))
+
+	for _, item := range named {
+		if err := fsx.ValidateSkillTree(item.cand.AbsDir); err != nil {
+			return nil, fmt.Errorf("unsafe skill %q: %w", item.storeName, err)
+		}
+
+		contentHash := item.cand.ContentHash
+		if contentHash == "" {
+			var err error
+
+			contentHash, err = fsx.HashSkillDir(item.cand.AbsDir)
+			if err != nil {
+				return nil, fmt.Errorf("hash skill %q: %w", item.storeName, err)
+			}
+		}
+
+		plan, err := classifyAddPlan(opts, src, sourceInfo, item.cand, item.storeName, item.originalName, contentHash, lf)
+		if err != nil {
+			return nil, err
+		}
+
+		plans = append(plans, plan)
 	}
 
 	return plans, nil
@@ -650,10 +667,12 @@ func sameSourceCollisionHint(opts AddOptions, src resolvedAddSource, storeName s
 		return fmt.Sprintf("run 'ars update %s' or re-run with '--force'", storeName)
 	}
 
+	quoted := ShellQuoteArg(opts.RawSource)
+
 	return fmt.Sprintf(
 		"re-run 'ars add %s --force' or run 'ars import %s --on-conflict replace'",
-		opts.RawSource,
-		opts.RawSource,
+		quoted,
+		quoted,
 	)
 }
 
@@ -666,7 +685,7 @@ func runRemoteReviewIfNeeded(opts AddOptions, src resolvedAddSource, plans []pla
 
 	reviewed := make([]ReviewedSkill, 0, len(plans))
 	for _, p := range plans {
-		if p.status == addStatusNoop {
+		if p.status == addStatusNoop || p.status == addStatusRefUpdated {
 			continue
 		}
 
@@ -779,15 +798,38 @@ func executeAdd(
 	skillNames := make([]string, 0, len(plans))
 	skillKinds := make(map[string]schema.SkillKind, len(plans))
 
+	affectedBySkill := make(map[string][]string, len(plans))
+
+	for _, p := range plans {
+		if !p.overwrite {
+			continue
+		}
+
+		affected, affErr := affectedProjectsStrict(opts.HomeDir, p.storeName, cfg)
+		if affErr != nil {
+			return AddResult{}, affErr
+		}
+
+		affectedBySkill[p.storeName] = affected
+	}
+
 	for _, p := range plans {
 		kind := lockKindForSource(src.parsed.Kind)
 
 		skillNames = append(skillNames, p.storeName)
 		skillKinds[p.storeName] = kind
 
-		itemRes, itemActions, itemWarnings, commitErr := commitAddPlan(opts.HomeDir, src, p, kind, now, cfg, lf)
+		itemRes, itemActions, itemWarnings, commitErr := commitAddPlan(
+			opts.HomeDir,
+			src,
+			p,
+			kind,
+			now,
+			affectedBySkill[p.storeName],
+			lf,
+		)
 		if commitErr != nil {
-			return AddResult{}, commitErr
+			return res, commitErr
 		}
 
 		res.Skills = append(res.Skills, itemRes)
@@ -866,7 +908,7 @@ func commitAddPlan(
 	p plannedAddItem,
 	kind schema.SkillKind,
 	now time.Time,
-	cfg *schema.Config,
+	affected []string,
 	lf *schema.LockFile,
 ) (AddSkillResult, []Action, []string, error) {
 	ts := now.UTC().Format(time.RFC3339)
@@ -881,6 +923,7 @@ func commitAddPlan(
 		entry := p.preSnap.LockEntry
 		entry.Ref = src.resolvedRef
 		entry.Pinned = true
+		entry.Commit = cmp.Or(src.resolvedCommit, entry.Commit)
 		entry.UpdatedAt = ts
 		lf.Skills[p.storeName] = entry
 
@@ -893,17 +936,6 @@ func commitAddPlan(
 		itemRes := buildAddSkillResult(homeDir, src, p, kind, "", []string{})
 
 		return itemRes, buildAddItemActions(homeDir, p, "", false), nil, nil
-	}
-
-	affected := []string{}
-
-	if p.overwrite {
-		var err error
-
-		affected, err = affectedProjectsStrict(homeDir, p.storeName, cfg)
-		if err != nil {
-			return AddSkillResult{}, nil, nil, err
-		}
 	}
 
 	newEntry := buildAddLockEntry(src, p, kind, ts)
@@ -1193,6 +1225,20 @@ func buildAddItemActions(homeDir string, p plannedAddItem, backupTS string, dryR
 
 		return actions
 	}
+}
+
+// ShellQuoteArg POSIX-single-quotes s when it contains whitespace or shell
+// metacharacters, leaving simple CLI tokens unquoted.
+func ShellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+
+	if !strings.ContainsAny(s, " \t\n\r\"'\\$`&|;<>()*?[]{}!#~") {
+		return s
+	}
+
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 // lockKindForSource maps gitx.SourceKind to schema.SkillKind.

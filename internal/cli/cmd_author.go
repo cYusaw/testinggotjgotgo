@@ -461,7 +461,7 @@ func writeLinkJSON(env *runEnv, res library.LinkResult) error {
 		for _, p := range res.AffectedProjects {
 			envelope.Projects = append(envelope.Projects, ProjectResult{
 				Path:   p,
-				Status: "synced",
+				Status: projectStatusSynced,
 				Detail: "references replaced store entry",
 			})
 		}

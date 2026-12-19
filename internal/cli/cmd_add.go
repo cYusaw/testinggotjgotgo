@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	cmdAddName  = "add"
-	flagSkill   = "skill"
-	flagRef     = "ref"
-	flagSubpath = "subpath"
+	cmdAddName          = "add"
+	flagSkill           = "skill"
+	flagRef             = "ref"
+	flagSubpath         = "subpath"
+	projectStatusSynced = "synced"
 )
 
 // addCommandSpec returns the commandSpec for "ars add".
@@ -136,7 +137,7 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return handleAddError(env, parsed, err)
 	}
 
-	return writeAddOutput(env, res)
+	return writeAddOutput(env, homeDir, res)
 }
 
 // parseAddStringFlags validates that explicitly passed --name, --ref,
@@ -340,7 +341,9 @@ func promptRemoteReview(env *runEnv, review library.RemoteReviewSummary) error {
 }
 
 // writeAddOutput renders human or JSON output for "ars add".
-func writeAddOutput(env *runEnv, res library.AddResult) error {
+func writeAddOutput(env *runEnv, homeDir string, res library.AddResult) error {
+	emitVerboseLibraryActions(env, res.Actions, res.DryRun)
+
 	if res.EnableResult != nil {
 		emitVerboseSymlinkActions(env, res.EnableResult.Actions)
 		emitVerboseExcludeSkippedNoGit(env, res.EnableResult.ExcludeSkippedNoGit)
@@ -355,7 +358,7 @@ func writeAddOutput(env *runEnv, res library.AddResult) error {
 			_, _ = fmt.Fprintf(env.stderr, "%s\n", note)
 		}
 
-		if err := writeAddHumanLines(env, res); err != nil {
+		if err := writeAddHumanLines(env, homeDir, res); err != nil {
 			return err
 		}
 	}
@@ -369,14 +372,14 @@ func writeAddOutput(env *runEnv, res library.AddResult) error {
 
 // writeAddHumanLines prints human-readable lines for installed/updated/noop
 // skills and project enable hints.
-func writeAddHumanLines(env *runEnv, res library.AddResult) error {
+func writeAddHumanLines(env *runEnv, homeDir string, res library.AddResult) error {
 	prefix := ""
 	if res.DryRun {
 		prefix = dryRunPrefix
 	}
 
 	for _, s := range res.Skills {
-		if err := writeOneAddSkillLine(env.stdout, prefix, res.DryRun, s); err != nil {
+		if err := writeOneAddSkillLine(env.stdout, homeDir, prefix, res.DryRun, s); err != nil {
 			return err
 		}
 	}
@@ -398,7 +401,7 @@ func writeAddHumanLines(env *runEnv, res library.AddResult) error {
 
 // writeOneAddSkillLine writes the status, backup, and affected-project lines
 // for one skill in AddResult.
-func writeOneAddSkillLine(w io.Writer, prefix string, dryRun bool, s library.AddSkillResult) error {
+func writeOneAddSkillLine(w io.Writer, homeDir, prefix string, dryRun bool, s library.AddSkillResult) error {
 	var line string
 
 	switch s.Status {
@@ -429,7 +432,14 @@ func writeOneAddSkillLine(w io.Writer, prefix string, dryRun bool, s library.Add
 	}
 
 	if s.BackupTimestamp != "" {
-		if _, err := fmt.Fprintf(w, "%sSaved add-force backup: %s\n", prefix, s.BackupTimestamp); err != nil {
+		displayPath := library.BackupDisplayPath(homeDir, s.Skill, "", s.BackupTimestamp)
+		if _, err := fmt.Fprintf(
+			w,
+			"%sBacked up to %s (undo with 'ars restore %s')\n",
+			prefix,
+			displayPath,
+			s.Skill,
+		); err != nil {
 			return fmt.Errorf("write backup line: %w", err)
 		}
 	}
@@ -463,7 +473,7 @@ func writeAddJSON(env *runEnv, res library.AddResult) error {
 			for _, p := range s.AffectedProjects {
 				envelope.Projects = append(envelope.Projects, ProjectResult{
 					Path:   p,
-					Status: "synced",
+					Status: projectStatusSynced,
 					Detail: fmt.Sprintf("references updated store skill %q", s.Skill),
 				})
 			}
@@ -583,24 +593,24 @@ func mapAddUsageOrRuntimeError(err error) error {
 func buildAddYesRerunCommand(parsed *ParsedFlags) string {
 	parts := []string{"ars"}
 	if v := parsed.Strings["home"]; v != "" {
-		parts = append(parts, "--home", shellQuoteArg(v))
+		parts = append(parts, "--home", library.ShellQuoteArg(v))
 	}
 
 	if v := parsed.Strings["cwd"]; v != "" {
-		parts = append(parts, "-C", shellQuoteArg(v))
+		parts = append(parts, "-C", library.ShellQuoteArg(v))
 	}
 
 	parts = append(parts, cmdAddName)
 	if len(parsed.Positionals) > 0 {
-		parts = append(parts, shellQuoteArg(parsed.Positionals[0]))
+		parts = append(parts, library.ShellQuoteArg(parsed.Positionals[0]))
 	}
 
 	if v := parsed.Strings[flagName]; v != "" {
-		parts = append(parts, "--name", shellQuoteArg(v))
+		parts = append(parts, "--name", library.ShellQuoteArg(v))
 	}
 
 	for _, s := range parsed.StringSlices[flagSkill] {
-		parts = append(parts, "--skill", shellQuoteArg(s))
+		parts = append(parts, "--skill", library.ShellQuoteArg(s))
 	}
 
 	if parsed.Bools[flagAll] {
@@ -608,11 +618,11 @@ func buildAddYesRerunCommand(parsed *ParsedFlags) string {
 	}
 
 	if v := parsed.Strings[flagRef]; v != "" {
-		parts = append(parts, "--ref", shellQuoteArg(v))
+		parts = append(parts, "--ref", library.ShellQuoteArg(v))
 	}
 
 	if v := parsed.Strings[flagSubpath]; v != "" {
-		parts = append(parts, "--subpath", shellQuoteArg(v))
+		parts = append(parts, "--subpath", library.ShellQuoteArg(v))
 	}
 
 	if parsed.Bools[flagEnable] {
@@ -623,22 +633,13 @@ func buildAddYesRerunCommand(parsed *ParsedFlags) string {
 		parts = append(parts, "--force")
 	}
 
+	for _, boolFlag := range []string{"json", "quiet", "verbose", "no-color"} {
+		if parsed.Bools[boolFlag] {
+			parts = append(parts, "--"+boolFlag)
+		}
+	}
+
 	parts = append(parts, "--yes")
 
 	return strings.Join(parts, " ")
-}
-
-// shellQuoteArg POSIX-single-quotes s when it contains whitespace or shell
-// metacharacters, leaving simple CLI tokens unquoted.
-func shellQuoteArg(s string) string {
-	if s == "" {
-		return "''"
-	}
-
-	needsQuote := strings.ContainsAny(s, " \t\n\r\"'\\$`&|;<>()*?[]{}!#~")
-	if !needsQuote {
-		return s
-	}
-
-	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }

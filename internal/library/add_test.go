@@ -655,3 +655,42 @@ func TestAdd_RejectsSymlinkSubpath(t *testing.T) {
 		t.Fatalf("resolveContainedSubpath(intermediate symlink) err = %v, want gitx.ErrInvalidSource", err)
 	}
 }
+
+func TestAdd_DuplicateNormalizedNameCheckedBeforeCollision(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "my-skill"}); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	srcRoot := t.TempDir()
+	writeTestSkill(t, filepath.Join(srcRoot, "a", "My_Skill"), "my-skill", "First.")
+	writeTestSkill(t, filepath.Join(srcRoot, "b", "my-skill"), "my-skill", "Second.")
+
+	_, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcRoot, All: true})
+	if _, ok := errors.AsType[*DuplicateStoreNameError](err); !ok {
+		t.Fatalf("expected DuplicateStoreNameError before AddCollisionError, got %v", err)
+	}
+}
+
+func TestAdd_BeforeLockHookTriggersLockDrift(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skillDir := filepath.Join(t.TempDir(), "race-skill")
+	writeTestSkill(t, skillDir, "race-skill", "Race skill.")
+
+	_, err := Add(t.Context(), AddOptions{
+		HomeDir:   homeDir,
+		RawSource: skillDir,
+		BeforeLockHook: func() error {
+			_, newErr := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "race-skill"})
+
+			return newErr
+		},
+	})
+	if !errors.Is(err, ErrLockDrift) {
+		t.Fatalf("Add(BeforeLockHook drift) err = %v, want ErrLockDrift", err)
+	}
+}

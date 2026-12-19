@@ -83,7 +83,7 @@ func TestCLI_RemoveReferenceGuardAndExitCodes(t *testing.T) {
 		t.Fatalf("init failed: %d %s", c, errOut)
 	}
 
-	if c, _, errOut := runCLIForTest(t, []string{testFlagHome, homeDir, "-C", projDir, cmdNewName, "used-skill", "--enable"}, "", false); c != ExitOK {
+	if c, _, errOut := runCLIForTest(t, []string{testFlagHome, homeDir, "-C", projDir, cmdNewName, "used-skill", testFlagEnable}, "", false); c != ExitOK {
 		t.Fatalf("new --enable failed: %d %s", c, errOut)
 	}
 
@@ -145,7 +145,7 @@ func TestCLI_RemovePartialFailureStdinTTYAndBlockedJSON(t *testing.T) {
 		t.Fatalf("init failed: %d %s", c, errOut)
 	}
 
-	if c, _, errOut := runCLIForTest(t, []string{testFlagHome, homeDir, "-C", projDir, cmdNewName, "pinned-skill", "--enable"}, "", false); c != ExitOK {
+	if c, _, errOut := runCLIForTest(t, []string{testFlagHome, homeDir, "-C", projDir, cmdNewName, "pinned-skill", testFlagEnable}, "", false); c != ExitOK {
 		t.Fatalf("new --enable failed: %d %s", c, errOut)
 	}
 
@@ -161,5 +161,43 @@ func TestCLI_RemovePartialFailureStdinTTYAndBlockedJSON(t *testing.T) {
 
 	if len(env.Errors) == 0 {
 		t.Fatalf("expected non-empty errors in blocked remove json: %+v", env)
+	}
+}
+
+func TestCLI_RemoveForceJSONProjectsAndVerbose(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	if c, _, errOut := runCLIForTest(t, []string{testFlagHome, homeDir, "-C", projDir, testCmdInit}, "", false); c != ExitOK {
+		t.Fatalf("init failed: %d %s", c, errOut)
+	}
+
+	if c, _, errOut := runCLIForTest(t, []string{testFlagHome, homeDir, "-C", projDir, cmdNewName, "proj-skill", testFlagEnable}, "", false); c != ExitOK {
+		t.Fatalf("new --enable failed: %d %s", c, errOut)
+	}
+
+	code, stdout, stderr := runCLIForTest(
+		t,
+		[]string{testFlagHome, homeDir, cmdRemoveName, "proj-skill", testFlagForce, testJSONArg, testVerboseFlag},
+		"",
+		false,
+	)
+	if code != ExitOK {
+		t.Fatalf("remove --force --json --verbose exit = %d, stdout=%s, stderr=%s", code, stdout, stderr)
+	}
+
+	if !strings.Contains(stderr, "verbose:") {
+		t.Fatalf("expected verbose library action on stderr, got:\n%s", stderr)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal remove --force json: %v\n%s", err, stdout)
+	}
+
+	if len(env.Projects) != 1 {
+		t.Fatalf("expected 1 affected project in envelope.Projects, got %+v", env.Projects)
 	}
 }

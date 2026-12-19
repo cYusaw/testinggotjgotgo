@@ -296,7 +296,7 @@ func profilesContainingSkill(cfg *schema.Config, skill string) []string {
 func buildDetachHints(skill string, projects, profiles []string) []string {
 	hints := make([]string, 0, len(projects)+len(profiles))
 	for _, p := range projects {
-		hints = append(hints, fmt.Sprintf("ars -C %s disable %s", p, skill))
+		hints = append(hints, fmt.Sprintf("ars -C %s disable %s", ShellQuoteArg(p), skill))
 	}
 
 	for _, prof := range profiles {
@@ -519,11 +519,13 @@ func buildRemoveItemActions(homeDir string, p plannedRemoveItem, backupTS string
 		}
 	}
 
-	actions = append(actions, Action{
-		Kind:   removeKind,
-		Target: storePath,
-		Detail: fmt.Sprintf("%s %q from store", verb, p.skill),
-	})
+	if p.preSnap.OnDisk {
+		actions = append(actions, Action{
+			Kind:   removeKind,
+			Target: storePath,
+			Detail: fmt.Sprintf("%s %q from store", verb, p.skill),
+		})
+	}
 
 	if p.preSnap.InLock {
 		lockVerb := "removed"

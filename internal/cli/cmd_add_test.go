@@ -28,7 +28,7 @@ func TestCLI_AddLocalAndEnableAndJSON(t *testing.T) {
 	// Add with --enable and --json.
 	code, stdout, stderr := runCLIForTest(
 		t,
-		[]string{testFlagHome, homeDir, "-C", projDir, cmdAddName, skillDir, "--enable", testJSONArg},
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdAddName, skillDir, testFlagEnable, testJSONArg},
 		"",
 		false,
 	)
@@ -251,5 +251,45 @@ func TestCLI_AddCollisionJSONAndDryRunRemote(t *testing.T) {
 
 	if len(env.Errors) == 0 {
 		t.Fatalf("expected non-empty errors in collision json envelope: %+v", env)
+	}
+}
+
+//nolint:paralleltest // uses t.Setenv for GIT_CONFIG_GLOBAL offline repo redirect
+func TestCLI_AddRemoteDryRunAndVerboseAndRerunFlags(t *testing.T) {
+	bareDir := createCLIBareGitRepo(t, "dry-remote")
+	repoURL := "https://github.com/acme/dry-remote.git"
+	configureCLIOfflineGitRedirect(t, repoURL, bareDir)
+
+	dryHome := filepath.Join(t.TempDir(), "fresh-ars")
+
+	// Remote --dry-run succeeds without --yes, logs verbose actions to stderr,
+	// and leaves homeDir untouched.
+	code, stdout, stderr := runCLIForTest(
+		t,
+		[]string{testFlagHome, dryHome, cmdAddName, repoURL, testFlagDryRun, testVerboseFlag},
+		"",
+		false,
+	)
+	if code != ExitOK || !strings.Contains(stdout, `[dry-run] Would install "dry-remote"`) {
+		t.Fatalf("remote dry-run exit = %d, stdout=%s, stderr=%s", code, stdout, stderr)
+	}
+
+	if !strings.Contains(stderr, "verbose: [dry-run]") {
+		t.Fatalf("expected verbose dry-run action on stderr, got:\n%s", stderr)
+	}
+
+	if _, err := os.Stat(dryHome); !os.IsNotExist(err) {
+		t.Fatalf("remote --dry-run created homeDir %s (err=%v)", dryHome, err)
+	}
+
+	// Non-TTY --json without --yes preserves --home and --json in re-run command.
+	code, _, stderr = runCLIForTest(
+		t,
+		[]string{testFlagHome, dryHome, cmdAddName, repoURL, testJSONArg},
+		"",
+		false,
+	)
+	if code != ExitUsage || !strings.Contains(stderr, "--home") || !strings.Contains(stderr, "--json") || !strings.Contains(stderr, "--yes") {
+		t.Fatalf("non-TTY rerun hint missing flags: code=%d stderr=%s", code, stderr)
 	}
 }

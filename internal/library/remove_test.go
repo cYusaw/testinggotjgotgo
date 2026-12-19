@@ -250,3 +250,65 @@ func TestRemove_ConcurrentGitEditTriggersLockDrift(t *testing.T) {
 		t.Fatalf("drift-git should still exist after LockDriftError: %v", statErr)
 	}
 }
+
+func TestRemove_LockOnlyOmitsStoreRemovalAction(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	lf := schema.NewLockFile()
+	lf.Skills["ghost-lock"] = schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: "sha256:0000",
+		InstalledAt: "2026-12-19T00:00:00Z",
+		UpdatedAt:   "2026-12-19T00:00:00Z",
+	}
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
+	res, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{"ghost-lock"}})
+	if err != nil {
+		t.Fatalf("Remove(lock-only): %v", err)
+	}
+
+	for _, a := range res.Actions {
+		if a.Kind == actionKindRemove || a.Kind == actionKindUnlink {
+			t.Fatalf("unexpected store removal action for lock-only entry: %+v", a)
+		}
+	}
+}
+
+func TestRemove_NoBackupAndDanglingLinkedSymlink(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "no-bk"}); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	nbRes, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{"no-bk"}, NoBackup: true})
+	if err != nil {
+		t.Fatalf("Remove(--no-backup): %v", err)
+	}
+
+	if len(nbRes.Removed) != 1 || nbRes.Removed[0].BackupTimestamp != "" {
+		t.Fatalf("expected no backup timestamp with --no-backup, got %+v", nbRes.Removed)
+	}
+
+	extDir := filepath.Join(t.TempDir(), "dangling-ext")
+	writeTestSkill(t, extDir, "dangling-ext", "Will be deleted.")
+
+	if _, err := Link(t.Context(), LinkOptions{HomeDir: homeDir, SourcePath: extDir}); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	if err := os.RemoveAll(extDir); err != nil {
+		t.Fatalf("remove extDir: %v", err)
+	}
+
+	dlRes, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{"dangling-ext"}})
+	if err != nil || len(dlRes.Removed) != 1 {
+		t.Fatalf("Remove(dangling symlink) = (%+v, %v), want 1 removed", dlRes, err)
+	}
+}

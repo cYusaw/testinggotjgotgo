@@ -156,10 +156,7 @@ func pickSkillsToRemove(env *runEnv, homeDir string, known []string) ([]string, 
 // handleRemoveError maps library.Remove domain errors to CLI exit codes.
 func handleRemoveError(env *runEnv, err error) error {
 	if allUnknown, ok := errors.AsType[*library.AllUnknownRemoveError](err); ok {
-		var suggestions []string
-		if len(allUnknown.Unknown) == 1 {
-			suggestions = allUnknown.Unknown[0].Suggestions
-		}
+		suggestions := collectUniqueRemoveSuggestions(allUnknown.Unknown, 3)
 
 		return &UsageError{
 			Message:     allUnknown.Error(),
@@ -174,8 +171,34 @@ func handleRemoveError(env *runEnv, err error) error {
 	return handleLibraryMutationError(env, cmdRemoveName, env.global.DryRun, mapLibraryError(err))
 }
 
+// collectUniqueRemoveSuggestions gathers up to maxCount deduplicated fuzzy
+// suggestions across all unknown skills in an AllUnknownRemoveError.
+func collectUniqueRemoveSuggestions(unknown []library.UnknownRemoveItem, maxCount int) []string {
+	seen := make(map[string]struct{})
+	out := make([]string, 0, maxCount)
+
+	for _, u := range unknown {
+		for _, s := range u.Suggestions {
+			if _, dup := seen[s]; dup {
+				continue
+			}
+
+			seen[s] = struct{}{}
+			out = append(out, s)
+
+			if len(out) >= maxCount {
+				return out
+			}
+		}
+	}
+
+	return out
+}
+
 // writeRemoveOutput renders human or JSON output for "ars remove".
 func writeRemoveOutput(env *runEnv, homeDir string, res library.RemoveResult) error {
+	emitVerboseLibraryActions(env, res.Actions, res.DryRun)
+
 	if env.global.JSON {
 		return writeRemoveJSON(env, res)
 	}
@@ -357,6 +380,16 @@ func writeRemoveJSON(env *runEnv, res library.RemoveResult) error {
 			envelope.Warnings,
 			fmt.Sprintf("%d stale project(s) in registry were ignored; run 'ars doctor --fix'", len(res.StaleProjects)),
 		)
+	}
+
+	for _, item := range res.Removed {
+		for _, p := range item.AffectedProjects {
+			envelope.Projects = append(envelope.Projects, ProjectResult{
+				Path:   p,
+				Status: projectStatusSynced,
+				Detail: fmt.Sprintf("references removed store skill %q", item.Skill),
+			})
+		}
 	}
 
 	for _, b := range res.Blocked {

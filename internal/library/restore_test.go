@@ -32,6 +32,7 @@ func TestRestore_OverExistingStoreCreatesPreRestoreBackup(t *testing.T) {
 	}
 
 	lf := schema.NewLockFile()
+
 	lf.Skills[skill] = schema.LockEntry{
 		Kind:        schema.KindAuthored,
 		ContentHash: h2,
@@ -666,5 +667,100 @@ func TestRestore_OverDanglingStoreSymlink(t *testing.T) {
 	preBak, err := SelectBackup(homeDir, skill, res.PreRestoreBackup)
 	if err != nil || preBak.Kind != schema.KindLinked || preBak.Entry.Path != danglingTarget {
 		t.Fatalf("expected linked pre-restore backup pointing to %q, got %+v (err=%v)", danglingTarget, preBak, err)
+	}
+}
+
+func TestRestore_LinkedDiffIdenticalAndDriftedDir(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	extDir := filepath.Join(t.TempDir(), "ext-same")
+	writeTestSkillDir(t, extDir, skill, "linked-body")
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonLinkReplace, schema.LockEntry{
+		Kind:        schema.KindLinked,
+		Path:        extDir,
+		InstalledAt: testLibTimeStr,
+	}, "")
+
+	if err := os.MkdirAll(StoreDir(homeDir), 0o700); err != nil {
+		t.Fatalf("mkdir store: %v", err)
+	}
+
+	if err := os.Symlink(extDir, SkillStorePath(homeDir, skill)); err != nil {
+		t.Fatalf("symlink store: %v", err)
+	}
+
+	// Identical linked target produces empty diff.
+	resSame, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
+	if err != nil || resSame.DiffText != "" {
+		t.Fatalf("expected empty diff for identical linked target, got err=%v diff=%q", err, resSame.DiffText)
+	}
+
+	// Drifted regular directory when lock.json says linked must not be mislabeled as symlink.
+	if err := os.Remove(SkillStorePath(homeDir, skill)); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+
+	writeTestSkillDir(t, SkillStorePath(homeDir, skill), skill, "drifted-dir")
+
+	lf := schema.NewLockFile()
+	lf.Skills[skill] = schema.LockEntry{
+		Kind:        schema.KindLinked,
+		Path:        extDir,
+		InstalledAt: testLibTimeStr,
+	}
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	resDrift, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
+	if err != nil || !strings.Contains(resDrift.DiffText, "directory (store copy; lock.json expects symlink") {
+		t.Fatalf("expected drifted dir diff description, got err=%v diff=%q", err, resDrift.DiffText)
+	}
+}
+
+func TestRestore_MissingLinkedTargetNoDuplicateLintWarningAndLockGuard(t *testing.T) {
+	t.Parallel()
+
+	// Empty HomeDir rejected.
+	if _, err := Restore(t.Context(), RestoreOptions{Skill: testLibSkillAlpha}); err == nil {
+		t.Fatalf("expected error for empty HomeDir")
+	}
+
+	// Symlinked .lock rejected by AcquireLibraryLock.
+	homeLock := t.TempDir()
+
+	extLock := filepath.Join(t.TempDir(), "ext.lock")
+	if err := os.Symlink(extLock, LockPath(homeLock)); err != nil {
+		t.Fatalf("symlink .lock: %v", err)
+	}
+
+	if _, err := AcquireLibraryLock(t.Context(), homeLock, "test"); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
+		t.Fatalf("expected symlinked .lock rejection, got %v", err)
+	}
+
+	// Restoring a linked skill with missing target emits only the missing-target warning (no contradictory missing-from-store lint warning).
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	missingPath := filepath.Join(t.TempDir(), "gone")
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonLinkReplace, schema.LockEntry{
+		Kind:        schema.KindLinked,
+		Path:        missingPath,
+		InstalledAt: testLibTimeStr,
+	}, "")
+
+	res, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill})
+	if err != nil {
+		t.Fatalf("restore linked missing target: %v", err)
+	}
+
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "points to missing path") {
+		t.Fatalf("expected single missing-target warning without duplicate lint error, got %v", res.Warnings)
 	}
 }

@@ -69,6 +69,10 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 		return RestoreResult{}, err
 	}
 
+	if opts.HomeDir == "" {
+		return RestoreResult{}, errors.New("library home directory must not be empty")
+	}
+
 	selected, err := SelectBackup(opts.HomeDir, opts.Skill, opts.BackupSelector)
 	if err != nil {
 		return RestoreResult{}, err
@@ -92,20 +96,13 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 		return buildRestoreDiff(opts.HomeDir, selected, preSnap)
 	}
 
-	// Validate global config and project registry before dry-run reporting or
-	// mutating the store so corrupt JSON or unsupported newer schemaVersion
-	// fails fast with exit 1.
-	cfg, err := schema.LoadConfig(ConfigFilePath(opts.HomeDir))
+	cfg, err := preflightRestore(opts.HomeDir)
 	if err != nil {
-		return RestoreResult{}, fmt.Errorf("load config.json: %w", err)
+		return RestoreResult{}, err
 	}
 
 	if opts.DryRun {
 		return buildRestoreDryRun(opts.HomeDir, selected, preSnap, cfg)
-	}
-
-	if err := project.PreflightRegistry(opts.HomeDir); err != nil {
-		return RestoreResult{}, fmt.Errorf("validate projects.json: %w", err)
 	}
 
 	if opts.ConfirmOverwrite != nil {
@@ -115,6 +112,22 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 	}
 
 	return executeRestore(ctx, opts, selected, preSnap, cfg)
+}
+
+// preflightRestore validates config.json and projects.json before dry-run
+// reporting or mutating the store so corrupt JSON or unsupported schemaVersion
+// fails fast.
+func preflightRestore(homeDir string) (*schema.Config, error) {
+	cfg, err := schema.LoadConfig(ConfigFilePath(homeDir))
+	if err != nil {
+		return nil, fmt.Errorf("load config.json: %w", err)
+	}
+
+	if err := project.PreflightRegistry(homeDir); err != nil {
+		return nil, fmt.Errorf("validate projects.json: %w", err)
+	}
+
+	return cfg, nil
 }
 
 // validateRestoreTarget verifies that a linked backup specifies a valid
@@ -184,7 +197,7 @@ func computeRestoreDiffText(homeDir string, selected BackupRecord, cur StoreSnap
 	bakIsLinked := selected.Kind == schema.KindLinked
 
 	if curIsLinked || bakIsLinked {
-		return formatLinkedDiffSummary(cur, curIsLinked, selected, bakIsLinked), nil
+		return formatLinkedDiffSummary(cur, selected, bakIsLinked), nil
 	}
 
 	backupContentDir := filepath.Join(selected.DirPath, backupContent)
@@ -227,17 +240,23 @@ func computeRestoreDiffText(homeDir string, selected BackupRecord, cur StoreSnap
 // when either the current store entry or the selected backup is linked.
 func formatLinkedDiffSummary(
 	cur StoreSnapshot,
-	curIsLinked bool,
 	selected BackupRecord,
 	bakIsLinked bool,
 ) string {
+	if cur.OnDisk && cur.IsSymlink && bakIsLinked && cur.LinkTarget == selected.Entry.Path {
+		return ""
+	}
+
 	curDesc := "(absent)"
 
 	if cur.OnDisk {
-		if curIsLinked {
+		switch {
+		case cur.IsSymlink:
 			target := cmp.Or(cur.LinkTarget, cur.LockEntry.Path)
 			curDesc = "symlink -> " + target
-		} else {
+		case cur.InLock && cur.LockEntry.Kind == schema.KindLinked:
+			curDesc = "directory (store copy; lock.json expects symlink -> " + cur.LockEntry.Path + ")"
+		default:
 			curDesc = "directory (store copy)"
 		}
 	}
@@ -353,8 +372,11 @@ func executeRestore(
 		return RestoreResult{}, fmt.Errorf("release library lock: %w", unlockErr)
 	}
 
-	if lintWarn := postRestoreLintWarning(ctx, opts.HomeDir, selected.Skill, cfg, lf); lintWarn != "" {
-		warnings = append(warnings, lintWarn)
+	skipLint := selected.Kind == schema.KindLinked && linkedTargetWarning(selected.Skill, selected.Entry.Path) != ""
+	if !skipLint {
+		if lintWarn := postRestoreLintWarning(ctx, opts.HomeDir, selected.Skill, cfg, lf); lintWarn != "" {
+			warnings = append(warnings, lintWarn)
+		}
 	}
 
 	affected, projErr := affectedProjectsStrict(opts.HomeDir, selected.Skill, cfg)

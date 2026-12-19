@@ -425,3 +425,26 @@ func TestBackups_SortsByBackedUpAtDescending(t *testing.T) {
 		t.Fatalf("expected newest backedUpAt first, got %+v", recs)
 	}
 }
+
+func TestSelectBackup_RejectsMalformedHyphenSelectors(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	entry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: testLibTimeStr,
+	}
+	seedBackup(t, homeDir, testLibSkillAlpha, t1, schema.ReasonUpdate, entry, "v1")
+	seedBackup(t, homeDir, testLibSkillAlpha, t1, schema.ReasonUpdate, entry, "v2")
+
+	for _, bad := range []string{"-", "---", "20261217T100000Z-", "-2"} {
+		_, err := SelectBackup(homeDir, testLibSkillAlpha, bad)
+
+		var selErr *InvalidBackupSelectorError
+		if !errors.As(err, &selErr) || selErr.Reason == "" {
+			t.Fatalf("selector %q: expected syntax InvalidBackupSelectorError with Reason, got %v", bad, err)
+		}
+	}
+}

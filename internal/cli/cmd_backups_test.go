@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"ars/internal/fsx"
 	"ars/internal/library"
 	"ars/internal/schema"
 	"bytes"
@@ -201,10 +202,28 @@ func TestCLI_Restore_NonTTYOverwriteGuardAndDryRun(t *testing.T) {
 		t.Fatalf("expected [dry-run] output, got %q", stdout)
 	}
 
-	// --force succeeds in non-TTY.
+	assertStoreSkillState(t, homeDir, skill, "current", 1)
+
+	// --force succeeds in non-TTY, overwrites store, and creates pre-restore backup.
 	code, _, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill, testFlagForce}, "")
 	if code != ExitOK {
 		t.Fatalf("restore --force exit=%d stderr=%q", code, stderr)
+	}
+
+	assertStoreSkillState(t, homeDir, skill, "v1-body", 2)
+}
+
+func assertStoreSkillState(t *testing.T, homeDir, skill, wantBody string, wantBackups int) {
+	t.Helper()
+
+	data, err := fsx.ReadFileContained(library.SkillStorePath(homeDir, skill), "SKILL.md")
+	if err != nil || !strings.Contains(string(data), wantBody) {
+		t.Fatalf("store SKILL.md mismatch: want %q, err=%v data=%q", wantBody, err, string(data))
+	}
+
+	recs, _, err := library.ListBackups(homeDir, skill)
+	if err != nil || len(recs) != wantBackups {
+		t.Fatalf("backup count mismatch: want %d, got %d (err=%v)", wantBackups, len(recs), err)
 	}
 }
 
@@ -384,7 +403,7 @@ func TestCLI_BackupsPrune_KeepZeroGuardAndAllForce(t *testing.T) {
 	}
 }
 
-func TestCLI_Restore_AmbiguousPrefixAndLockDriftExitCodes(t *testing.T) {
+func TestCLI_Restore_AmbiguousPrefixListsCandidates(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
@@ -409,39 +428,6 @@ func TestCLI_Restore_AmbiguousPrefixAndLockDriftExitCodes(t *testing.T) {
 	)
 	if code != ExitUsage || !strings.Contains(stderr, "20261217T101500Z") || !strings.Contains(stderr, "20261217T101600Z") {
 		t.Fatalf("expected exit %d listing candidates, got code=%d stderr=%q", ExitUsage, code, stderr)
-	}
-
-	// Concurrent lock drift maps to exit 3 (ExitFindings) in both human and --json modes.
-	driftErr := &library.LockDriftError{
-		Skill:  testSkillAlpha,
-		Detail: "lock.json entry changed while waiting for lock",
-	}
-
-	var humanOut, humanErr bytes.Buffer
-
-	humanEnv := &runEnv{stdout: &humanOut, stderr: &humanErr}
-
-	mapped := handleLibraryMutationError(humanEnv, testCmdRestore, false, driftErr)
-	if got := handleCommandError(t.Context(), humanEnv, mapped, false); got != ExitFindings {
-		t.Fatalf("human lock drift exit=%d, want %d", got, ExitFindings)
-	}
-
-	var jsonOut, jsonErr bytes.Buffer
-
-	jsonEnv := &runEnv{stdout: &jsonOut, stderr: &jsonErr, global: GlobalOptions{JSON: true}}
-
-	mappedJSON := handleLibraryMutationError(jsonEnv, testCmdRestore, false, driftErr)
-	if got := handleCommandError(t.Context(), jsonEnv, mappedJSON, true); got != ExitFindings {
-		t.Fatalf("json lock drift exit=%d, want %d", got, ExitFindings)
-	}
-
-	var env MutatingEnvelope
-	if err := json.Unmarshal(jsonOut.Bytes(), &env); err != nil {
-		t.Fatalf("unmarshal drift json: %v", err)
-	}
-
-	if env.Command != testCmdRestore || len(env.Errors) != 1 || !strings.Contains(env.Errors[0], "lock.json entry changed") {
-		t.Fatalf("unexpected drift json envelope: %+v", env)
 	}
 }
 

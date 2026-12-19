@@ -151,6 +151,10 @@ func prepareSwap(req SwapRequest, lf *schema.LockFile) error {
 // validateSwapRequest performs pure non-I/O validation of SwapRequest fields
 // before any filesystem directories are created.
 func validateSwapRequest(req SwapRequest) error {
+	if req.HomeDir == "" {
+		return errors.New("library home directory must not be empty")
+	}
+
 	if err := naming.ValidateSkillName(req.Skill); err != nil {
 		return &InvalidSkillNameError{Name: req.Skill, Err: err}
 	}

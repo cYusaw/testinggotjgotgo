@@ -247,3 +247,66 @@ func TestSaveLockFileAndBackupEntryRejectInvalidSkillName(t *testing.T) {
 		t.Errorf("LoadBackupEntry(traversal skill) = %v, want ErrCorruptJSON", err)
 	}
 }
+
+func TestLockEntry_Equal(t *testing.T) {
+	t.Parallel()
+
+	base := LockEntry{
+		Kind:        KindGit,
+		Source:      "https://example.com/repo.git",
+		Ref:         "main",
+		ContentHash: "sha256:abc",
+		InstalledAt: "2026-12-17T10:00:00Z",
+	}
+
+	same := base
+	if !base.Equal(same) {
+		t.Fatalf("expected identical LockEntry to be equal")
+	}
+
+	diffKind := base
+
+	diffKind.Kind = KindLocal
+	if base.Equal(diffKind) {
+		t.Fatalf("expected different Kind to be unequal")
+	}
+
+	// Canonical JSON equality for unknown extra fields (whitespace + key order).
+	dir := t.TempDir()
+	p1 := filepath.Join(dir, "lock1.json")
+	p2 := filepath.Join(dir, "lock2.json")
+	p3 := filepath.Join(dir, "lock3.json")
+
+	raw1 := `{"schemaVersion":1,"skills":{"alpha":{"kind":"authored","installedAt":"2026-12-17T10:00:00Z","meta":{"a":1,"b":2}}}}` + "\n"
+	raw2 := `{"schemaVersion":1,"skills":{"alpha":{"kind":"authored","installedAt":"2026-12-17T10:00:00Z","meta":{ "b" : 2 , "a" : 1 }}}}` + "\n"
+	raw3 := `{"schemaVersion":1,"skills":{"alpha":{"kind":"authored","installedAt":"2026-12-17T10:00:00Z","meta":{"a":1,"b":3}}}}` + "\n"
+
+	for path, body := range map[string]string{p1: raw1, p2: raw2, p3: raw3} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	lf1, err := LoadLockFile(p1)
+	if err != nil {
+		t.Fatalf("load lock1: %v", err)
+	}
+
+	lf2, err := LoadLockFile(p2)
+	if err != nil {
+		t.Fatalf("load lock2: %v", err)
+	}
+
+	lf3, err := LoadLockFile(p3)
+	if err != nil {
+		t.Fatalf("load lock3: %v", err)
+	}
+
+	if !lf1.Skills["alpha"].Equal(lf2.Skills["alpha"]) {
+		t.Fatalf("expected reformatted JSON extra field to be equal")
+	}
+
+	if lf1.Skills["alpha"].Equal(lf3.Skills["alpha"]) {
+		t.Fatalf("expected modified JSON extra field to be unequal")
+	}
+}

@@ -30,7 +30,7 @@ const (
 
 var (
 	backupDirNameRE  = regexp.MustCompile(`^([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z(?:-\d+)?)$`)
-	backupSelectorRE = regexp.MustCompile(`^[0-9TZ-]+$`)
+	backupSelectorRE = regexp.MustCompile(`^[0-9TZ]+(?:-[0-9]+)?$`)
 )
 
 // BackupRecord describes a single saved skill backup under
@@ -95,6 +95,10 @@ func ParseBackupDirName(dirName string) (string, string, bool) {
 // under <homeDir>/backups/skills/<skill>-<YYYYMMDDTHHMMSSZ>[-N], appending
 // "-2", "-3", ... on same-second collisions.
 func AllocateBackupDir(homeDir, skill string, now time.Time) (string, string, error) {
+	if homeDir == "" {
+		return "", "", errors.New("library home directory must not be empty")
+	}
+
 	if err := naming.ValidateSkillName(skill); err != nil {
 		return "", "", &InvalidSkillNameError{Name: skill, Err: err}
 	}
@@ -310,6 +314,10 @@ func matchBackupSelector(skill, selector string, records []BackupRecord) (Backup
 func PruneBackups(ctx context.Context, opts PruneOptions) (PruneResult, error) {
 	if err := ctx.Err(); err != nil {
 		return PruneResult{}, err
+	}
+
+	if opts.HomeDir == "" {
+		return PruneResult{}, errors.New("library home directory must not be empty")
 	}
 
 	keep, err := resolveKeepCount(opts)

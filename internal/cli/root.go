@@ -146,6 +146,7 @@ func defaultRegistry() map[string]commandSpec {
 		"budget":  budgetCommandSpec(),
 		"config":  configCommandSpec(),
 		"disable": disableCommandSpec(),
+		"doctor":  doctorCommandSpec(),
 		"edit":    editCommandSpec(),
 		"enable":  enableCommandSpec(),
 		"import":  importCommandSpec(),

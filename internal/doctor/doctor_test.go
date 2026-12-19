@@ -1,0 +1,572 @@
+package doctor_test
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/not-lucky/ars/internal/doctor"
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
+)
+
+func mustMkdirAll(t *testing.T, dir string) {
+	t.Helper()
+
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+}
+
+func mustWriteFile(t *testing.T, path, content string) {
+	t.Helper()
+
+	mustMkdirAll(t, filepath.Dir(path))
+
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func mustSymlink(t *testing.T, target, link string) {
+	t.Helper()
+
+	mustMkdirAll(t, filepath.Dir(link))
+
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", link, target, err)
+	}
+}
+
+func createStoreSkill(t *testing.T, homeDir, name, body string) string {
+	t.Helper()
+
+	dir := filepath.Join(homeDir, "store", name)
+	mustWriteFile(t, filepath.Join(dir, "SKILL.md"), "---\nname: "+name+"\ndescription: test\n---\n"+body+"\n")
+
+	return dir
+}
+
+func findChecks(checks []doctor.CheckFinding, checkID string) []doctor.CheckFinding {
+	out := make([]doctor.CheckFinding, 0)
+
+	for _, c := range checks {
+		if c.Check == checkID {
+			out = append(out, c)
+		}
+	}
+
+	return out
+}
+
+func initCleanProject(t *testing.T, homeDir, projDir string, m *schema.Manifest) {
+	t.Helper()
+
+	mustMkdirAll(t, projDir)
+
+	if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+}
+
+func setupAllFifteenFixture(t *testing.T) (string, string) {
+	t.Helper()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	targetDir := filepath.Join(projDir, ".agents", "skills")
+	mustMkdirAll(t, targetDir)
+
+	goodDir := createStoreSkill(t, homeDir, "good-skill", "body")
+	createStoreSkill(t, homeDir, "missing-link-skill", "body")
+	createStoreSkill(t, homeDir, "mispointed-skill", "body")
+	staleDir := createStoreSkill(t, homeDir, "stale-skill", "body")
+	gitDir := createStoreSkill(t, homeDir, "git-skill", "original")
+
+	gitOrigHash, err := fsx.HashSkillDir(gitDir)
+	if err != nil {
+		t.Fatalf("hash git skill: %v", err)
+	}
+
+	mustWriteFile(t, filepath.Join(gitDir, "SKILL.md"), "---\nname: git-skill\ndescription: test\n---\nedited\n")
+
+	brokenExt := filepath.Join(t.TempDir(), "deleted-ext")
+	mustSymlink(t, brokenExt, filepath.Join(homeDir, "store", "broken-link"))
+	createStoreSkill(t, homeDir, "untracked-store-skill", "body")
+
+	saveAllFifteenLibraryFiles(t, homeDir, projDir, gitOrigHash, brokenExt)
+	populateAllFifteenTargets(t, homeDir, targetDir, goodDir, gitDir, staleDir)
+	mustMkdirAll(t, filepath.Join(homeDir, ".staging", "stage-orphan"))
+
+	return homeDir, projDir
+}
+
+func saveAllFifteenLibraryFiles(t *testing.T, homeDir, projDir, gitOrigHash, brokenExt string) {
+	t.Helper()
+
+	lf := schema.NewLockFile()
+	lf.Skills["good-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["missing-link-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["mispointed-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["stale-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["git-skill"] = schema.LockEntry{
+		Kind:        schema.KindGit,
+		Source:      "https://example.com/repo.git",
+		Ref:         "main",
+		Commit:      strings.Repeat("a", 40),
+		ContentHash: gitOrigHash,
+	}
+	lf.Skills["broken-link"] = schema.LockEntry{Kind: schema.KindLinked, Path: brokenExt}
+	lf.Skills["ghost-lock-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{
+		"attached-prof":   {"good-skill", "git-skill"},
+		"unattached-prof": {"unattached-missing-skill"},
+	}
+
+	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	ignoreMode := "gitignore"
+	m := schema.NewManifest()
+	m.IgnoreMode = &ignoreMode
+	m.Targets = []string{".agents/skills"}
+	m.Profiles = []string{"attached-prof"}
+	m.Enabled = []string{"missing-link-skill", "mispointed-skill", "missing-from-store"}
+	m.Sources["missing-from-store"] = schema.SourceEntry{Source: "org/repo", Subpath: "missing-from-store"}
+	m.ProfileSnapshots["attached-prof"] = []string{"good-skill", "removed-from-prof"}
+	initCleanProject(t, homeDir, projDir, m)
+
+	corruptProj := t.TempDir()
+	mustWriteFile(t, filepath.Join(corruptProj, project.ManifestFilename), "{invalid json")
+
+	staleProj := filepath.Join(t.TempDir(), "deleted-project")
+
+	pf := schema.NewProjectsFile()
+	pf.Projects[projDir] = schema.ProjectEntry{LastSynced: time.Now().UTC().Format(time.RFC3339)}
+	pf.Projects[corruptProj] = schema.ProjectEntry{LastSynced: time.Now().UTC().Format(time.RFC3339)}
+	pf.Projects[staleProj] = schema.ProjectEntry{LastSynced: time.Now().UTC().Format(time.RFC3339)}
+
+	if err := schema.SaveProjectsFile(filepath.Join(homeDir, project.ProjectsFilename), pf); err != nil {
+		t.Fatalf("save projects.json: %v", err)
+	}
+}
+
+func populateAllFifteenTargets(t *testing.T, homeDir, targetDir, goodDir, gitDir, staleDir string) {
+	t.Helper()
+
+	mustSymlink(t, goodDir, filepath.Join(targetDir, "good-skill"))
+	mustSymlink(t, gitDir, filepath.Join(targetDir, "git-skill"))
+	mustSymlink(t, filepath.Join(homeDir, "store", "deleted-skill"), filepath.Join(targetDir, "deleted-skill"))
+	mustSymlink(t, goodDir, filepath.Join(targetDir, "mispointed-skill"))
+	mustSymlink(t, staleDir, filepath.Join(targetDir, "stale-skill"))
+	mustSymlink(t, filepath.Join(t.TempDir(), "outside"), filepath.Join(targetDir, "ext-link"))
+	mustMkdirAll(t, filepath.Join(targetDir, "hand-made-skill"))
+}
+
+func TestRun_AllFifteenChecksDetected(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupAllFifteenFixture(t)
+
+	res, err := doctor.Run(t.Context(), doctor.Options{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+	})
+	if err != nil {
+		t.Fatalf("doctor.Run: %v", err)
+	}
+
+	assertAllCheckIDsPresent(t, res.Checks)
+	assertMissingStoreSeverities(t, res.Checks)
+	assertProfileDriftMessage(t, res.Checks)
+
+	if !res.HasBlockingFindings(false) {
+		t.Errorf("expected blocking errors")
+	}
+}
+
+func assertAllCheckIDsPresent(t *testing.T, checks []doctor.CheckFinding) {
+	t.Helper()
+
+	seen := make(map[string]bool, len(checks))
+	for _, c := range checks {
+		seen[c.Check] = true
+	}
+
+	for _, id := range naming.AllDoctorCheckIDs() {
+		if !seen[id] {
+			t.Errorf("expected check ID %q to be reported, got checks: %+v", id, checks)
+		}
+	}
+}
+
+func assertMissingStoreSeverities(t *testing.T, checks []doctor.CheckFinding) {
+	t.Helper()
+
+	missingFindings := findChecks(checks, doctor.CheckMissingStoreSkill)
+	if len(missingFindings) != 2 {
+		t.Fatalf("expected 2 missing-store-skill findings, got %+v", missingFindings)
+	}
+
+	var sawError, sawInfo bool
+
+	for _, f := range missingFindings {
+		if f.Severity == doctor.SeverityError {
+			sawError = true
+
+			if !strings.Contains(f.Hint, "ars sync --fetch") {
+				t.Errorf("expected ars sync --fetch hint, got %q", f.Hint)
+			}
+		}
+
+		if f.Severity == doctor.SeverityInfo {
+			sawInfo = true
+		}
+	}
+
+	if !sawError || !sawInfo {
+		t.Errorf("expected both error and info missing-store-skill findings, got %+v", missingFindings)
+	}
+}
+
+func assertProfileDriftMessage(t *testing.T, checks []doctor.CheckFinding) {
+	t.Helper()
+
+	drifts := findChecks(checks, doctor.CheckProfileSnapshotDrift)
+	if len(drifts) != 1 {
+		t.Fatalf("expected 1 profile-snapshot-drift finding, got %+v", drifts)
+	}
+
+	if !strings.Contains(drifts[0].Message, "+git-skill") || !strings.Contains(drifts[0].Message, "-removed-from-prof") {
+		t.Errorf("expected inline +added/-removed diff in message, got %q", drifts[0].Message)
+	}
+
+	if !strings.Contains(drifts[0].Hint, "ars sync --refresh-snapshots") {
+		t.Errorf("expected refresh-snapshots hint, got %q", drifts[0].Hint)
+	}
+}
+
+type fixFixturePaths struct {
+	homeDir           string
+	projDir           string
+	targetDir         string
+	goodDir           string
+	danglingManaged   string
+	danglingUnmanaged string
+	mispointed        string
+	staleLink         string
+	staleProj         string
+	orphanStaging     string
+}
+
+func setupFixFixture(t *testing.T) fixFixturePaths {
+	t.Helper()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	targetDir := filepath.Join(projDir, ".agents", "skills")
+	mustMkdirAll(t, targetDir)
+
+	goodDir := createStoreSkill(t, homeDir, "good-skill", "body")
+	otherDir := createStoreSkill(t, homeDir, "other-skill", "body")
+	staleDir := createStoreSkill(t, homeDir, "stale-skill", "body")
+
+	lf := schema.NewLockFile()
+	lf.Skills["good-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["other-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+	lf.Skills["stale-skill"] = schema.LockEntry{Kind: schema.KindAuthored}
+
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	ignoreMode := "gitignore"
+	m := schema.NewManifest()
+	m.IgnoreMode = &ignoreMode
+	m.Targets = []string{".agents/skills"}
+	m.Enabled = []string{"good-skill", "other-skill"}
+	initCleanProject(t, homeDir, projDir, m)
+
+	f := fixFixturePaths{
+		homeDir:           homeDir,
+		projDir:           projDir,
+		targetDir:         targetDir,
+		goodDir:           goodDir,
+		danglingManaged:   filepath.Join(targetDir, "gone-skill"),
+		danglingUnmanaged: filepath.Join(targetDir, "ext-dangling"),
+		mispointed:        filepath.Join(targetDir, "good-skill"),
+		staleLink:         filepath.Join(targetDir, "stale-skill"),
+		staleProj:         filepath.Join(t.TempDir(), "missing-proj"),
+		orphanStaging:     filepath.Join(homeDir, ".staging", "stage-123"),
+	}
+
+	mustSymlink(t, filepath.Join(homeDir, "store", "gone-skill"), f.danglingManaged)
+	mustSymlink(t, filepath.Join(t.TempDir(), "does-not-exist"), f.danglingUnmanaged)
+	mustSymlink(t, otherDir, f.mispointed)
+	mustSymlink(t, staleDir, f.staleLink)
+	mustMkdirAll(t, f.orphanStaging)
+
+	pf := schema.NewProjectsFile()
+	pf.Projects[f.staleProj] = schema.ProjectEntry{LastSynced: time.Now().UTC().Format(time.RFC3339)}
+
+	if err := schema.SaveProjectsFile(filepath.Join(homeDir, project.ProjectsFilename), pf); err != nil {
+		t.Fatalf("save projects.json: %v", err)
+	}
+
+	return f
+}
+
+func TestRun_FixSafeAndIdempotentAndDryRun(t *testing.T) {
+	t.Parallel()
+
+	f := setupFixFixture(t)
+
+	assertDryRunLeavesDiskUntouched(t, f)
+
+	fixRes, err := doctor.Run(t.Context(), doctor.Options{
+		HomeDir:     f.homeDir,
+		ProjectRoot: f.projDir,
+		Fix:         true,
+	})
+	if err != nil {
+		t.Fatalf("doctor --fix: %v", err)
+	}
+
+	if fixRes.ErrorCount != 0 {
+		t.Errorf("expected 0 unfixed errors after --fix, got %d (%+v)", fixRes.ErrorCount, fixRes.Checks)
+	}
+
+	assertFixAppliedCleanly(t, f)
+
+	secondRes, err := doctor.Run(t.Context(), doctor.Options{
+		HomeDir:     f.homeDir,
+		ProjectRoot: f.projDir,
+		Fix:         true,
+	})
+	if err != nil {
+		t.Fatalf("second doctor --fix: %v", err)
+	}
+
+	if len(secondRes.Checks) != 1 || secondRes.Checks[0].Check != doctor.CheckUnmanagedSymlink {
+		t.Errorf("expected only unmanaged-symlink remaining on second run, got %+v", secondRes.Checks)
+	}
+}
+
+func assertDryRunLeavesDiskUntouched(t *testing.T, f fixFixturePaths) {
+	t.Helper()
+
+	dryRes, err := doctor.Run(t.Context(), doctor.Options{
+		HomeDir:     f.homeDir,
+		ProjectRoot: f.projDir,
+		Fix:         true,
+		DryRun:      true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run doctor: %v", err)
+	}
+
+	if !dryRes.DryRun || !dryRes.HasBlockingFindings(false) {
+		t.Errorf("expected DryRun=true and blocking unfixed errors, got %+v", dryRes)
+	}
+
+	for _, c := range dryRes.Checks {
+		if c.Fixed {
+			t.Errorf("expected Fixed=false under --dry-run for %+v", c)
+		}
+	}
+
+	if _, err := os.Lstat(f.danglingManaged); err != nil {
+		t.Fatalf("dry-run must not remove %s: %v", f.danglingManaged, err)
+	}
+}
+
+func assertFixAppliedCleanly(t *testing.T, f fixFixturePaths) {
+	t.Helper()
+
+	if _, err := os.Lstat(f.danglingUnmanaged); err != nil {
+		t.Fatalf("unmanaged symlink must not be deleted: %v", err)
+	}
+
+	if _, err := os.Lstat(f.danglingManaged); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected dangling managed symlink removed, err=%v", err)
+	}
+
+	if _, err := os.Lstat(f.staleLink); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected stale managed symlink removed, err=%v", err)
+	}
+
+	gotGoodTarget, err := os.Readlink(f.mispointed)
+	if err != nil {
+		t.Fatalf("readlink repaired symlink: %v", err)
+	}
+
+	canonGood, _ := project.CanonicalRoot(f.goodDir)
+	if gotGoodTarget != canonGood {
+		t.Errorf("repaired symlink target = %q, want %q", gotGoodTarget, canonGood)
+	}
+
+	if _, err := os.Lstat(filepath.Join(f.targetDir, "other-skill")); err != nil {
+		t.Errorf("expected missing-target-symlink created: %v", err)
+	}
+
+	if _, err := os.Stat(f.orphanStaging); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected orphaned staging removed, err=%v", err)
+	}
+
+	reloadedPF, err := schema.LoadProjectsFile(filepath.Join(f.homeDir, project.ProjectsFilename))
+	if err != nil {
+		t.Fatalf("reload projects.json: %v", err)
+	}
+
+	if _, exists := reloadedPF.Projects[f.staleProj]; exists {
+		t.Errorf("expected stale project pruned from projects.json")
+	}
+}
+
+func TestRun_ActiveStagingLockSkippedAndUnlockedCleaned(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	stagingRoot := filepath.Join(homeDir, ".staging")
+	activeDir := filepath.Join(stagingRoot, "stage-active")
+	orphanDir := filepath.Join(stagingRoot, "stage-orphan")
+
+	mustMkdirAll(t, activeDir)
+	mustMkdirAll(t, orphanDir)
+
+	activeLock, acquired, err := fsx.TryLock(activeDir + ".lock")
+	if err != nil || !acquired {
+		t.Fatalf("acquire active staging lock: acquired=%v err=%v", acquired, err)
+	}
+
+	defer func() {
+		_ = activeLock.Unlock()
+	}()
+
+	res, err := doctor.Run(t.Context(), doctor.Options{
+		HomeDir: homeDir,
+		Fix:     true,
+	})
+	if err != nil {
+		t.Fatalf("doctor.Run: %v", err)
+	}
+
+	if len(res.Checks) != 1 || res.Checks[0].Check != doctor.CheckOrphanedStaging || !res.Checks[0].Fixed {
+		t.Fatalf("expected 1 fixed orphaned-staging finding, got %+v", res.Checks)
+	}
+
+	if _, err := os.Stat(activeDir); err != nil {
+		t.Errorf("active staging dir must not be deleted: %v", err)
+	}
+
+	if _, err := os.Stat(orphanDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("orphan staging dir should be deleted, err=%v", err)
+	}
+}
+
+func TestRun_IgnoreExcludesFromFindingsCountsExitAndFix(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	staleProj := filepath.Join(t.TempDir(), "gone")
+
+	pf := schema.NewProjectsFile()
+	pf.Projects[staleProj] = schema.ProjectEntry{LastSynced: time.Now().UTC().Format(time.RFC3339)}
+
+	if err := schema.SaveProjectsFile(filepath.Join(homeDir, project.ProjectsFilename), pf); err != nil {
+		t.Fatalf("save projects.json: %v", err)
+	}
+
+	res, err := doctor.Run(t.Context(), doctor.Options{
+		HomeDir: homeDir,
+		Fix:     true,
+		Ignore:  []string{doctor.CheckStaleProjectEntry},
+	})
+	if err != nil {
+		t.Fatalf("doctor.Run: %v", err)
+	}
+
+	if len(res.Checks) != 0 || res.InfoCount != 0 {
+		t.Fatalf("expected ignored check excluded, got %+v", res)
+	}
+
+	reloaded, err := schema.LoadProjectsFile(filepath.Join(homeDir, project.ProjectsFilename))
+	if err != nil {
+		t.Fatalf("reload projects.json: %v", err)
+	}
+
+	if _, ok := reloaded.Projects[staleProj]; !ok {
+		t.Errorf("ignored stale-project-entry must NOT be removed from projects.json")
+	}
+}
+
+func TestRun_UnknownIgnoreAndSymlinkPreflight(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unknown ignore id returns suggestions", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := doctor.Run(t.Context(), doctor.Options{
+			HomeDir: t.TempDir(),
+			Ignore:  []string{"unmanaged-symlnk"},
+		})
+
+		checkErr, ok := errors.AsType[*doctor.UnknownCheckError](err)
+		if !ok {
+			t.Fatalf("expected *UnknownCheckError, got %v", err)
+		}
+
+		if !slices.Contains(checkErr.Suggestions, doctor.CheckUnmanagedSymlink) {
+			t.Errorf("expected suggestion %q, got %v", doctor.CheckUnmanagedSymlink, checkErr.Suggestions)
+		}
+	})
+
+	t.Run("symlink preflight failure stops immediately", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := doctor.Run(t.Context(), doctor.Options{
+			HomeDir: t.TempDir(),
+			CheckSymlink: func(_ string) error {
+				return fsx.ErrSymlinkUnsupported
+			},
+		})
+		if !errors.Is(err, fsx.ErrSymlinkUnsupported) {
+			t.Fatalf("expected ErrSymlinkUnsupported, got %v", err)
+		}
+	})
+}
+
+func TestRun_OutsideProjectRunsLibraryChecksOnly(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	mustMkdirAll(t, filepath.Join(homeDir, ".staging", "stage-outside"))
+
+	res, err := doctor.Run(t.Context(), doctor.Options{
+		HomeDir: homeDir,
+	})
+	if err != nil {
+		t.Fatalf("doctor.Run outside project: %v", err)
+	}
+
+	if len(res.Checks) != 1 || res.Checks[0].Check != doctor.CheckOrphanedStaging {
+		t.Fatalf("expected orphaned-staging check outside project, got %+v", res.Checks)
+	}
+
+	if res.HasBlockingFindings(true) {
+		t.Errorf("info finding must not block even under --strict")
+	}
+}

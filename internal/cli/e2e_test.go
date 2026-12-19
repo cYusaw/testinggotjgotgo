@@ -13,6 +13,8 @@ import (
 	"github.com/not-lucky/ars/internal/schema"
 )
 
+const testBranchMain = "main"
+
 func TestAcceptance(t *testing.T) {
 	t.Parallel()
 
@@ -198,7 +200,7 @@ func testAC04FreshCloneSyncFetch(t *testing.T) {
 		t.Fatalf("custom-review missing from lock.json")
 	}
 
-	if entry.Subpath != "skills/review" || entry.OriginalName != "review" || entry.Ref != "ma"+"in" {
+	if entry.Subpath != "skills/review" || entry.OriginalName != "review" || entry.Ref != testBranchMain {
 		t.Fatalf("lock entry = %+v, want subpath=skills/review originalName=review ref=main", entry)
 	}
 }
@@ -325,6 +327,15 @@ func testAC07ReferencedRemoval(t *testing.T) {
 	assertPathNotExist(t, library.SkillStorePath(env.arsHome, "pr-review"))
 
 	env.mustBin(t, "", ExitOK, nil, "profile", "delete", testProfileCore, "--force")
+
+	cfg, err := schema.LoadConfig(library.ConfigFilePath(env.arsHome))
+	if err != nil {
+		t.Fatalf("load config.json after profile delete: %v", err)
+	}
+
+	if _, exists := cfg.Profiles[testProfileCore]; exists {
+		t.Fatalf("profile %q still present in config.json after delete --force", testProfileCore)
+	}
 }
 
 func testAC08IdempotentSync(t *testing.T) {
@@ -367,6 +378,11 @@ func testAC09BudgetThresholdAndStrict(t *testing.T) {
 		t.Errorf("budget output missing ASCII progress bar:\n%s", combined)
 	}
 
+	lowerCombined := strings.ToLower(combined)
+	if !strings.Contains(lowerCombined, "exceed") && !strings.Contains(lowerCombined, "warn") {
+		t.Errorf("budget output missing threshold warning when exceeding --max 20:\n%s", combined)
+	}
+
 	env.mustBin(t, proj, ExitFindings, nil, testCmdBudget, testMaxArg, "20", testStrictArg)
 }
 
@@ -403,6 +419,8 @@ func testAC10EditOnceSeeEverywhereAndNoiseFilter(t *testing.T) {
 	if showClean.LocallyEdited {
 		t.Fatalf("noise files triggered locallyEdited")
 	}
+
+	assertNoiseCleanInListAndStatus(t, env, projA, "shared-skill")
 
 	targetA := filepath.Join(projA, ".agents", "skills", "shared-skill", testUpdateSkillMD)
 	writeE2EFile(t, targetA, "---\nname: shared-skill\ndescription: Shared git skill.\n---\n\n# Shared\n\nEdited via A.\n")
@@ -471,19 +489,7 @@ func testAC11StatusCheckAndJSONPurity(t *testing.T) {
 		t.Errorf("status --json serialized null instead of empty arrays:\n%s", stdout)
 	}
 
-	statusObj := decodeJSONObject[struct {
-		ActiveCount int `json:"activeCount"`
-		MutedCount  int `json:"mutedCount"`
-		Drift       struct {
-			InSync          bool     `json:"inSync"`
-			MissingSymlinks []string `json:"missingSymlinks"`
-		} `json:"drift"`
-		NextAction string `json:"nextAction"`
-	}](t, stdout)
-
-	if statusObj.ActiveCount != 1 || statusObj.MutedCount != 1 || statusObj.Drift.InSync || len(statusObj.Drift.MissingSymlinks) != 1 {
-		t.Fatalf("unexpected status JSON: %+v", statusObj)
-	}
+	assertAC11StatusJSON(t, stdout, proj)
 
 	humanOut, _ := env.mustBin(t, proj, ExitOK, nil, testCmdStatus)
 	if count := strings.Count(humanOut, "ars sync"); count != 1 {
@@ -704,8 +710,9 @@ func testAC16LinkSafetyAndDryRunZeroMutation(t *testing.T) {
 	env.mustBin(t, "", ExitOK, nil, "link", extDir, "--name", "linked-skill", "--force")
 	env.mustBin(t, "", ExitOK, nil, testCmdRestore, "linked-skill", "--force")
 
-	if _, err := os.Stat(filepath.Join(extDir, testUpdateSkillMD)); err != nil {
-		t.Fatalf("external linked directory was deleted on restore --force: %v", err)
+	extContent := readE2EFile(t, filepath.Join(extDir, testUpdateSkillMD))
+	if !strings.Contains(extContent, "External linked skill.") || strings.Contains(extContent, "Backed up local version.") {
+		t.Fatalf("external linked directory content was modified by restore --force:\n%s", extContent)
 	}
 
 	proj := env.createProjectGitRepo(t, "ac16")
@@ -782,13 +789,17 @@ func testAC18RuntimeFailureExitCode(t *testing.T) {
 
 	cfgPath := library.ConfigFilePath(env.arsHome)
 	writeE2EFile(t, cfgPath, "{not valid json")
-	env.mustBin(t, "", ExitRuntime, nil, testCmdConfig, testSubList)
+
+	_, corruptErr := env.mustBin(t, "", ExitRuntime, nil, testCmdConfig, testSubList)
+	if !strings.Contains(corruptErr, cfgPath) {
+		t.Errorf("corrupt JSON error should name config path %s:\n%s", cfgPath, corruptErr)
+	}
 
 	writeE2EFile(t, cfgPath, `{"schemaVersion": 99}`)
 
 	_, stderr := env.mustBin(t, "", ExitRuntime, nil, testCmdConfig, testSubList)
-	if !strings.Contains(stderr, cfgPath) || !strings.Contains(stderr, "99") {
-		t.Errorf("schemaVersion error should name path and version:\n%s", stderr)
+	if !strings.Contains(stderr, cfgPath) || !strings.Contains(stderr, "99") || !strings.Contains(stderr, "1") {
+		t.Errorf("schemaVersion error should name path, found version 99, and max version 1:\n%s", stderr)
 	}
 
 	// Active ~/.ars/.lock held past 5s timeout -> exit 1 naming lock path and holder metadata.
@@ -806,8 +817,8 @@ func testAC18RuntimeFailureExitCode(t *testing.T) {
 	t.Cleanup(func() { _ = holder.Unlock() })
 
 	_, lockErr := env.mustBin(t, "", ExitRuntime, nil, "new", "blocked-skill", "--description", "Blocked by lock.")
-	if !strings.Contains(lockErr, lockPath) || !strings.Contains(lockErr, "cmd=add") {
-		t.Errorf("lock timeout stderr missing path or holder metadata:\n%s", lockErr)
+	if !strings.Contains(lockErr, lockPath) || !strings.Contains(lockErr, "cmd=add") || !strings.Contains(lockErr, "pid=") || !strings.Contains(lockErr, "pid alive") {
+		t.Errorf("lock timeout stderr missing path, holder metadata, or pid liveness:\n%s", lockErr)
 	}
 }
 
@@ -843,10 +854,104 @@ func TestSafetyInvariantsMultiCommandWorkflow(t *testing.T) {
 	runE2EGit(t, workRepo, "commit", "-m", "v2")
 	runE2EGit(t, workRepo, "push", "origin", "main")
 
+	storeSkillMD := filepath.Join(library.SkillStorePath(env.arsHome, "flow-skill"), testUpdateSkillMD)
+
 	env.mustBin(t, "", ExitOK, []string{redirectEnv}, "update", "flow-skill", "--force")
+
+	if !strings.Contains(readE2EFile(t, storeSkillMD), "V2.") {
+		t.Fatalf("update --force did not install V2")
+	}
+
 	env.mustBin(t, "", ExitOK, nil, testCmdRestore, "flow-skill", "--force")
+
+	if !strings.Contains(readE2EFile(t, storeSkillMD), "Edited.") {
+		t.Fatalf("restore --force did not recover pre-update Edited version")
+	}
+
 	env.mustBin(t, "", ExitOK, []string{redirectEnv}, "-C", proj, testCmdSync, "--apply", "--yes")
+	assertSymlinkTarget(t, filepath.Join(proj, ".agents", "skills", "flow-skill"), library.SkillStorePath(env.arsHome, "flow-skill"))
+
 	env.mustBin(t, "", ExitOK, nil, "-C", proj, testCmdDoctor, "--fix")
 	env.mustBin(t, "", ExitOK, nil, "remove", "flow-skill", "--force")
 	assertPathNotExist(t, library.SkillStorePath(env.arsHome, "flow-skill"))
+}
+
+// assertNoiseCleanInListAndStatus confirms OS/editor noise files do not mark a
+// skill as locally edited in list --edited or status --json.
+func assertNoiseCleanInListAndStatus(t *testing.T, env *e2eEnv, projDir, skillName string) {
+	t.Helper()
+
+	listRaw, _ := env.mustBin(t, projDir, ExitOK, nil, testSubList, "--edited", testJSONArg)
+	if strings.Contains(listRaw, skillName) {
+		t.Fatalf("noise files marked %s edited in list --edited:\n%s", skillName, listRaw)
+	}
+
+	statusRaw, _ := env.mustBin(t, projDir, ExitOK, nil, testCmdStatus, testJSONArg)
+	statusObj := decodeJSONObject[struct {
+		Drift struct {
+			LocallyEdited []string `json:"locallyEdited"`
+		} `json:"drift"`
+	}](t, statusRaw)
+
+	if len(statusObj.Drift.LocallyEdited) != 0 {
+		t.Fatalf("noise files marked skills edited in status --json: %v", statusObj.Drift.LocallyEdited)
+	}
+}
+
+// assertAC11StatusJSON validates the full status --json schema and values.
+func assertAC11StatusJSON(t *testing.T, rawJSON, proj string) {
+	t.Helper()
+
+	statusObj := decodeJSONObject[struct {
+		ProjectRoot  string `json:"projectRoot"`
+		ManifestPath string `json:"manifestPath"`
+		Targets      []struct {
+			Path      string `json:"path"`
+			Managed   int    `json:"managed"`
+			Unmanaged int    `json:"unmanaged"`
+		} `json:"targets"`
+		Profiles []struct {
+			Name    string   `json:"name"`
+			Drifted bool     `json:"drifted"`
+			Added   []string `json:"added"`
+			Removed []string `json:"removed"`
+		} `json:"profiles"`
+		ActiveCount int `json:"activeCount"`
+		MutedCount  int `json:"mutedCount"`
+		Budget      struct {
+			MetadataTokens    int  `json:"metadataTokens"`
+			MaxMetadataTokens int  `json:"maxMetadataTokens"`
+			Exceeded          bool `json:"exceeded"`
+		} `json:"budget"`
+		Drift struct {
+			InSync          bool     `json:"inSync"`
+			GitHygieneStale bool     `json:"gitHygieneStale"`
+			MissingSymlinks []string `json:"missingSymlinks"`
+			StaleSymlinks   []string `json:"staleSymlinks"`
+			Conflicts       []string `json:"conflicts"`
+			MissingStore    []string `json:"missingStore"`
+			LocallyEdited   []string `json:"locallyEdited"`
+		} `json:"drift"`
+		NextAction string `json:"nextAction"`
+	}](t, rawJSON)
+
+	checks := []bool{
+		strings.HasSuffix(filepath.Clean(statusObj.ProjectRoot), filepath.Base(proj)),
+		strings.HasSuffix(statusObj.ManifestPath, "ars.json"),
+		len(statusObj.Targets) == 1 && statusObj.Targets[0].Path == testTargetAgents,
+		len(statusObj.Profiles) == 1 && statusObj.Profiles[0].Name == testProfileCore,
+		statusObj.ActiveCount == 1,
+		statusObj.MutedCount == 1,
+		statusObj.Budget.MetadataTokens > 0,
+		statusObj.Budget.MaxMetadataTokens > 0,
+		!statusObj.Drift.InSync,
+		len(statusObj.Drift.MissingSymlinks) == 1,
+		strings.Contains(statusObj.NextAction, "ars sync"),
+	}
+
+	for i, ok := range checks {
+		if !ok {
+			t.Fatalf("status --json check #%d failed: %+v", i, statusObj)
+		}
+	}
 }

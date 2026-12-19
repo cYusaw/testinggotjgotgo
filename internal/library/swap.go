@@ -135,12 +135,16 @@ func prepareSwap(req SwapRequest, lf *schema.LockFile) error {
 		lf.Skills = make(map[string]schema.LockEntry)
 	}
 
-	if err := os.MkdirAll(StoreDir(req.HomeDir), libraryDirPerm); err != nil {
-		return fmt.Errorf("create store directory: %w", err)
+	if err := ensureSubdirNoSymlinks(req.HomeDir, storeDirName); err != nil {
+		return err
 	}
 
 	if !schema.IsValidSkillKind(req.NewEntry.Kind) {
 		return fmt.Errorf("invalid target skill kind %q for %q", req.NewEntry.Kind, req.Skill)
+	}
+
+	if req.TargetKind != req.NewEntry.Kind {
+		return fmt.Errorf("target kind %q does not match lock entry kind %q for %q", req.TargetKind, req.NewEntry.Kind, req.Skill)
 	}
 
 	if req.TargetKind == schema.KindLinked {
@@ -232,7 +236,13 @@ func backupAndVacate(req SwapRequest, storePath string, state vacatedStore, now 
 		return vacatedStore{}, err
 	}
 
-	entry := resolveBackupLockEntry(req, storePath, state, now)
+	entry, err := resolveBackupLockEntry(req, storePath, state, now)
+	if err != nil {
+		_ = os.RemoveAll(backupDir)
+
+		return vacatedStore{}, err
+	}
+
 	be := &schema.BackupEntry{
 		SchemaVersion: schema.CurrentSchemaVersion,
 		Skill:         req.Skill,
@@ -276,7 +286,7 @@ func backupAndVacate(req SwapRequest, storePath string, state vacatedStore, now 
 // resolveBackupLockEntry chooses the LockEntry to record in lock-entry.json,
 // reconciling on-disk symlink state against lock.json so the resulting backup
 // is always self-consistent and restorable.
-func resolveBackupLockEntry(req SwapRequest, storePath string, state vacatedStore, now time.Time) schema.LockEntry {
+func resolveBackupLockEntry(req SwapRequest, storePath string, state vacatedStore, now time.Time) (schema.LockEntry, error) {
 	ts := now.UTC().Format(time.RFC3339)
 
 	if state.wasSymlink {
@@ -297,16 +307,19 @@ func resolveBackupLockEntry(req SwapRequest, storePath string, state vacatedStor
 		entry.ContentHash = ""
 		entry.UpdatedAt = ""
 
-		return entry
+		return entry, nil
 	}
 
-	if req.ExistingEntry != nil && schema.IsValidSkillKind(req.ExistingEntry.Kind) && req.ExistingEntry.Kind != schema.KindLinked {
-		return *req.ExistingEntry
+	hasValidCopyEntry := req.ExistingEntry != nil &&
+		schema.IsValidSkillKind(req.ExistingEntry.Kind) &&
+		req.ExistingEntry.Kind != schema.KindLinked
+	if hasValidCopyEntry {
+		return *req.ExistingEntry, nil
 	}
 
-	contentHash := ""
-	if h, err := fsx.HashSkillDir(storePath); err == nil {
-		contentHash = h
+	contentHash, err := fsx.HashSkillDir(storePath)
+	if err != nil {
+		return schema.LockEntry{}, fmt.Errorf("hash store directory %q for backup: %w", storePath, err)
 	}
 
 	return schema.LockEntry{
@@ -314,7 +327,7 @@ func resolveBackupLockEntry(req SwapRequest, storePath string, state vacatedStor
 		ContentHash: contentHash,
 		InstalledAt: ts,
 		UpdatedAt:   ts,
-	}
+	}, nil
 }
 
 // installNewStore executes step 2 of the store swap.

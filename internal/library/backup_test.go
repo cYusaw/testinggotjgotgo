@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -300,5 +301,127 @@ func TestPruneBackups_CanceledContext(t *testing.T) {
 
 	if _, err := PruneBackups(canceledCtx, PruneOptions{HomeDir: homeDir, DryRun: true}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled on dry-run prune, got %v", err)
+	}
+}
+
+func TestBackups_RejectsSymlinkedAncestorDir(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	outside := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(homeDir, backupsDirName), 0o700); err != nil {
+		t.Fatalf("mkdir backups: %v", err)
+	}
+
+	if err := os.Symlink(outside, SkillBackupsDir(homeDir)); err != nil {
+		t.Fatalf("symlink skills backups dir: %v", err)
+	}
+
+	if _, _, err := ListBackups(homeDir, ""); err == nil || !strings.Contains(err.Error(), "must be a real directory") {
+		t.Fatalf("expected ListBackups to reject symlinked ancestor, got %v", err)
+	}
+
+	if _, _, err := AllocateBackupDir(homeDir, testLibSkillAlpha, time.Now().UTC()); err == nil || !strings.Contains(err.Error(), "must be a real directory") {
+		t.Fatalf("expected AllocateBackupDir to reject symlinked ancestor, got %v", err)
+	}
+
+	if _, err := PruneBackups(t.Context(), PruneOptions{HomeDir: homeDir, All: true}); err == nil || !strings.Contains(err.Error(), "must be a real directory") {
+		t.Fatalf("expected PruneBackups to reject symlinked ancestor, got %v", err)
+	}
+}
+
+func TestBackups_RejectsCorruptContentSymlinkedMetaAndSkillMismatch(t *testing.T) {
+	t.Parallel()
+
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	entry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: testLibTimeStr,
+	}
+
+	// Missing content/ on non-linked backup.
+	home1 := t.TempDir()
+	dir1, _ := seedBackup(t, home1, testLibSkillAlpha, t1, schema.ReasonUpdate, entry, "body")
+
+	if err := os.RemoveAll(filepath.Join(dir1, backupContent)); err != nil {
+		t.Fatalf("remove content: %v", err)
+	}
+
+	if _, _, err := ListBackups(home1, testLibSkillAlpha); err == nil {
+		t.Fatalf("expected ListBackups error when non-linked backup lacks content/")
+	}
+
+	// Symlinked lock-entry.json.
+	home2 := t.TempDir()
+	dir2, _ := seedBackup(t, home2, testLibSkillAlpha, t1, schema.ReasonUpdate, entry, "body")
+	extMeta := filepath.Join(t.TempDir(), "ext-meta.json")
+
+	if err := os.Rename(filepath.Join(dir2, lockEntryName), extMeta); err != nil {
+		t.Fatalf("move meta: %v", err)
+	}
+
+	if err := os.Symlink(extMeta, filepath.Join(dir2, lockEntryName)); err != nil {
+		t.Fatalf("symlink meta: %v", err)
+	}
+
+	if _, _, err := ListBackups(home2, testLibSkillAlpha); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
+		t.Fatalf("expected symlinked lock-entry.json rejection, got %v", err)
+	}
+
+	// Mismatched be.Skill vs directory name.
+	home3 := t.TempDir()
+	dir3, _ := seedBackup(t, home3, testLibSkillAlpha, t1, schema.ReasonUpdate, entry, "body")
+
+	be := &schema.BackupEntry{
+		SchemaVersion: schema.CurrentSchemaVersion,
+		Skill:         "beta",
+		Reason:        schema.ReasonUpdate,
+		BackedUpAt:    t1.Format(time.RFC3339),
+		Entry:         entry,
+	}
+	if err := schema.SaveBackupEntry(filepath.Join(dir3, lockEntryName), be); err != nil {
+		t.Fatalf("save mismatched meta: %v", err)
+	}
+
+	if _, _, err := ListBackups(home3, testLibSkillAlpha); err == nil || !strings.Contains(err.Error(), "does not match directory skill") {
+		t.Fatalf("expected skill mismatch rejection, got %v", err)
+	}
+}
+
+func TestBackups_SortsByBackedUpAtDescending(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	tOld := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
+	entry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: testLibTimeStr,
+	}
+
+	dirOlderName, _ := seedBackup(t, homeDir, testLibSkillAlpha, tOld, schema.ReasonUpdate, entry, "body1")
+	seedBackup(t, homeDir, testLibSkillAlpha, tNew, schema.ReasonUpdate, entry, "body2")
+
+	be := &schema.BackupEntry{
+		SchemaVersion: schema.CurrentSchemaVersion,
+		Skill:         testLibSkillAlpha,
+		Reason:        schema.ReasonUpdate,
+		BackedUpAt:    tNew.Add(time.Hour).Format(time.RFC3339),
+		Entry:         entry,
+	}
+	if err := schema.SaveBackupEntry(filepath.Join(dirOlderName, lockEntryName), be); err != nil {
+		t.Fatalf("update backedUpAt: %v", err)
+	}
+
+	recs, _, err := ListBackups(homeDir, testLibSkillAlpha)
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+
+	if len(recs) != 2 || recs[0].Timestamp != "20261217T100000Z" {
+		t.Fatalf("expected newest backedUpAt first, got %+v", recs)
 	}
 }

@@ -287,8 +287,8 @@ func buildRestoreDryRun(
 	})
 
 	if selected.Kind == schema.KindLinked {
-		if _, err := os.Stat(selected.Entry.Path); err != nil {
-			warnings = append(warnings, missingLinkedTargetWarning(selected.Skill, selected.Entry.Path))
+		if warn := linkedTargetWarning(selected.Skill, selected.Entry.Path); warn != "" {
+			warnings = append(warnings, warn)
 		}
 	}
 
@@ -305,6 +305,14 @@ func buildRestoreDryRun(
 
 // executeRestore performs the stage-then-lock restoration, pre-restore backup,
 // two-step swap, lock commit, affected project count, and post-restore lint.
+// stagedRestore holds the pre-lock staged content directory and its verified
+// hash so post-lock commit can detect concurrent backup mutation.
+type stagedRestore struct {
+	dir         string
+	contentHash string
+	cleanup     func()
+}
+
 func executeRestore(
 	ctx context.Context,
 	opts RestoreOptions,
@@ -312,12 +320,12 @@ func executeRestore(
 	preSnap StoreSnapshot,
 	cfg *schema.Config,
 ) (RestoreResult, error) {
-	stagedSkillDir, cleanupStage, err := stageRestoreContent(ctx, opts.HomeDir, selected)
+	staged, err := stageRestoreContent(ctx, opts.HomeDir, selected)
 	if err != nil {
 		return RestoreResult{}, err
 	}
 
-	defer cleanupStage()
+	defer staged.cleanup()
 
 	if err := ctx.Err(); err != nil {
 		return RestoreResult{}, err
@@ -334,7 +342,7 @@ func executeRestore(
 		return RestoreResult{}, err
 	}
 
-	swapRes, lf, warnings, err := commitRestoreLocked(ctx, opts, selected, preSnap, stagedSkillDir)
+	swapRes, lf, warnings, err := commitRestoreLocked(ctx, opts, selected, preSnap, staged)
 	unlockErr := lock.Unlock()
 
 	if err != nil {
@@ -370,40 +378,51 @@ func executeRestore(
 
 // stageRestoreContent copies non-linked backup content into a locked staging
 // directory under <homeDir>/.staging/. For linked backups, no staging is needed.
-func stageRestoreContent(ctx context.Context, homeDir string, selected BackupRecord) (string, func(), error) {
-	noop := func() {}
+func stageRestoreContent(ctx context.Context, homeDir string, selected BackupRecord) (stagedRestore, error) {
+	noop := stagedRestore{cleanup: func() {}}
 	if selected.Kind == schema.KindLinked {
-		return "", noop, nil
+		return noop, nil
 	}
 
 	if err := ctx.Err(); err != nil {
-		return "", noop, err
+		return noop, err
 	}
 
 	backupContentDir := filepath.Join(selected.DirPath, backupContent)
 	if err := verifyBackupDirContained(backupContentDir, "backup content directory"); err != nil {
-		return "", noop, err
+		return noop, err
 	}
 
 	stage, err := NewStageDir(homeDir)
 	if err != nil {
-		return "", noop, err
+		return noop, err
 	}
 
 	if err := ctx.Err(); err != nil {
 		_ = stage.Cleanup()
 
-		return "", noop, err
+		return noop, err
 	}
 
 	stagedSkillDir := filepath.Join(stage.Path, "skill")
 	if err := fsx.CopyDirContained(backupContentDir, stagedSkillDir); err != nil {
 		_ = stage.Cleanup()
 
-		return "", noop, fmt.Errorf("stage backup content for %q: %w", selected.Skill, err)
+		return noop, fmt.Errorf("stage backup content for %q: %w", selected.Skill, err)
 	}
 
-	return stagedSkillDir, func() { _ = stage.Cleanup() }, nil
+	contentHash, err := fsx.HashSkillDir(stagedSkillDir)
+	if err != nil {
+		_ = stage.Cleanup()
+
+		return noop, fmt.Errorf("hash staged backup content for %q: %w", selected.Skill, err)
+	}
+
+	return stagedRestore{
+		dir:         stagedSkillDir,
+		contentHash: contentHash,
+		cleanup:     func() { _ = stage.Cleanup() },
+	}, nil
 }
 
 // commitRestoreLocked re-verifies preconditions under lock and performs the
@@ -413,7 +432,7 @@ func commitRestoreLocked(
 	opts RestoreOptions,
 	selected BackupRecord,
 	preSnap StoreSnapshot,
-	stagedSkillDir string,
+	staged stagedRestore,
 ) (SwapResult, *schema.LockFile, []string, error) {
 	lf, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
 	if err != nil {
@@ -424,14 +443,7 @@ func commitRestoreLocked(
 		return SwapResult{}, nil, nil, err
 	}
 
-	if err := verifyBackupDirContained(selected.DirPath, "backup directory"); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return SwapResult{}, nil, nil, &LockDriftError{
-				Skill:  selected.Skill,
-				Detail: fmt.Sprintf("backup %s disappeared while waiting for lock", selected.Timestamp),
-			}
-		}
-
+	if err := verifySelectedBackupUnderLock(opts.HomeDir, selected, staged.contentHash); err != nil {
 		return SwapResult{}, nil, nil, err
 	}
 
@@ -447,7 +459,7 @@ func commitRestoreLocked(
 	req := SwapRequest{
 		HomeDir:    opts.HomeDir,
 		Skill:      selected.Skill,
-		StagedDir:  stagedSkillDir,
+		StagedDir:  staged.dir,
 		LinkTarget: selected.Entry.Path,
 		TargetKind: selected.Kind,
 		NewEntry:   selected.Entry,
@@ -474,17 +486,113 @@ func commitRestoreLocked(
 	}
 
 	if selected.Kind == schema.KindLinked {
-		if _, statErr := os.Stat(selected.Entry.Path); statErr != nil {
-			warnings = append(warnings, missingLinkedTargetWarning(selected.Skill, selected.Entry.Path))
+		if warn := linkedTargetWarning(selected.Skill, selected.Entry.Path); warn != "" {
+			warnings = append(warnings, warn)
 		}
 	}
 
 	return swapRes, lf, warnings, nil
 }
 
+// verifySelectedBackupUnderLock re-checks backup containment, lock-entry.json,
+// and (for non-linked backups) content/ hash under the library lock so
+// concurrent pruning or replacement fails cleanly with *LockDriftError.
+func verifySelectedBackupUnderLock(homeDir string, selected BackupRecord, stagedHash string) error {
+	if err := verifySubdirNoSymlinks(homeDir, backupsDirName, skillsDirName); err != nil {
+		return err
+	}
+
+	if err := verifyBackupDirContained(selected.DirPath, "backup directory"); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &LockDriftError{
+				Skill:  selected.Skill,
+				Detail: fmt.Sprintf("backup %s disappeared while waiting for lock", selected.Timestamp),
+			}
+		}
+
+		return err
+	}
+
+	if err := verifyBackupMetaUnderLock(selected); err != nil {
+		return err
+	}
+
+	if selected.Kind == schema.KindLinked {
+		return nil
+	}
+
+	return verifyBackupContentUnderLock(selected, stagedHash)
+}
+
+// verifyBackupMetaUnderLock reloads lock-entry.json under the library lock and
+// verifies it still matches the pre-lock selected backup entry.
+func verifyBackupMetaUnderLock(selected BackupRecord) error {
+	entryPath := filepath.Join(selected.DirPath, lockEntryName)
+
+	metaInfo, err := os.Lstat(entryPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &LockDriftError{
+				Skill:  selected.Skill,
+				Detail: fmt.Sprintf("backup %s metadata disappeared while waiting for lock", selected.Timestamp),
+			}
+		}
+
+		return fmt.Errorf("stat backup metadata %q: %w", entryPath, err)
+	}
+
+	if !metaInfo.Mode().IsRegular() {
+		return fmt.Errorf("backup metadata %q must be a regular file", entryPath)
+	}
+
+	be, err := schema.LoadBackupEntry(entryPath)
+	if err != nil {
+		return fmt.Errorf("reload backup metadata %q: %w", entryPath, err)
+	}
+
+	if be.Skill != selected.Skill || !be.Entry.Equal(selected.Entry) {
+		return &LockDriftError{
+			Skill:  selected.Skill,
+			Detail: fmt.Sprintf("backup %s metadata changed while waiting for lock", selected.Timestamp),
+		}
+	}
+
+	return nil
+}
+
+// verifyBackupContentUnderLock re-checks that content/ is still a real
+// directory with the same hash that was staged prior to lock acquisition.
+func verifyBackupContentUnderLock(selected BackupRecord, stagedHash string) error {
+	contentDir := filepath.Join(selected.DirPath, backupContent)
+	if err := verifyBackupDirContained(contentDir, "backup content directory"); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &LockDriftError{
+				Skill:  selected.Skill,
+				Detail: fmt.Sprintf("backup %s content disappeared while waiting for lock", selected.Timestamp),
+			}
+		}
+
+		return err
+	}
+
+	curHash, err := fsx.HashSkillDir(contentDir)
+	if err != nil {
+		return fmt.Errorf("re-hash backup content %q: %w", contentDir, err)
+	}
+
+	if curHash != stagedHash {
+		return &LockDriftError{
+			Skill:  selected.Skill,
+			Detail: fmt.Sprintf("backup %s content changed while waiting for lock", selected.Timestamp),
+		}
+	}
+
+	return nil
+}
+
 // buildAppliedRestoreActions constructs the Action list for a completed restore.
 func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult, affectedCount int) []Action {
-	actions := make([]Action, 0, 2)
+	actions := make([]Action, 0, 2+len(swapRes.PrunedBackups))
 
 	if swapRes.BackupTimestamp != "" {
 		actions = append(actions, Action{
@@ -505,6 +613,14 @@ func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult, affec
 			affectedCount,
 		),
 	})
+
+	for _, prunedDir := range swapRes.PrunedBackups {
+		actions = append(actions, Action{
+			Kind:   "prune",
+			Target: prunedDir,
+			Detail: "auto-pruned excess backup " + prunedDir,
+		})
+	}
 
 	return actions
 }
@@ -551,12 +667,26 @@ func postRestoreLintWarning(
 	)
 }
 
-// missingLinkedTargetWarning formats the non-blocking warning emitted when a
-// restored linked skill points to a path that no longer exists on disk.
-func missingLinkedTargetWarning(skill, targetPath string) string {
+// linkedTargetWarning inspects a linked skill's external target path and
+// returns a non-blocking warning when the target is missing or inaccessible.
+func linkedTargetWarning(skill, targetPath string) string {
+	_, err := os.Stat(targetPath)
+	if err == nil {
+		return ""
+	}
+
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Sprintf(
+			"linked skill %q points to missing path %q; run 'ars doctor' to inspect",
+			skill,
+			targetPath,
+		)
+	}
+
 	return fmt.Sprintf(
-		"linked skill %q points to missing path %q; run 'ars doctor' to inspect",
+		"linked skill %q cannot access target path %q: %v; run 'ars doctor' to inspect",
 		skill,
 		targetPath,
+		err,
 	)
 }

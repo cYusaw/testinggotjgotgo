@@ -33,10 +33,11 @@ type StageDir struct {
 // library store and acquires its sibling advisory lock. Callers must defer
 // Cleanup to remove any leftover files and release the staging lock.
 func NewStageDir(homeDir string) (*StageDir, error) {
-	root := StagingRootDir(homeDir)
-	if err := os.MkdirAll(root, libraryDirPerm); err != nil {
-		return nil, fmt.Errorf("create staging root %q: %w", root, err)
+	if err := ensureSubdirNoSymlinks(homeDir, stagingDirName); err != nil {
+		return nil, err
 	}
+
+	root := StagingRootDir(homeDir)
 
 	dir, err := os.MkdirTemp(root, stagingPrefix+"*")
 	if err != nil {
@@ -158,6 +159,10 @@ func CaptureStoreSnapshot(homeDir, skill string, lf *schema.LockFile, hashDisk b
 		}
 	}
 
+	if err := verifySubdirNoSymlinks(homeDir, storeDirName); err != nil {
+		return StoreSnapshot{}, err
+	}
+
 	storePath := SkillStorePath(homeDir, skill)
 
 	info, err := os.Lstat(storePath)
@@ -212,14 +217,17 @@ func VerifyStoreSnapshot(homeDir string, lf *schema.LockFile, expected StoreSnap
 		}
 	}
 
-	if expected.InLock && !lockEntriesMatch(expected.LockEntry, current.LockEntry) {
+	if expected.InLock && !expected.LockEntry.Equal(current.LockEntry) {
 		return &LockDriftError{
 			Skill:  expected.Skill,
 			Detail: "lock.json entry changed while waiting for lock",
 		}
 	}
 
-	if current.OnDisk != expected.OnDisk || current.IsDir != expected.IsDir || current.IsSymlink != expected.IsSymlink {
+	diskStateChanged := current.OnDisk != expected.OnDisk ||
+		current.IsDir != expected.IsDir ||
+		current.IsSymlink != expected.IsSymlink
+	if diskStateChanged {
 		return &LockDriftError{
 			Skill:  expected.Skill,
 			Detail: "store entry changed on disk while waiting for lock",
@@ -241,21 +249,4 @@ func VerifyStoreSnapshot(homeDir string, lf *schema.LockFile, expected StoreSnap
 	}
 
 	return nil
-}
-
-// lockEntriesMatch reports whether two LockEntry values have identical
-// state-relevant fields for drift detection.
-func lockEntriesMatch(a, b schema.LockEntry) bool {
-	return a.Kind == b.Kind &&
-		a.Source == b.Source &&
-		a.Subpath == b.Subpath &&
-		a.Ref == b.Ref &&
-		a.Pinned == b.Pinned &&
-		a.Commit == b.Commit &&
-		a.SourcePath == b.SourcePath &&
-		a.Path == b.Path &&
-		a.OriginalName == b.OriginalName &&
-		a.ContentHash == b.ContentHash &&
-		a.InstalledAt == b.InstalledAt &&
-		a.UpdatedAt == b.UpdatedAt
 }

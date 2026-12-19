@@ -99,10 +99,11 @@ func AllocateBackupDir(homeDir, skill string, now time.Time) (string, string, er
 		return "", "", &InvalidSkillNameError{Name: skill, Err: err}
 	}
 
-	backupsDir := SkillBackupsDir(homeDir)
-	if err := os.MkdirAll(backupsDir, libraryDirPerm); err != nil {
-		return "", "", fmt.Errorf("create skill backups directory %q: %w", backupsDir, err)
+	if err := ensureSubdirNoSymlinks(homeDir, backupsDirName, skillsDirName); err != nil {
+		return "", "", err
 	}
+
+	backupsDir := SkillBackupsDir(homeDir)
 
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -139,6 +140,10 @@ func ListBackups(homeDir, skillFilter string) ([]BackupRecord, int64, error) {
 		if err := naming.ValidateSkillName(skillFilter); err != nil {
 			return nil, 0, &InvalidSkillNameError{Name: skillFilter, Err: err}
 		}
+	}
+
+	if err := verifySubdirNoSymlinks(homeDir, backupsDirName, skillsDirName); err != nil {
+		return nil, 0, err
 	}
 
 	backupsDir := SkillBackupsDir(homeDir)
@@ -189,6 +194,10 @@ func ListBackups(homeDir, skillFilter string) ([]BackupRecord, int64, error) {
 // SkillsWithBackups returns the sorted unique list of skill names that have at
 // least one valid backup directory under <homeDir>/backups/skills/.
 func SkillsWithBackups(homeDir string) ([]string, error) {
+	if err := verifySubdirNoSymlinks(homeDir, backupsDirName, skillsDirName); err != nil {
+		return nil, err
+	}
+
 	backupsDir := SkillBackupsDir(homeDir)
 
 	entries, err := os.ReadDir(backupsDir)
@@ -347,7 +356,7 @@ func pruneSkillBackupsLocked(homeDir, skill string, keep int, preserveDir string
 	}
 
 	if keep >= len(records) {
-		return nil, 0, nil
+		return []string{}, 0, nil
 	}
 
 	pruned := make([]string, 0, len(records)-keep)
@@ -548,7 +557,14 @@ func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) 
 		return BackupRecord{}, fmt.Errorf("backup metadata %q skill %q does not match directory skill %q", entryPath, be.Skill, skill)
 	}
 
-	fileCount, contentBytes, err := measureDir(filepath.Join(dirPath, backupContent))
+	contentDir := filepath.Join(dirPath, backupContent)
+	if be.Entry.Kind != schema.KindLinked {
+		if err := verifyBackupDirContained(contentDir, "backup content directory"); err != nil {
+			return BackupRecord{}, err
+		}
+	}
+
+	fileCount, contentBytes, err := measureDir(contentDir)
 	if err != nil {
 		return BackupRecord{}, err
 	}
@@ -573,7 +589,8 @@ func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) 
 // measureDir counts non-directory entries and sums regular file byte sizes
 // under dir, returning (0, 0, nil) when dir does not exist (as in linked backups).
 func measureDir(dir string) (int, int64, error) {
-	if _, err := os.Lstat(dir); err != nil {
+	info, err := os.Lstat(dir)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, 0, nil
 		}
@@ -581,12 +598,16 @@ func measureDir(dir string) (int, int64, error) {
 		return 0, 0, fmt.Errorf("stat backup content %q: %w", dir, err)
 	}
 
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return 0, 0, fmt.Errorf("backup content directory %q must be a real directory (not a symlink)", dir)
+	}
+
 	var (
 		count int
 		total int64
 	)
 
-	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -619,8 +640,19 @@ func measureDir(dir string) (int, int64, error) {
 // numericSuffix) descending, breaking ties by skill name and directory name.
 func sortBackupRecords(records []BackupRecord) {
 	slices.SortFunc(records, func(a, b BackupRecord) int {
-		if c := naming.CompareBackupDirs(a.Timestamp, b.Timestamp); c != 0 {
-			return c
+		ta, suffA := backupSortKey(a)
+		tb, suffB := backupSortKey(b)
+
+		if !ta.Equal(tb) {
+			if ta.After(tb) {
+				return -1
+			}
+
+			return 1
+		}
+
+		if suffA != suffB {
+			return cmp.Compare(suffB, suffA)
 		}
 
 		if c := cmp.Compare(a.Skill, b.Skill); c != 0 {
@@ -629,4 +661,16 @@ func sortBackupRecords(records []BackupRecord) {
 
 		return cmp.Compare(a.DirName, b.DirName)
 	})
+}
+
+// backupSortKey extracts the RFC3339 backedUpAt timestamp (falling back to the
+// directory timestamp) and numeric collision suffix for newest-first sorting.
+func backupSortKey(rec BackupRecord) (time.Time, int) {
+	dirTime, suffix, _ := naming.ParseBackupTimestamp(rec.Timestamp)
+
+	if parsed, err := time.Parse(time.RFC3339, rec.BackedUpAt); err == nil {
+		return parsed.UTC(), suffix
+	}
+
+	return dirTime.UTC(), suffix
 }

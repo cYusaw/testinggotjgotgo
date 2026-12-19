@@ -16,6 +16,8 @@ const (
 	testCmdBackups = "backups"
 	testCmdRestore = "restore"
 	testHashV1     = "sha256:v1"
+	testFlagDiff   = "--diff"
+	testFlagKeep   = "--keep"
 )
 
 func seedCLIBackup(
@@ -90,7 +92,7 @@ func TestCLI_RestoreDiff_HumanAndJSON(t *testing.T) {
 	}, "from-backup")
 
 	// Human --diff works in non-TTY without --force and makes zero writes.
-	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill, "--diff"}, "")
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill, testFlagDiff}, "")
 	if code != ExitOK {
 		t.Fatalf("restore --diff exit=%d stderr=%s", code, stderr)
 	}
@@ -100,7 +102,7 @@ func TestCLI_RestoreDiff_HumanAndJSON(t *testing.T) {
 	}
 
 	// JSON --diff emits MutatingEnvelope with dryRun: true and populated diff.
-	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill, "--diff", testJSONArg}, "")
+	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, skill, testFlagDiff, testJSONArg}, "")
 	if code != ExitOK {
 		t.Fatalf("restore --diff --json exit=%d stderr=%s", code, stderr)
 	}
@@ -273,7 +275,7 @@ func TestCLI_BackupsPrune_AllGuardAndMigrationsIsolation(t *testing.T) {
 	}, "body")
 
 	// --keep + --all conflict exits 2.
-	code, _, _ := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, "--keep", "2", testAllArg}, "")
+	code, _, _ := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testFlagKeep, "2", testAllArg}, "")
 	if code != ExitUsage {
 		t.Fatalf("expected exit %d for --keep + --all, got %d", ExitUsage, code)
 	}
@@ -335,6 +337,11 @@ func TestCLI_BackupsPrune_AllYesPreservesMigrations(t *testing.T) {
 	if _, err := os.Stat(migFile); err != nil {
 		t.Fatalf("migration backup deleted by prune --all: %v", err)
 	}
+
+	remaining, _, err := library.ListBackups(homeDir, "")
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected 0 remaining skill backups on disk, got %d (err=%v)", len(remaining), err)
+	}
 }
 
 func TestCLI_BackupsPrune_KeepZeroGuardAndAllForce(t *testing.T) {
@@ -361,7 +368,7 @@ func TestCLI_BackupsPrune_KeepZeroGuardAndAllForce(t *testing.T) {
 	}, "body")
 
 	// --keep 0 in non-TTY without --yes/--force exits 2 and deletes nothing.
-	code, _, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, "--keep", "0"}, "")
+	code, _, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testFlagKeep, "0"}, "")
 	if code != ExitUsage || !strings.Contains(stderr, "--keep 0 --yes") {
 		t.Fatalf("expected exit %d with --keep 0 --yes hint, got code=%d stderr=%q", ExitUsage, code, stderr)
 	}
@@ -549,5 +556,115 @@ func TestCLI_Backups_SubcommandTyposVerboseAndNilStdin(t *testing.T) {
 	})
 	if code != ExitFindings || !strings.Contains(errBuf.String(), "Aborted.") {
 		t.Fatalf("expected clean abort on nil stdin, got code=%d stderr=%q", code, errBuf.String())
+	}
+}
+
+func TestCLI_Backups_FlagPresenceEmptyListAndFuzzySuggestion(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubList}, "")
+	if code != ExitOK || !strings.Contains(stdout, "No skill backups found.") {
+		t.Fatalf("expected empty backups message, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	for _, args := range [][]string{
+		{testFlagHome, homeDir, testCmdBackups, backupsSubList, "--all=false"},
+		{testFlagHome, homeDir, testCmdBackups, backupsSubList, "--force=false"},
+		{testFlagHome, homeDir, testCmdBackups, "prun", "--all=false"},
+	} {
+		code, _, stderr = runTestCLI(t, args, "")
+		if code != ExitUsage {
+			t.Fatalf("args %v: expected exit %d, got %d (stderr=%q)", args, ExitUsage, code, stderr)
+		}
+	}
+
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	seedCLIBackup(t, homeDir, testSkillAlpha, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "body")
+
+	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubList, "alpa"}, "")
+	if code != ExitOK || !strings.Contains(stdout, `No backups found for skill "alpa".`) || !strings.Contains(stderr, "Did you mean: alpha?") {
+		t.Fatalf("expected empty skill message + fuzzy suggestion, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestCLI_BackupsAndRestore_QuietAndIdenticalDiff(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	seedCLIBackup(t, homeDir, testSkillAlpha, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testHashV1,
+		InstalledAt: t1.Format(time.RFC3339),
+		UpdatedAt:   t1.Format(time.RFC3339),
+	}, "body")
+
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubList, testFlagQuiet}, "")
+	if code != ExitOK || stdout != "" {
+		t.Fatalf("expected empty stdout for list --quiet, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, testSkillAlpha, testFlagForce, testFlagQuiet}, "")
+	if code != ExitOK || stdout != "" {
+		t.Fatalf("expected empty stdout for restore --quiet, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, testSkillAlpha, testFlagDiff}, "")
+	if code != ExitOK || !strings.Contains(stdout, "No differences between current") {
+		t.Fatalf("expected no-differences output, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runTestCLI(t, []string{testFlagHome, homeDir, testCmdRestore, testSkillAlpha, testFlagDiff, testFlagQuiet}, "")
+	if code != ExitOK || stdout != "" {
+		t.Fatalf("expected empty stdout for identical --diff --quiet, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestCLI_BackupsPrune_KeepNAndTTYConfirm(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	for i := range 3 {
+		ts := base.Add(time.Duration(i) * time.Minute)
+		seedCLIBackup(t, homeDir, testSkillAlpha, ts, schema.ReasonUpdate, schema.LockEntry{
+			Kind:        schema.KindAuthored,
+			ContentHash: testHashV1,
+			InstalledAt: ts.Format(time.RFC3339),
+			UpdatedAt:   ts.Format(time.RFC3339),
+		}, "body")
+	}
+
+	code, stdout, stderr := runTestCLI(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testFlagKeep, "2", testFlagQuiet}, "")
+	if code != ExitOK || stdout != "" {
+		t.Fatalf("expected exit 0 empty stdout for prune --keep 2 --quiet, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	recs, _, err := library.ListBackups(homeDir, testSkillAlpha)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("expected 2 backups remaining after --keep 2, got %d (err=%v)", len(recs), err)
+	}
+
+	code, _, stderr = runTestCLITTY(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testAllArg}, "n\n")
+	if code != ExitFindings || !strings.Contains(stderr, "Aborted.") {
+		t.Fatalf("expected abort on declined TTY prune --all, got code=%d stderr=%q", code, stderr)
+	}
+
+	code, _, stderr = runTestCLITTY(t, []string{testFlagHome, homeDir, testCmdBackups, backupsSubPrune, testFlagKeep, "0"}, "y\n")
+	if code != ExitOK {
+		t.Fatalf("expected exit 0 on confirmed TTY prune --keep 0, got code=%d stderr=%q", code, stderr)
+	}
+
+	recs, _, err = library.ListBackups(homeDir, testSkillAlpha)
+	if err != nil || len(recs) != 0 {
+		t.Fatalf("expected 0 backups after confirmed TTY prune --keep 0, got %d (err=%v)", len(recs), err)
 	}
 }

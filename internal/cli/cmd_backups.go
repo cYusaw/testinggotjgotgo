@@ -373,6 +373,16 @@ func runBackups(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 // parseBackupsSubcommand resolves the subcommand for "ars backups", treating
 // bare "ars backups" and valid single-skill "ars backups <skill>" (without
 // prune-only flags) as "list".
+// hasPruneOnlyFlags reports whether any prune-only flag (--keep, --all,
+// --force) was explicitly provided on the command line (regardless of value).
+func hasPruneOnlyFlags(parsed *ParsedFlags) bool {
+	_, keepSet := parsed.Ints[flagKeep]
+	_, allSet := parsed.Bools[flagAll]
+	_, forceSet := parsed.Bools[flagForce]
+
+	return keepSet || allSet || forceSet
+}
+
 func parseBackupsSubcommand(positionals []string, parsed *ParsedFlags) (string, []string) {
 	if len(positionals) == 0 {
 		return backupsSubList, nil
@@ -382,10 +392,10 @@ func parseBackupsSubcommand(positionals []string, parsed *ParsedFlags) (string, 
 	case backupsSubList, backupsSubPrune:
 		return positionals[0], positionals[1:]
 	default:
-		_, keepSet := parsed.Ints[flagKeep]
-		hasPruneFlags := keepSet || parsed.Bools[flagAll] || parsed.Bools[flagForce]
-
-		if len(positionals) == 1 && !hasPruneFlags && naming.ValidateSkillName(positionals[0]) == nil {
+		isSkillShorthand := len(positionals) == 1 &&
+			!hasPruneOnlyFlags(parsed) &&
+			naming.ValidateSkillName(positionals[0]) == nil
+		if isSkillShorthand {
 			return backupsSubList, positionals
 		}
 
@@ -395,7 +405,7 @@ func parseBackupsSubcommand(positionals []string, parsed *ParsedFlags) (string, 
 
 // runBackupsList handles "ars backups [list] [skill]".
 func runBackupsList(env *runEnv, homeDir string, args []string, parsed *ParsedFlags) error {
-	if _, keepSet := parsed.Ints[flagKeep]; keepSet || parsed.Bools[flagAll] || parsed.Bools[flagForce] {
+	if hasPruneOnlyFlags(parsed) {
 		return &UsageError{
 			Message: "flags --keep, --all, and --force are only valid with 'ars backups prune'",
 			Hint:    "usage: ars backups [list] [skill]",
@@ -555,7 +565,13 @@ func runBackupsPrune(
 		}
 	}
 
-	if err := confirmPruneAll(env, skillFilter, all, keepSet, keepVal, force); err != nil {
+	if err := confirmPruneAll(env, pruneConfirmParams{
+		skillFilter: skillFilter,
+		all:         all,
+		keepSet:     keepSet,
+		keepVal:     keepVal,
+		force:       force,
+	}); err != nil {
 		return err
 	}
 
@@ -574,22 +590,33 @@ func runBackupsPrune(
 	return writePruneOutput(env, res)
 }
 
+// pruneConfirmParams bundles the inputs for confirmPruneAll.
+type pruneConfirmParams struct {
+	skillFilter string
+	all         bool
+	keepSet     bool
+	keepVal     int
+	force       bool
+}
+
 // confirmPruneAll guards "ars backups prune --all" and "--keep 0" against
 // accidental deletion of all recovery points unless --dry-run, --yes, --force,
 // or TTY confirmation is provided.
-func confirmPruneAll(env *runEnv, skillFilter string, all, keepSet bool, keepVal int, force bool) error {
-	deletesAll := all || (keepSet && keepVal == 0)
-	if !deletesAll || env.global.DryRun || env.global.Yes || force {
+func confirmPruneAll(env *runEnv, params pruneConfirmParams) error {
+	deletesAll := params.all || (params.keepSet && params.keepVal == 0)
+
+	skipConfirmation := !deletesAll || env.global.DryRun || env.global.Yes || params.force
+	if skipConfirmation {
 		return nil
 	}
 
 	if !env.stdinIsTTY || env.global.JSON {
 		rerun := "ars backups prune"
-		if skillFilter != "" {
-			rerun += " " + skillFilter
+		if params.skillFilter != "" {
+			rerun += " " + params.skillFilter
 		}
 
-		if all {
+		if params.all {
 			rerun += " --all --yes"
 		} else {
 			rerun += " --keep 0 --yes"
@@ -602,8 +629,8 @@ func confirmPruneAll(env *runEnv, skillFilter string, all, keepSet bool, keepVal
 	}
 
 	scope := "all skill backups"
-	if skillFilter != "" {
-		scope = fmt.Sprintf("all backups for %q", skillFilter)
+	if params.skillFilter != "" {
+		scope = fmt.Sprintf("all backups for %q", params.skillFilter)
 	}
 
 	return confirmPrompt(env, fmt.Sprintf("Delete %s?", scope))

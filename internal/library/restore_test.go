@@ -542,3 +542,129 @@ func TestRestore_FailsFastOnCorruptConfigAndCanceledContext(t *testing.T) {
 		t.Fatalf("expected ErrUnsupportedSchemaVersion, got %v", err)
 	}
 }
+
+func TestRestore_DetectsBackupContentDriftBeforeLock(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	backupDir, _ := seedBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: testLibTimeStr,
+		UpdatedAt:   testLibTimeStr,
+	}, "original-backup")
+
+	_, err := Restore(t.Context(), RestoreOptions{
+		HomeDir: homeDir,
+		Skill:   skill,
+		BeforeLockHook: func() error {
+			return os.WriteFile(filepath.Join(backupDir, backupContent, "SKILL.md"), []byte("tampered"), 0o600)
+		},
+	})
+
+	if _, ok := errors.AsType[*LockDriftError](err); !ok {
+		t.Fatalf("expected *LockDriftError on backup content drift, got %v", err)
+	}
+}
+
+func TestVerifyStoreSnapshot_DetectsUnknownExtraFieldDrift(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	lockPath := LockFilePath(homeDir)
+
+	raw1 := `{"schemaVersion":1,"skills":{"alpha":{"kind":"authored","installedAt":"2026-12-17T10:00:00Z","futureKey":"v1"}}}` + "\n"
+	if err := os.WriteFile(lockPath, []byte(raw1), 0o600); err != nil {
+		t.Fatalf("write lock1: %v", err)
+	}
+
+	lf1, err := schema.LoadLockFile(lockPath)
+	if err != nil {
+		t.Fatalf("load lock1: %v", err)
+	}
+
+	snap, err := CaptureStoreSnapshot(homeDir, skill, lf1, false)
+	if err != nil {
+		t.Fatalf("CaptureStoreSnapshot: %v", err)
+	}
+
+	raw2 := `{"schemaVersion":1,"skills":{"alpha":{"kind":"authored","installedAt":"2026-12-17T10:00:00Z","futureKey":"v2"}}}` + "\n"
+	if err := os.WriteFile(lockPath, []byte(raw2), 0o600); err != nil {
+		t.Fatalf("write lock2: %v", err)
+	}
+
+	lf2, err := schema.LoadLockFile(lockPath)
+	if err != nil {
+		t.Fatalf("load lock2: %v", err)
+	}
+
+	if _, ok := errors.AsType[*LockDriftError](VerifyStoreSnapshot(homeDir, lf2, snap)); !ok {
+		t.Fatalf("expected *LockDriftError for unknown extra field drift")
+	}
+}
+
+func TestRestore_LinkedDiffSummaries(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	extDir := filepath.Join(t.TempDir(), "ext-linked")
+	writeTestSkillDir(t, extDir, skill, "linked-body")
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonLinkReplace, schema.LockEntry{
+		Kind:        schema.KindLinked,
+		Path:        extDir,
+		InstalledAt: testLibTimeStr,
+	}, "")
+
+	resAbsent, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
+	if err != nil || !strings.Contains(resAbsent.DiffText, "(absent)") || !strings.Contains(resAbsent.DiffText, extDir) {
+		t.Fatalf("unexpected linked diff (absent): err=%v diff=%q", err, resAbsent.DiffText)
+	}
+
+	writeTestSkillDir(t, SkillStorePath(homeDir, skill), skill, "regular")
+
+	resReg, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
+	if err != nil || !strings.Contains(resReg.DiffText, "directory (store copy)") || !strings.Contains(resReg.DiffText, extDir) {
+		t.Fatalf("unexpected linked diff (regular): err=%v diff=%q", err, resReg.DiffText)
+	}
+}
+
+func TestRestore_OverDanglingStoreSymlink(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	skill := testLibSkillAlpha
+	t1 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	if err := os.MkdirAll(StoreDir(homeDir), 0o700); err != nil {
+		t.Fatalf("mkdir store: %v", err)
+	}
+
+	danglingTarget := filepath.Join(t.TempDir(), "does-not-exist")
+	if err := os.Symlink(danglingTarget, SkillStorePath(homeDir, skill)); err != nil {
+		t.Fatalf("create dangling symlink: %v", err)
+	}
+
+	seedBackup(t, homeDir, skill, t1, schema.ReasonUpdate, schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: testLibTimeStr,
+		UpdatedAt:   testLibTimeStr,
+	}, "restored-over-dangling")
+
+	res, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill})
+	if err != nil || res.PreRestoreBackup == "" {
+		t.Fatalf("restore over dangling symlink failed: err=%v res=%+v", err, res)
+	}
+
+	preBak, err := SelectBackup(homeDir, skill, res.PreRestoreBackup)
+	if err != nil || preBak.Kind != schema.KindLinked || preBak.Entry.Path != danglingTarget {
+		t.Fatalf("expected linked pre-restore backup pointing to %q, got %+v (err=%v)", danglingTarget, preBak, err)
+	}
+}

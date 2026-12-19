@@ -10,9 +10,11 @@ package schema
 import (
 	"ars/internal/fsx"
 	"ars/internal/naming"
+	"bytes"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -89,6 +91,27 @@ type LockEntry struct {
 	UpdatedAt    string
 
 	extra map[string]jsontext.Value
+}
+
+// Equal reports whether e and other have identical exported fields and
+// preserved unknown JSON fields.
+func (e LockEntry) Equal(other LockEntry) bool {
+	fieldsMatch := e.Kind == other.Kind &&
+		e.Source == other.Source &&
+		e.Subpath == other.Subpath &&
+		e.Ref == other.Ref &&
+		e.Pinned == other.Pinned &&
+		e.Commit == other.Commit &&
+		e.SourcePath == other.SourcePath &&
+		e.Path == other.Path &&
+		e.OriginalName == other.OriginalName &&
+		e.ContentHash == other.ContentHash &&
+		e.InstalledAt == other.InstalledAt &&
+		e.UpdatedAt == other.UpdatedAt
+
+	return fieldsMatch && maps.EqualFunc(e.extra, other.extra, func(a, b jsontext.Value) bool {
+		return bytes.Equal(a, b)
+	})
 }
 
 // LockFile represents ~/.ars/lock.json.

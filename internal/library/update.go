@@ -61,11 +61,10 @@ const (
 )
 
 const (
-	exitCodeOK        = 0
-	exitCodeRuntime   = 1
-	exitCodeUsage     = 2
-	exitCodeFindings  = 3
-	skillManifestFile = "SKILL.md"
+	exitCodeOK       = 0
+	exitCodeRuntime  = 1
+	exitCodeUsage    = 2
+	exitCodeFindings = 3
 )
 
 // ExecChangeItem describes a skill whose staged update adds or modifies
@@ -763,17 +762,17 @@ func verifySkillManifestExists(dir string) error {
 		_ = root.Close()
 	}()
 
-	info, err := root.Lstat(skillManifestFile)
+	info, err := root.Lstat(skillMDFilename)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("missing %s in upstream skill directory", skillManifestFile)
+			return fmt.Errorf("missing %s in upstream skill directory", skillMDFilename)
 		}
 
-		return fmt.Errorf("stat %s: %w", skillManifestFile, err)
+		return fmt.Errorf("stat %s: %w", skillMDFilename, err)
 	}
 
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s must be a regular file", skillManifestFile)
+		return fmt.Errorf("%s must be a regular file", skillMDFilename)
 	}
 
 	return nil

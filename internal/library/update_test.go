@@ -1,0 +1,631 @@
+package library
+
+import (
+	"ars/internal/fsx"
+	"ars/internal/gitx"
+	"ars/internal/schema"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// updateTestRepo holds a local bare Git repository and a working clone used
+// for offline update tests.
+type updateTestRepo struct {
+	bareDir string
+	workDir string
+}
+
+func newUpdateTestRepo(t *testing.T, files map[string]string, execFiles map[string]string) updateTestRepo {
+	t.Helper()
+
+	bareDir := filepath.Join(t.TempDir(), "remote.git")
+	workDir := filepath.Join(t.TempDir(), "work")
+
+	runGitTest(t, "", "init", "--bare", "-b", "main", bareDir)
+	runGitTest(t, "", "clone", bareDir, workDir)
+	runGitTest(t, workDir, "config", "user.email", "test@example.com")
+	runGitTest(t, workDir, "config", "user.name", "Test User")
+
+	repo := updateTestRepo{bareDir: bareDir, workDir: workDir}
+	repo.commitFiles(t, "initial commit", files, execFiles)
+
+	return repo
+}
+
+func (r updateTestRepo) commitFiles(t *testing.T, msg string, files map[string]string, execFiles map[string]string) string {
+	t.Helper()
+
+	for rel, content := range files {
+		full := filepath.Join(r.workDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", full, err)
+		}
+	}
+
+	for rel, content := range execFiles {
+		full := filepath.Join(r.workDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", full, err)
+		}
+
+		if err := os.WriteFile(full, []byte(content), 0o700); err != nil { //nolint:gosec // test fixture requires executable file
+			t.Fatalf("write exec %s: %v", full, err)
+		}
+
+		if err := os.Chmod(full, 0o755); err != nil { //nolint:gosec // test fixture requires 0755 executable bit
+			t.Fatalf("chmod exec %s: %v", full, err)
+		}
+	}
+
+	runGitTest(t, r.workDir, "add", "-A")
+	runGitTest(t, r.workDir, "commit", "-m", msg)
+	runGitTest(t, r.workDir, "push", "origin", "HEAD:main")
+
+	return strings.TrimSpace(runGitTest(t, r.workDir, "rev-parse", "HEAD"))
+}
+
+func (r updateTestRepo) tag(t *testing.T, name string) {
+	t.Helper()
+
+	runGitTest(t, r.workDir, "tag", name)
+	runGitTest(t, r.workDir, "push", "origin", name)
+}
+
+func runGitTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // offline test helper invokes git with test-controlled args
+	if dir != "" {
+		cmd.Dir = dir
+	}
+
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+
+	return string(out)
+}
+
+// installGitSkillFixture installs a skill directly from a local bare repo into
+// homeDir so tests remain offline and parallel-safe.
+func installGitSkillFixture(
+	t *testing.T,
+	homeDir, skillName, repoURL, subpath, ref string,
+	pinned bool,
+	commit string,
+	srcDir string,
+) {
+	t.Helper()
+
+	storePath := SkillStorePath(homeDir, skillName)
+	if err := os.MkdirAll(filepath.Dir(storePath), 0o750); err != nil {
+		t.Fatalf("mkdir store: %v", err)
+	}
+
+	if err := fsx.CopyDirContained(srcDir, storePath); err != nil {
+		t.Fatalf("copy fixture skill: %v", err)
+	}
+
+	hash, err := fsx.HashSkillDir(storePath)
+	if err != nil {
+		t.Fatalf("hash fixture skill: %v", err)
+	}
+
+	lf, err := schema.LoadLockFile(LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("load lockfile: %v", err)
+	}
+
+	ts := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	lf.Skills[skillName] = schema.LockEntry{
+		Kind:        schema.KindGit,
+		Source:      repoURL,
+		Subpath:     subpath,
+		Ref:         ref,
+		Pinned:      pinned,
+		Commit:      commit,
+		ContentHash: hash,
+		InstalledAt: ts,
+		UpdatedAt:   ts,
+	}
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+}
+
+func mapRepoFetch(repoByURL map[string]string, calls *atomic.Int32) FetchFunc {
+	return func(ctx context.Context, repoURL, ref, destDir string) (string, string, error) {
+		if calls != nil {
+			calls.Add(1)
+		}
+
+		localBare, ok := repoByURL[repoURL]
+		if !ok {
+			localBare = repoURL
+		}
+
+		return gitx.Fetch(ctx, localBare, ref, destDir)
+	}
+}
+
+func mustUpdate(t *testing.T, opts UpdateOptions) UpdateResult {
+	t.Helper()
+
+	res, err := Update(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	return res
+}
+
+func assertSingleItemStatus(t *testing.T, res UpdateResult, wantExit int, wantStatus UpdateStatus) UpdatedSkillItem {
+	t.Helper()
+
+	if res.ExitCode != wantExit || len(res.Items) != 1 || res.Items[0].Status != wantStatus {
+		t.Fatalf("got exit=%d items=%+v, want exit=%d status=%s", res.ExitCode, res.Items, wantExit, wantStatus)
+	}
+
+	return res.Items[0]
+}
+
+func assertBackupReason(t *testing.T, homeDir, skill string, want schema.BackupReason) {
+	t.Helper()
+
+	backups, _, err := ListBackups(homeDir, skill)
+	if err != nil || len(backups) == 0 || backups[0].Reason != want {
+		t.Fatalf("backups(%s) = %+v, err = %v; want reason=%s", skill, backups, err, want)
+	}
+}
+
+func TestUpdate_CleanGitUpdateBackupAndProjects(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repo := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: alpha\ndescription: Alpha v1.\n---\n\n# Alpha v1\n",
+	}, nil)
+
+	const fakeURL = "https://github.com/example/alpha.git"
+
+	c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
+	installGitSkillFixture(t, homeDir, "alpha", fakeURL, "", "main", false, c1, repo.workDir)
+
+	projRoot := initTestProjectWithSkill(t, homeDir, "alpha")
+
+	c2 := repo.commitFiles(t, "v2", map[string]string{
+		skillMDFilename: "---\nname: alpha\ndescription: Alpha v2.\n---\n\n# Alpha v2\n",
+	}, nil)
+
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	fetchFn := mapRepoFetch(map[string]string{fakeURL: repo.bareDir}, nil)
+
+	res := mustUpdate(t, UpdateOptions{
+		HomeDir:   homeDir,
+		Now:       func() time.Time { return now },
+		FetchFunc: fetchFn,
+	})
+	item := assertSingleItemStatus(t, res, 0, UpdateStatusUpdated)
+
+	if item.NewCommit != c2 || item.BackupTimestamp == "" {
+		t.Fatalf("unexpected updated item: %+v", item)
+	}
+
+	if len(item.AffectedProjects) != 1 || item.AffectedProjects[0] != projRoot {
+		t.Fatalf("AffectedProjects = %v, want [%s]", item.AffectedProjects, projRoot)
+	}
+
+	assertBackupReason(t, homeDir, "alpha", schema.ReasonUpdate)
+
+	res2 := mustUpdate(t, UpdateOptions{HomeDir: homeDir, FetchFunc: fetchFn})
+	assertSingleItemStatus(t, res2, 0, UpdateStatusUpToDate)
+}
+
+func TestUpdate_LocalEditGuardAndForceBackup(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repo := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: edited\ndescription: Edited v1.\n---\n\n# v1\n",
+	}, nil)
+
+	const fakeURL = "https://github.com/example/edited.git"
+
+	c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
+	installGitSkillFixture(t, homeDir, "edited", fakeURL, "", "main", false, c1, repo.workDir)
+
+	storeSkillMD := filepath.Join(SkillStorePath(homeDir, "edited"), skillMDFilename)
+	if err := os.WriteFile(storeSkillMD, []byte("---\nname: edited\ndescription: Local edit.\n---\n\n# local\n"), 0o600); err != nil {
+		t.Fatalf("local edit: %v", err)
+	}
+
+	repo.commitFiles(t, "v2", map[string]string{
+		skillMDFilename: "---\nname: edited\ndescription: Upstream v2.\n---\n\n# v2\n",
+	}, nil)
+
+	fetchFn := mapRepoFetch(map[string]string{fakeURL: repo.bareDir}, nil)
+
+	res := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"edited"}, FetchFunc: fetchFn})
+	item := assertSingleItemStatus(t, res, 3, UpdateStatusSkippedEdited)
+
+	if !strings.Contains(item.Hint, "--diff") || !strings.Contains(item.Hint, "--force") {
+		t.Fatalf("missing --diff/--force hints in %q", item.Hint)
+	}
+
+	resForce := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"edited"}, Force: true, FetchFunc: fetchFn})
+	assertSingleItemStatus(t, resForce, 0, UpdateStatusUpdated)
+	assertBackupReason(t, homeDir, "edited", schema.ReasonUpdateForce)
+}
+
+func TestUpdate_PinnedSkipDiffRefAndUnpin(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repo := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: pinned-skill\ndescription: Pinned v1.\n---\n\n# v1.0.0\n",
+	}, nil)
+	repo.tag(t, "v1.0.0")
+
+	c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
+
+	const fakeURL = "https://github.com/example/pinned.git"
+
+	installGitSkillFixture(t, homeDir, "pinned-skill", fakeURL, "", "v1.0.0", true, c1, repo.workDir)
+
+	repo.commitFiles(t, "v1.1.0", map[string]string{
+		skillMDFilename: "---\nname: pinned-skill\ndescription: Pinned v1.1.\n---\n\n# v1.1.0\n",
+	}, nil)
+	repo.tag(t, "v1.1.0")
+
+	cMain := repo.commitFiles(t, "main-latest", map[string]string{
+		skillMDFilename: "---\nname: pinned-skill\ndescription: Main latest.\n---\n\n# main\n",
+	}, nil)
+
+	fetchFn := mapRepoFetch(map[string]string{fakeURL: repo.bareDir}, nil)
+
+	// 1. Bare update skips pinned skill with exit 0.
+	resSkip := mustUpdate(t, UpdateOptions{HomeDir: homeDir, FetchFunc: fetchFn})
+	assertSingleItemStatus(t, resSkip, 0, UpdateStatusPinned)
+
+	// 2. --diff --ref v1.1.0 prints unified diff without modifying store or lock.json.
+	resDiff := mustUpdate(t, UpdateOptions{
+		HomeDir:   homeDir,
+		Skills:    []string{"pinned-skill"},
+		Ref:       "v1.1.0",
+		Diff:      true,
+		FetchFunc: fetchFn,
+	})
+	diffItem := assertSingleItemStatus(t, resDiff, 0, UpdateStatusUpdated)
+
+	if !resDiff.DryRun || !strings.Contains(diffItem.Diff, "+# v1.1.0") {
+		t.Fatalf("expected read-only diff with v1.1.0, got dryRun=%v diff=%q", resDiff.DryRun, diffItem.Diff)
+	}
+
+	assertLockEntryRefPinned(t, homeDir, "pinned-skill", "v1.0.0", true, c1)
+
+	// 3. --unpin clears pinned and updates to default branch (main).
+	resUnpin := mustUpdate(t, UpdateOptions{
+		HomeDir:   homeDir,
+		Skills:    []string{"pinned-skill"},
+		Unpin:     true,
+		FetchFunc: fetchFn,
+	})
+	assertSingleItemStatus(t, resUnpin, 0, UpdateStatusUpdated)
+	assertLockEntryRefPinned(t, homeDir, "pinned-skill", "main", false, cMain)
+}
+
+func assertLockEntryRefPinned(t *testing.T, homeDir, skill, wantRef string, wantPinned bool, wantCommit string) {
+	t.Helper()
+
+	lf, err := schema.LoadLockFile(LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("LoadLockFile: %v", err)
+	}
+
+	entry := lf.Skills[skill]
+	if entry.Ref != wantRef || entry.Pinned != wantPinned || entry.Commit != wantCommit {
+		t.Fatalf("lock entry[%s] = %+v, want ref=%s pinned=%v commit=%s", skill, entry, wantRef, wantPinned, wantCommit)
+	}
+}
+
+func TestUpdate_MonorepoSingleFetchAndMixedRepoReject(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	mono := newUpdateTestRepo(t, map[string]string{
+		"skills/a/" + skillMDFilename: "---\nname: skill-a\ndescription: A v1.\n---\n\n# A v1\n",
+		"skills/b/" + skillMDFilename: "---\nname: skill-b\ndescription: B v1.\n---\n\n# B v1\n",
+		"skills/c/" + skillMDFilename: "---\nname: skill-c\ndescription: C v1.\n---\n\n# C v1\n",
+	}, nil)
+	mono.tag(t, "v1.0.0")
+
+	c1 := strings.TrimSpace(runGitTest(t, mono.workDir, "rev-parse", "HEAD"))
+
+	const monoURL = "https://github.com/example/monorepo.git"
+
+	installGitSkillFixture(t, homeDir, "skill-a", monoURL, "skills/a", "v1.0.0", true, c1, filepath.Join(mono.workDir, "skills/a"))
+	installGitSkillFixture(t, homeDir, "skill-b", monoURL, "skills/b", "v1.0.0", true, c1, filepath.Join(mono.workDir, "skills/b"))
+	installGitSkillFixture(t, homeDir, "skill-c", monoURL, "skills/c", "v1.0.0", true, c1, filepath.Join(mono.workDir, "skills/c"))
+
+	other := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: other\ndescription: Other.\n---\n\n# Other\n",
+	}, nil)
+	cOther := strings.TrimSpace(runGitTest(t, other.workDir, "rev-parse", "HEAD"))
+	installGitSkillFixture(t, homeDir, "other", "https://github.com/example/other.git", "", "main", false, cOther, other.workDir)
+
+	mono.commitFiles(t, "v1.1.0", map[string]string{
+		"skills/a/" + skillMDFilename: "---\nname: skill-a\ndescription: A v1.1.\n---\n\n# A v1.1\n",
+		"skills/b/" + skillMDFilename: "---\nname: skill-b\ndescription: B v1.1.\n---\n\n# B v1.1\n",
+		"skills/c/" + skillMDFilename: "---\nname: skill-c\ndescription: C v1.1.\n---\n\n# C v1.1\n",
+	}, nil)
+	mono.tag(t, "v1.1.0")
+
+	var fetchCalls atomic.Int32
+
+	res := mustUpdate(t, UpdateOptions{
+		HomeDir:   homeDir,
+		Skills:    []string{"skill-a", "skill-b", "skill-c"},
+		Ref:       "v1.1.0",
+		FetchFunc: mapRepoFetch(map[string]string{monoURL: mono.bareDir}, &fetchCalls),
+	})
+
+	if res.ExitCode != 0 || len(res.Items) != 3 {
+		t.Fatalf("unexpected result: exit=%d items=%+v", res.ExitCode, res.Items)
+	}
+
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 deduplicated git fetch for 3 monorepo skills, got %d", got)
+	}
+
+	_, err := Update(t.Context(), UpdateOptions{
+		HomeDir: homeDir,
+		Skills:  []string{"skill-a", "other"},
+		Ref:     "v1.1.0",
+	})
+	if _, ok := errors.AsType[*UpdateUsageError](err); !ok {
+		t.Fatalf("mixed-repo --ref err = %v, want *UpdateUsageError", err)
+	}
+}
+
+func TestUpdate_LocalSourcePathRefreshGuardAndBareSkip(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "local-skill")
+	writeTestSkill(t, srcDir, "local-skill", "Local v1.")
+
+	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+		t.Fatalf("Add local: %v", err)
+	}
+
+	// Bare update skips local skill with hint and exit 0.
+	resBare := mustUpdate(t, UpdateOptions{HomeDir: homeDir})
+	bareItem := assertSingleItemStatus(t, resBare, 0, UpdateStatusSkippedNonGit)
+
+	if !strings.Contains(bareItem.Hint, "ars update local-skill") {
+		t.Fatalf("expected local refresh hint, got %q", bareItem.Hint)
+	}
+
+	// Explicit update refreshes cleanly with backup.
+	writeTestSkill(t, srcDir, "local-skill", "Local v2.")
+
+	resClean := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"local-skill"}})
+	cleanItem := assertSingleItemStatus(t, resClean, 0, UpdateStatusUpdated)
+
+	if cleanItem.BackupTimestamp == "" {
+		t.Fatalf("expected backup timestamp on local refresh")
+	}
+
+	// Locally edit store copy (preserving lock.json contentHash like ars edit).
+	storeSkillMD := filepath.Join(SkillStorePath(homeDir, "local-skill"), skillMDFilename)
+	if err := os.WriteFile(storeSkillMD, []byte("---\nname: local-skill\ndescription: Store edit.\n---\n"), 0o600); err != nil {
+		t.Fatalf("edit store: %v", err)
+	}
+
+	writeTestSkill(t, srcDir, "local-skill", "Local v3.")
+
+	resEdited := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"local-skill"}})
+	assertSingleItemStatus(t, resEdited, 3, UpdateStatusSkippedEdited)
+
+	// Missing sourceDir yields exit 3 skip.
+	if err := os.RemoveAll(srcDir); err != nil {
+		t.Fatalf("remove sourceDir: %v", err)
+	}
+
+	resMissing := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"local-skill"}, Force: true})
+	assertSingleItemStatus(t, resMissing, 3, UpdateStatusSkippedError)
+}
+
+func TestUpdate_BatchExecChangeGate(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	docRepo := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: doc-skill\ndescription: Doc v1.\n---\n\n# v1\n",
+	}, nil)
+	execRepo := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: exec-skill\ndescription: Exec v1.\n---\n\n# v1\n",
+	}, nil)
+
+	const (
+		docURL  = "https://github.com/example/doc.git"
+		execURL = "https://github.com/example/exec.git"
+	)
+
+	cDoc1 := strings.TrimSpace(runGitTest(t, docRepo.workDir, "rev-parse", "HEAD"))
+	cExec1 := strings.TrimSpace(runGitTest(t, execRepo.workDir, "rev-parse", "HEAD"))
+	installGitSkillFixture(t, homeDir, "doc-skill", docURL, "", "main", false, cDoc1, docRepo.workDir)
+	installGitSkillFixture(t, homeDir, "exec-skill", execURL, "", "main", false, cExec1, execRepo.workDir)
+
+	docRepo.commitFiles(t, "doc v2", map[string]string{
+		skillMDFilename: "---\nname: doc-skill\ndescription: Doc v2.\n---\n\n# v2\n",
+	}, nil)
+	execRepo.commitFiles(t, "exec v2", map[string]string{
+		skillMDFilename: "---\nname: exec-skill\ndescription: Exec v2.\n---\n\n# v2\n",
+	}, map[string]string{
+		"scripts/run.sh": "#!/bin/sh\necho hi\n",
+	})
+
+	fetchFn := mapRepoFetch(map[string]string{
+		docURL:  docRepo.bareDir,
+		execURL: execRepo.bareDir,
+	}, nil)
+
+	// 1. Non-TTY without --yes/--force: *ExecChangeApprovalError with zero store mutations.
+	_, err := Update(t.Context(), UpdateOptions{HomeDir: homeDir, FetchFunc: fetchFn})
+	if execErr, ok := errors.AsType[*ExecChangeApprovalError](err); !ok || len(execErr.Items) != 1 || execErr.Items[0].Skill != "exec-skill" {
+		t.Fatalf("non-TTY exec gate err = %v, want *ExecChangeApprovalError for exec-skill", err)
+	}
+
+	assertLockEntryRefPinned(t, homeDir, "doc-skill", "main", false, cDoc1)
+	assertLockEntryRefPinned(t, homeDir, "exec-skill", "main", false, cExec1)
+
+	// 2. Interactive decline skips exec-skill (exit 3) and commits doc-skill.
+	resDecline := mustUpdate(t, UpdateOptions{
+		HomeDir:   homeDir,
+		FetchFunc: fetchFn,
+		ConfirmExecChanges: func(_ []ExecChangeItem) (bool, error) {
+			return false, nil
+		},
+	})
+
+	assertBatchStatuses(t, resDecline, 3, map[string]UpdateStatus{
+		"doc-skill":  UpdateStatusUpdated,
+		"exec-skill": UpdateStatusSkippedExec,
+	})
+
+	// 3. --yes approves exec-skill and succeeds with exit 0.
+	resYes := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Yes: true, FetchFunc: fetchFn})
+	assertBatchStatuses(t, resYes, 0, map[string]UpdateStatus{
+		"doc-skill":  UpdateStatusUpToDate,
+		"exec-skill": UpdateStatusUpdated,
+	})
+}
+
+func assertBatchStatuses(t *testing.T, res UpdateResult, wantExit int, want map[string]UpdateStatus) {
+	t.Helper()
+
+	if res.ExitCode != wantExit {
+		t.Fatalf("exit = %d, want %d", res.ExitCode, wantExit)
+	}
+
+	got := make(map[string]UpdateStatus, len(res.Items))
+	for _, it := range res.Items {
+		got[it.Skill] = it.Status
+	}
+
+	for skill, wantStatus := range want {
+		if got[skill] != wantStatus {
+			t.Fatalf("status[%s] = %s, want %s (all: %+v)", skill, got[skill], wantStatus, got)
+		}
+	}
+}
+
+func TestUpdate_ConcurrentLockDrift(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repo := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: drift-skill\ndescription: v1.\n---\n\n# v1\n",
+	}, nil)
+
+	const fakeURL = "https://github.com/example/drift.git"
+
+	c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
+	installGitSkillFixture(t, homeDir, "drift-skill", fakeURL, "", "main", false, c1, repo.workDir)
+
+	repo.commitFiles(t, "v2", map[string]string{
+		skillMDFilename: "---\nname: drift-skill\ndescription: v2.\n---\n\n# v2\n",
+	}, nil)
+
+	res := mustUpdate(t, UpdateOptions{
+		HomeDir:   homeDir,
+		Skills:    []string{"drift-skill"},
+		FetchFunc: mapRepoFetch(map[string]string{fakeURL: repo.bareDir}, nil),
+		BeforeLockHook: func() error {
+			return os.WriteFile(
+				filepath.Join(SkillStorePath(homeDir, "drift-skill"), skillMDFilename),
+				[]byte("---\nname: drift-skill\ndescription: concurrent.\n---\n"),
+				0o600,
+			)
+		},
+	})
+	assertSingleItemStatus(t, res, 3, UpdateStatusSkippedDrift)
+}
+
+func TestUpdate_ValidationErrors(t *testing.T) {
+	t.Parallel()
+
+	const localSkill = "loc"
+
+	homeDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), localSkill)
+	writeTestSkill(t, srcDir, localSkill, "Local skill.")
+
+	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+		t.Fatalf("Add local: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		opts UpdateOptions
+	}{
+		{
+			name: "ref and unpin mutually exclusive",
+			opts: UpdateOptions{HomeDir: homeDir, Skills: []string{localSkill}, Ref: "v1", Unpin: true},
+		},
+		{
+			name: "ref without skills",
+			opts: UpdateOptions{HomeDir: homeDir, Ref: "v1"},
+		},
+		{
+			name: "unpin without skills",
+			opts: UpdateOptions{HomeDir: homeDir, Unpin: true},
+		},
+		{
+			name: "ref on non-git skill",
+			opts: UpdateOptions{HomeDir: homeDir, Skills: []string{localSkill}, Ref: "v1"},
+		},
+		{
+			name: "unpin on non-git skill",
+			opts: UpdateOptions{HomeDir: homeDir, Skills: []string{localSkill}, Unpin: true},
+		},
+		{
+			name: "leading dash ref",
+			opts: UpdateOptions{HomeDir: homeDir, Skills: []string{localSkill}, Ref: "--upload-pack=evil"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := Update(t.Context(), tc.opts)
+			if _, ok := errors.AsType[*UpdateUsageError](err); !ok {
+				t.Fatalf("Update(%s) err = %v, want *UpdateUsageError", tc.name, err)
+			}
+		})
+	}
+
+	_, err := Update(t.Context(), UpdateOptions{HomeDir: homeDir, Skills: []string{"locc"}})
+	if notFound, ok := errors.AsType[*SkillNotFoundError](err); !ok {
+		t.Fatalf("unknown skill err = %v, want *SkillNotFoundError", err)
+	} else if len(notFound.Suggestions) == 0 || notFound.Suggestions[0] != localSkill {
+		t.Fatalf("expected fuzzy suggestion %q, got %v", localSkill, notFound.Suggestions)
+	}
+}

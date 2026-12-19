@@ -1,0 +1,593 @@
+// File cmd_add.go implements the "ars add" command for installing skills from
+// local directories, Git repositories, Git web URLs, and skills.sh URLs.
+
+package cli
+
+import (
+	"ars/internal/gitx"
+	"ars/internal/library"
+	"ars/internal/naming"
+	"bufio"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"strings"
+)
+
+const (
+	cmdAddName  = "add"
+	flagSkill   = "skill"
+	flagRef     = "ref"
+	flagSubpath = "subpath"
+)
+
+// addCommandSpec returns the commandSpec for "ars add".
+func addCommandSpec() commandSpec {
+	return commandSpec{
+		name:    cmdAddName,
+		summary: "Install one or more skills into the library from a local path or Git source",
+		usage:   "ars add <source> [--name <name>] [--skill <name>...] [--all] [--ref <ref>] [--subpath <dir>] [--enable] [--force]",
+		flags: []FlagDef{
+			{
+				Long:  flagName,
+				Kind:  FlagString,
+				Usage: "Override installed store name (single skill only)",
+			},
+			{
+				Long:  flagSkill,
+				Short: "s",
+				Kind:  FlagStringSlice,
+				Usage: "Select skill from a multi-skill source (repeatable)",
+			},
+			{
+				Long:  flagAll,
+				Short: "a",
+				Kind:  FlagBool,
+				Usage: "Install all discovered skills",
+			},
+			{
+				Long:  flagRef,
+				Kind:  FlagString,
+				Usage: "Git branch, tag, or commit SHA",
+			},
+			{
+				Long:  flagSubpath,
+				Kind:  FlagString,
+				Usage: "Relative subdirectory inside a Git repository",
+			},
+			{
+				Long:  flagEnable,
+				Short: "e",
+				Kind:  FlagBool,
+				Usage: "Immediately enable installed skill(s) in the current project",
+			},
+			{
+				Long:  flagForce,
+				Short: "f",
+				Kind:  FlagBool,
+				Usage: "Back up and overwrite same-source skill with changed content",
+			},
+		},
+		run: runAdd,
+	}
+}
+
+// runAdd handles "ars add <source>".
+func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
+	if len(parsed.Positionals) != 1 {
+		return &UsageError{
+			Message: "add requires exactly one <source> argument",
+			Hint:    "usage: ars add <source> [--skill <name>...] [--all] [--enable]",
+		}
+	}
+
+	homeDir, err := resolveHomeDir(env.global)
+	if err != nil {
+		return err
+	}
+
+	workDir, err := resolveWorkDir(env.global)
+	if err != nil {
+		return err
+	}
+
+	// Always detect an enclosing project so we can either apply --enable or
+	// print the post-install activation hint when --enable is omitted.
+	projectRoot, err := optionalProjectRoot(env.global, true)
+	if err != nil {
+		return err
+	}
+
+	nameOverride, err := parseOptionalNameFlag(parsed)
+	if err != nil {
+		return err
+	}
+
+	opts := library.AddOptions{
+		HomeDir:      homeDir,
+		RawSource:    parsed.Positionals[0],
+		NameOverride: nameOverride,
+		Ref:          parsed.Strings[flagRef],
+		Subpath:      parsed.Strings[flagSubpath],
+		Cwd:          workDir,
+		ProjectRoot:  projectRoot,
+		Skills:       parsed.StringSlices[flagSkill],
+		All:          parsed.Bools[flagAll],
+		Enable:       parsed.Bools[flagEnable],
+		Force:        parsed.Bools[flagForce],
+		Yes:          env.global.Yes,
+		DryRun:       env.global.DryRun,
+	}
+
+	if env.stdinIsTTY && !env.global.JSON {
+		opts.SelectCandidates = func(candidates []library.DiscoveredSkill, existing map[string]struct{}) ([]library.SelectedCandidate, error) {
+			return pickAddCandidates(env, candidates, existing)
+		}
+		opts.ReviewRemote = func(review library.RemoteReviewSummary) error {
+			return promptRemoteReview(env, review)
+		}
+	}
+
+	res, err := library.Add(ctx, opts)
+	if err != nil {
+		return handleAddError(env, parsed, err)
+	}
+
+	return writeAddOutput(env, res)
+}
+
+// parseOptionalNameFlag validates that an explicitly supplied --name flag is
+// non-empty.
+func parseOptionalNameFlag(parsed *ParsedFlags) (string, error) {
+	raw, ok := parsed.Strings[flagName]
+	if !ok {
+		return "", nil
+	}
+
+	if strings.TrimSpace(raw) == "" {
+		return "", &UsageError{
+			Message: "--name cannot be empty",
+			Hint:    "pass a valid kebab-case skill name",
+		}
+	}
+
+	return raw, nil
+}
+
+// pickAddCandidates runs the interactive TTY multi-select picker for
+// multi-skill sources, offering an inline rename prompt for different-source
+// conflicts.
+func pickAddCandidates(
+	env *runEnv,
+	candidates []library.DiscoveredSkill,
+	existing map[string]struct{},
+) ([]library.SelectedCandidate, error) {
+	items := buildAddPickerItems(candidates)
+
+	reserved := maps.Clone(existing)
+	if reserved == nil {
+		reserved = make(map[string]struct{})
+	}
+
+	selections, err := runPickerWithScanner(env.scanner(), env.stderr, items, PickerOptions{
+		Title:       "Select skills to install",
+		MultiSelect: true,
+		OnConflictRename: func(item PickerItem, scanner *bufio.Scanner, stderr io.Writer) (string, error) {
+			return promptConflictRename(item.Name, reserved, scanner, stderr)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]library.SelectedCandidate, 0, len(selections))
+	for _, sel := range selections {
+		out = append(out, library.SelectedCandidate{
+			Candidate:  candidates[sel.Index],
+			ChosenName: sel.ChosenName,
+		})
+	}
+
+	return out, nil
+}
+
+// buildAddPickerItems converts discovered skills into picker rows with status
+// badges and collision flags.
+func buildAddPickerItems(candidates []library.DiscoveredSkill) []PickerItem {
+	dirCounts := make(map[string]int, len(candidates))
+	for _, c := range candidates {
+		dirCounts[c.DirName]++
+	}
+
+	items := make([]PickerItem, 0, len(candidates))
+	for _, c := range candidates {
+		badge := ""
+		if c.Status != library.StatusNew {
+			badge = string(c.Status)
+		}
+
+		meta := ""
+		if dirCounts[c.DirName] > 1 && c.RelSubpath != "" {
+			meta = c.RelSubpath
+		}
+
+		items = append(items, PickerItem{
+			Name:        cmp.Or(c.StoreName, c.DirName),
+			Description: c.Description,
+			Badge:       badge,
+			Meta:        meta,
+			Conflict:    c.Status == library.StatusConflictDifferentSource,
+		})
+	}
+
+	return items
+}
+
+// promptConflictRename interactively prompts for an alternate valid store name
+// when a user selects a [conflict: different source] row in the TTY picker.
+func promptConflictRename(
+	conflictingName string,
+	reserved map[string]struct{},
+	scanner *bufio.Scanner,
+	stderr io.Writer,
+) (string, error) {
+	for {
+		_, _ = fmt.Fprintf(
+			stderr,
+			"Skill %q already exists from a different source. Enter alternate name (or 'q' to abort): ",
+			conflictingName,
+		)
+
+		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				return "", &RuntimeError{Message: fmt.Sprintf("read rename input: %v", err), Err: err}
+			}
+
+			_, _ = fmt.Fprintln(stderr, "Aborted.")
+
+			return "", &AbortError{}
+		}
+
+		line := strings.TrimSpace(scanner.Text())
+		if line == "q" || line == "Q" {
+			_, _ = fmt.Fprintln(stderr, "Aborted.")
+
+			return "", &AbortError{}
+		}
+
+		if err := naming.ValidateSkillName(line); err != nil {
+			_, _ = fmt.Fprintf(stderr, "Invalid skill name %q: %v\n", line, err)
+
+			continue
+		}
+
+		if _, taken := reserved[line]; taken {
+			_, _ = fmt.Fprintf(stderr, "Skill name %q is already in use; choose another name.\n", line)
+
+			continue
+		}
+
+		reserved[line] = struct{}{}
+
+		return line, nil
+	}
+}
+
+// promptRemoteReview displays the single-batch remote safety review summary on
+// stderr and prompts once for confirmation.
+func promptRemoteReview(env *runEnv, review library.RemoteReviewSummary) error {
+	shortSHA := review.Commit
+	if len(shortSHA) > 12 {
+		shortSHA = shortSHA[:12]
+	}
+
+	_, _ = fmt.Fprintf(env.stderr, "Remote install review:\n")
+	_, _ = fmt.Fprintf(env.stderr, "  Source: %s (%s @ %s)\n", review.SourceURL, review.Ref, shortSHA)
+
+	for _, s := range review.Skills {
+		label := s.StoreName
+		if s.OriginalName != "" && s.OriginalName != s.StoreName {
+			label = fmt.Sprintf("%s (from %s)", s.StoreName, s.OriginalName)
+		}
+
+		_, _ = fmt.Fprintf(env.stderr, "  Skill:  %s (%d file(s), %d bytes)\n", label, s.FileCount, s.TotalBytes)
+
+		if s.Description != "" {
+			_, _ = fmt.Fprintf(env.stderr, "    Description: %s\n", s.Description)
+		}
+
+		if len(s.ExecutableFiles) > 0 {
+			_, _ = fmt.Fprintf(env.stderr, "    Executable files: %s\n", strings.Join(s.ExecutableFiles, ", "))
+		}
+	}
+
+	question := "Install these skills?"
+	if len(review.Skills) == 1 {
+		question = "Install this skill?"
+	}
+
+	return confirmPrompt(env, question)
+}
+
+// writeAddOutput renders human or JSON output for "ars add".
+func writeAddOutput(env *runEnv, res library.AddResult) error {
+	if res.EnableResult != nil {
+		emitVerboseSymlinkActions(env, res.EnableResult.Actions)
+		emitVerboseExcludeSkippedNoGit(env, res.EnableResult.ExcludeSkippedNoGit)
+	}
+
+	if env.global.JSON {
+		return writeAddJSON(env, res)
+	}
+
+	if !env.global.Quiet {
+		for _, note := range res.Notes {
+			_, _ = fmt.Fprintf(env.stderr, "%s\n", note)
+		}
+
+		if err := writeAddHumanLines(env, res); err != nil {
+			return err
+		}
+	}
+
+	for _, w := range res.Warnings {
+		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
+	}
+
+	return finalizeOptionalEnableHuman(env, res.EnableResult)
+}
+
+// writeAddHumanLines prints human-readable lines for installed/updated/noop
+// skills and project enable hints.
+func writeAddHumanLines(env *runEnv, res library.AddResult) error {
+	prefix := ""
+	if res.DryRun {
+		prefix = dryRunPrefix
+	}
+
+	for _, s := range res.Skills {
+		if err := writeOneAddSkillLine(env.stdout, prefix, res.DryRun, s); err != nil {
+			return err
+		}
+	}
+
+	if res.OutsideProjectHint != "" {
+		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, res.OutsideProjectHint); err != nil {
+			return fmt.Errorf("write outside-project hint: %w", err)
+		}
+	}
+
+	if res.InsideProjectHint != "" {
+		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, res.InsideProjectHint); err != nil {
+			return fmt.Errorf("write inside-project hint: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// writeOneAddSkillLine writes the status, backup, and affected-project lines
+// for one skill in AddResult.
+func writeOneAddSkillLine(w io.Writer, prefix string, dryRun bool, s library.AddSkillResult) error {
+	var line string
+
+	switch s.Status {
+	case "noop":
+		line = fmt.Sprintf("Skill %q is already installed", s.Skill)
+	case "ref-updated":
+		if dryRun {
+			line = fmt.Sprintf("Would update ref pin for %q to %s", s.Skill, s.Ref)
+		} else {
+			line = fmt.Sprintf("Updated ref pin for %q to %s", s.Skill, s.Ref)
+		}
+	case "updated":
+		if dryRun {
+			line = fmt.Sprintf("Would overwrite %q (%s)", s.Skill, s.Kind)
+		} else {
+			line = fmt.Sprintf("Overwrote %q (%s)", s.Skill, s.Kind)
+		}
+	default:
+		if dryRun {
+			line = fmt.Sprintf("Would install %q (%s)", s.Skill, s.Kind)
+		} else {
+			line = fmt.Sprintf("Installed %q (%s)", s.Skill, s.Kind)
+		}
+	}
+
+	if _, err := fmt.Fprintf(w, "%s%s\n", prefix, line); err != nil {
+		return fmt.Errorf("write add output: %w", err)
+	}
+
+	if s.BackupTimestamp != "" {
+		if _, err := fmt.Fprintf(w, "%sSaved add-force backup: %s\n", prefix, s.BackupTimestamp); err != nil {
+			return fmt.Errorf("write backup line: %w", err)
+		}
+	}
+
+	if s.Status == "updated" {
+		if _, err := fmt.Fprintf(w, "%sAffected registered projects: %d\n", prefix, len(s.AffectedProjects)); err != nil {
+			return fmt.Errorf("write affected projects count: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// writeAddJSON writes the standard MutatingEnvelope for "ars add --json".
+func writeAddJSON(env *runEnv, res library.AddResult) error {
+	envelope := NewMutatingEnvelope(cmdAddName, res.DryRun)
+	envelope.Actions = append(envelope.Actions, toLibraryActionItems(res.Actions)...)
+	envelope.Warnings = append(envelope.Warnings, res.Notes...)
+	envelope.Warnings = append(envelope.Warnings, res.Warnings...)
+
+	if res.OutsideProjectHint != "" {
+		envelope.Warnings = append(envelope.Warnings, res.OutsideProjectHint)
+	}
+
+	if res.InsideProjectHint != "" {
+		envelope.Warnings = append(envelope.Warnings, res.InsideProjectHint)
+	}
+
+	for _, s := range res.Skills {
+		if s.Status == "updated" {
+			for _, p := range s.AffectedProjects {
+				envelope.Projects = append(envelope.Projects, ProjectResult{
+					Path:   p,
+					Status: "synced",
+					Detail: fmt.Sprintf("references updated store skill %q", s.Skill),
+				})
+			}
+		}
+	}
+
+	hasConflicts := appendEnableToEnvelope(&envelope, res.EnableResult)
+
+	if err := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); err != nil {
+		return fmt.Errorf("write add json: %w", err)
+	}
+
+	if hasConflicts {
+		return &FindingsError{}
+	}
+
+	return nil
+}
+
+// handleAddError maps library.Add domain errors to stable CLI exit codes.
+func handleAddError(env *runEnv, parsed *ParsedFlags, err error) error {
+	if _, ok := errors.AsType[*AbortError](err); ok {
+		return err
+	}
+
+	if colErr, ok := errors.AsType[*library.AddCollisionError](err); ok {
+		return handleAddCollisionError(env, colErr)
+	}
+
+	if _, ok := errors.AsType[*library.LockDriftError](err); ok {
+		return handleLibraryMutationError(env, cmdAddName, env.global.DryRun, err)
+	}
+
+	if _, ok := errors.AsType[*library.RemoteReviewRequiredError](err); ok {
+		return &UsageError{
+			Message: err.Error(),
+			Hint:    "re-run: " + buildAddYesRerunCommand(parsed),
+		}
+	}
+
+	return handleLibraryMutationError(env, cmdAddName, env.global.DryRun, mapAddUsageOrRuntimeError(err))
+}
+
+// handleAddCollisionError emits a JSON MutatingEnvelope (when --json is active)
+// and stderr diagnostics for exit-3 store collisions.
+func handleAddCollisionError(env *runEnv, colErr *library.AddCollisionError) error {
+	if env.global.JSON {
+		envelope := NewMutatingEnvelope(cmdAddName, env.global.DryRun)
+		envelope.Errors = append(envelope.Errors, colErr.Error())
+
+		if colErr.Hint != "" {
+			envelope.Warnings = append(envelope.Warnings, colErr.Hint)
+		}
+
+		if writeErr := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); writeErr != nil {
+			return &RuntimeError{Message: writeErr.Error(), Err: writeErr}
+		}
+	}
+
+	_, _ = fmt.Fprintf(env.stderr, "ars: %s\n", colErr.Error())
+
+	if colErr.Hint != "" {
+		_, _ = fmt.Fprintf(env.stderr, "Hint: %s\n", colErr.Hint)
+	}
+
+	return &FindingsError{}
+}
+
+// mapAddUsageOrRuntimeError translates Add usage/validation errors to
+// UsageError (exit 2) and leaves runtime/git/security errors as RuntimeError.
+func mapAddUsageOrRuntimeError(err error) error {
+	if srcErr, ok := errors.AsType[*gitx.SourceError](err); ok {
+		return &UsageError{Message: srcErr.Message, Hint: srcErr.Hint}
+	}
+
+	if _, ok := errors.AsType[*library.NoSkillsFoundError](err); ok {
+		return &UsageError{Message: err.Error()}
+	}
+
+	if _, ok := errors.AsType[*library.SkillSelectorError](err); ok {
+		return &UsageError{Message: err.Error()}
+	}
+
+	if _, ok := errors.AsType[*library.SelectorRequiredError](err); ok {
+		return &UsageError{Message: err.Error()}
+	}
+
+	if _, ok := errors.AsType[*library.SelectorFlagConflictError](err); ok {
+		return &UsageError{Message: err.Error()}
+	}
+
+	if _, ok := errors.AsType[*library.NameOverrideMultipleError](err); ok {
+		return &UsageError{Message: err.Error()}
+	}
+
+	if dupErr, ok := errors.AsType[*library.DuplicateStoreNameError](err); ok {
+		hint := ""
+		if len(dupErr.RelPaths) > 0 {
+			hint = fmt.Sprintf("install individually with '--skill %s --name <alt>'", dupErr.RelPaths[0])
+		}
+
+		return &UsageError{Message: dupErr.Error(), Hint: hint}
+	}
+
+	if nameErr, ok := errors.AsType[*library.InvalidSkillNameError](err); ok {
+		return &UsageError{
+			Message: nameErr.Error(),
+			Hint:    "pass '--name <valid-name>' with a kebab-case name",
+		}
+	}
+
+	return mapLibraryError(err)
+}
+
+// buildAddYesRerunCommand formats a copy-pasteable re-run command with --yes
+// appended for non-TTY remote installs.
+func buildAddYesRerunCommand(parsed *ParsedFlags) string {
+	parts := []string{"ars", cmdAddName}
+	if len(parsed.Positionals) > 0 {
+		parts = append(parts, parsed.Positionals[0])
+	}
+
+	if v := parsed.Strings[flagName]; v != "" {
+		parts = append(parts, "--name", v)
+	}
+
+	for _, s := range parsed.StringSlices[flagSkill] {
+		parts = append(parts, "--skill", s)
+	}
+
+	if parsed.Bools[flagAll] {
+		parts = append(parts, "--all")
+	}
+
+	if v := parsed.Strings[flagRef]; v != "" {
+		parts = append(parts, "--ref", v)
+	}
+
+	if v := parsed.Strings[flagSubpath]; v != "" {
+		parts = append(parts, "--subpath", v)
+	}
+
+	if parsed.Bools[flagEnable] {
+		parts = append(parts, "--enable")
+	}
+
+	if parsed.Bools[flagForce] {
+		parts = append(parts, "--force")
+	}
+
+	parts = append(parts, "--yes")
+
+	return strings.Join(parts, " ")
+}

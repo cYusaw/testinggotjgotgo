@@ -1,0 +1,185 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestCLI_AddLocalAndEnableAndJSON(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	skillDir := filepath.Join(t.TempDir(), "my-skill")
+	writeAddTestSkill(t, skillDir, "my-skill", "CLI test skill.")
+
+	// Initialize project first.
+	code, _, stderr := runCLIForTest(t, []string{testFlagHome, homeDir, "-C", projDir, testCmdInit}, "", false)
+	if code != ExitOK {
+		t.Fatalf("init exit = %d, stderr=%s", code, stderr)
+	}
+
+	// Add with --enable and --json.
+	code, stdout, stderr := runCLIForTest(
+		t,
+		[]string{testFlagHome, homeDir, "-C", projDir, cmdAddName, skillDir, "--enable", testJSONArg},
+		"",
+		false,
+	)
+	if code != ExitOK {
+		t.Fatalf("add --enable --json exit = %d, stdout=%s, stderr=%s", code, stdout, stderr)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal add json: %v\n%s", err, stdout)
+	}
+
+	if env.Command != cmdAddName || env.DryRun || len(env.Actions) == 0 {
+		t.Fatalf("unexpected add json envelope: %+v", env)
+	}
+}
+
+func TestCLI_AddTTYMultiSelectWithConflictRename(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	// Pre-install "alpha" as authored skill so multi-skill source conflicts.
+	code, _, stderr := runCLIForTest(t, []string{testFlagHome, homeDir, cmdNewName, "alpha"}, "", false)
+	if code != ExitOK {
+		t.Fatalf("new alpha exit = %d, stderr=%s", code, stderr)
+	}
+
+	srcRoot := t.TempDir()
+	writeAddTestSkill(t, filepath.Join(srcRoot, "alpha"), "alpha", "Conflicting alpha.")
+	writeAddTestSkill(t, filepath.Join(srcRoot, "beta"), "beta", "Fresh beta.")
+
+	// Select "1,2" in picker, then rename conflicting item 1 to "alpha-alt".
+	code, stdout, stderr := runCLIForTest(
+		t,
+		[]string{testFlagHome, homeDir, cmdAddName, srcRoot},
+		"1,2\nalpha-alt\n",
+		true,
+	)
+	if code != ExitOK {
+		t.Fatalf("add TTY conflict rename exit = %d, stdout=%s, stderr=%s", code, stdout, stderr)
+	}
+
+	if !strings.Contains(stdout, `"alpha-alt"`) || !strings.Contains(stdout, `"beta"`) {
+		t.Fatalf("expected alpha-alt and beta installed, got stdout=%s", stdout)
+	}
+}
+
+//nolint:paralleltest // uses t.Setenv for GIT_CONFIG_GLOBAL offline repo redirect
+func TestCLI_AddRemoteReviewPromptAndNonTTY(t *testing.T) {
+	bareDir := createCLIBareGitRepo(t, "remote-skill")
+	repoURL := "https://github.com/acme/remote-skill.git"
+	configureCLIOfflineGitRedirect(t, repoURL, bareDir)
+
+	homeDir := t.TempDir()
+
+	// Non-TTY without --yes exits 2 with copy-pasteable --yes hint.
+	code, _, stderr := runCLIForTest(t, []string{testFlagHome, homeDir, cmdAddName, repoURL}, "", false)
+	if code != ExitUsage || !strings.Contains(stderr, "--yes") {
+		t.Fatalf("add remote non-TTY exit = %d, stderr=%s (want exit 2 + --yes hint)", code, stderr)
+	}
+
+	// TTY declining review prompt prints Aborted. and exits 3.
+	code, _, stderr = runCLIForTest(t, []string{testFlagHome, homeDir, cmdAddName, repoURL}, "n\n", true)
+	if code != ExitFindings || !strings.Contains(stderr, "Aborted.") {
+		t.Fatalf("add remote decline exit = %d, stderr=%s (want exit 3 + Aborted.)", code, stderr)
+	}
+
+	// TTY approving review prompt installs cleanly.
+	code, stdout, stderr := runCLIForTest(t, []string{testFlagHome, homeDir, cmdAddName, repoURL}, "y\n", true)
+	if code != ExitOK || !strings.Contains(stdout, `"remote-skill"`) {
+		t.Fatalf("add remote approve exit = %d, stdout=%s, stderr=%s", code, stdout, stderr)
+	}
+}
+
+func runCLIForTest(t *testing.T, args []string, stdinText string, isTTY bool) (int, string, string) {
+	t.Helper()
+
+	var (
+		stdout bytes.Buffer
+		stderr bytes.Buffer
+	)
+
+	tty := isTTY
+	code := runWithOptions(t.Context(), args, runOptions{
+		stdin:       strings.NewReader(stdinText),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		stdinIsTTY:  &tty,
+		stdoutIsTTY: &tty,
+	})
+
+	return code, stdout.String(), stderr.String()
+}
+
+func writeAddTestSkill(t *testing.T, dir, name, desc string) {
+	t.Helper()
+
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+
+	content := "---\nname: " + name + "\ndescription: " + desc + "\n---\n# " + name + "\nBody.\n"
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+}
+
+func createCLIBareGitRepo(t *testing.T, repoName string) string {
+	t.Helper()
+
+	base := t.TempDir()
+	bareDir := filepath.Join(base, repoName+".git")
+	workDir := filepath.Join(base, "work")
+
+	runAddTestGit(t, base, testCmdInit, "--bare", "--initial-branch=main", bareDir)
+	runAddTestGit(t, base, testCmdInit, "--initial-branch=main", workDir)
+	runAddTestGit(t, workDir, "config", "user.email", "test@example.com")
+	runAddTestGit(t, workDir, "config", "user.name", "Test User")
+	runAddTestGit(t, workDir, "remote", cmdAddName, "origin", bareDir)
+
+	writeAddTestSkill(t, workDir, repoName, "Remote test skill.")
+	runAddTestGit(t, workDir, cmdAddName, "-A")
+	runAddTestGit(t, workDir, "commit", "-m", testCmdInit)
+	runAddTestGit(t, workDir, "push", "-u", "origin", "main")
+
+	return bareDir
+}
+
+func configureCLIOfflineGitRedirect(t *testing.T, remoteURL, bareDir string) {
+	t.Helper()
+
+	cfg := "[url \"" + bareDir + "\"]\n\tinsteadOf = " + remoteURL + "\n"
+	cfgPath := filepath.Join(t.TempDir(), "gitconfig")
+
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatalf("write gitconfig: %v", err)
+	}
+
+	t.Setenv("GIT_CONFIG_GLOBAL", cfgPath)
+}
+
+func runAddTestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+
+	//nolint:gosec // test helper runs git with fixture arguments
+	cmd := exec.CommandContext(context.Background(), "git", args...)
+	cmd.Dir = dir
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+}

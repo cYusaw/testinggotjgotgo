@@ -139,6 +139,7 @@ func resolveTTY(stream any, override *bool) bool {
 // defaultRegistry builds the built-in top-level command table.
 func defaultRegistry() map[string]commandSpec {
 	return map[string]commandSpec{
+		"add":     addCommandSpec(),
 		"backups": backupsCommandSpec(),
 		"budget":  budgetCommandSpec(),
 		"config":  configCommandSpec(),
@@ -151,6 +152,7 @@ func defaultRegistry() map[string]commandSpec {
 		"new":     newCommandSpec(),
 		"path":    pathCommandSpec(),
 		"profile": profileCommandSpec(),
+		"remove":  removeCommandSpec(),
 		"restore": restoreCommandSpec(),
 		"targets": targetsCommandSpec(),
 		cmdHelpName: {

@@ -11,7 +11,10 @@ import (
 	"testing"
 )
 
-const testUpdateSkillMD = "SKILL.md"
+const (
+	testUpdateSkillMD = "SKILL.md"
+	testFlagRef       = "--ref"
+)
 
 type cliUpdateRepo struct {
 	bareDir string
@@ -122,7 +125,7 @@ func TestCLI_Update_EmptyStdinAndFlagValidation(t *testing.T) {
 	// Empty stdin with --ref exits 0 as no-op and emits empty MutatingEnvelope under --json.
 	stdout, _ := mustRunCLI(
 		t,
-		[]string{testFlagHome, homeDir, cmdUpdateName, "-", "--ref", "v1.0.0", testFlagJSON},
+		[]string{testFlagHome, homeDir, cmdUpdateName, "-", testFlagRef, "v1.0.0", testFlagJSON},
 		"\n  \r\n",
 		false,
 		ExitOK,
@@ -141,7 +144,7 @@ func TestCLI_Update_EmptyStdinAndFlagValidation(t *testing.T) {
 	mustRunCLI(t, []string{testFlagHome, homeDir, "up", "-", "--unpin"}, "", false, ExitOK)
 
 	// Empty stdin with BOTH --ref and --unpin MUST exit 2 (flag conflict checked before stdin).
-	mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "-", "--ref", "v1.0.0", "--unpin"}, "", false, ExitUsage)
+	mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "-", testFlagRef, "v1.0.0", "--unpin"}, "", false, ExitUsage)
 }
 
 func TestCLI_Update_LocalRefreshDiffDryRunAndAlias(t *testing.T) {
@@ -254,5 +257,57 @@ func TestCLI_Update_GitBatchExecGateAndInteractiveDecline(t *testing.T) {
 	stdout, _ = mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "--yes"}, "", false, ExitOK)
 	if !strings.Contains(stdout, "Updated exec-skill") {
 		t.Fatalf("expected Updated exec-skill, got stdout=%q", stdout)
+	}
+}
+
+func TestCLI_Update_StdinErrorsQuietAndJSONFindings(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	// Invalid --ref syntax fails fast with exit 2 even on empty "-" stdin.
+	mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "-", testFlagRef, "-bad"}, "", false, ExitUsage)
+	mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "-", testFlagRef, "bad ref"}, "", false, ExitUsage)
+
+	// "-" on a TTY or combined with explicit args fails with exit 2.
+	mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "-"}, "", true, ExitUsage)
+	mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "-", "other"}, "", false, ExitUsage)
+
+	// Add a local skill, edit it in store, and verify --quiet suppresses warnings/hints on stderr
+	// while --json emits MutatingEnvelope on exit 3.
+	srcDir := filepath.Join(t.TempDir(), "quiet-skill")
+	if err := os.MkdirAll(srcDir, 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(srcDir, testUpdateSkillMD), []byte("---\nname: quiet-skill\ndescription: v1.\n---\n"), 0o600); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+
+	mustRunCLI(t, []string{testFlagHome, homeDir, cmdAddName, srcDir}, "", false, ExitOK)
+
+	storeMD := filepath.Join(library.SkillStorePath(homeDir, "quiet-skill"), testUpdateSkillMD)
+	if err := os.WriteFile(storeMD, []byte("---\nname: quiet-skill\ndescription: edited.\n---\n"), 0o600); err != nil {
+		t.Fatalf("edit store: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(srcDir, testUpdateSkillMD), []byte("---\nname: quiet-skill\ndescription: v2.\n---\n"), 0o600); err != nil {
+		t.Fatalf("write v2: %v", err)
+	}
+
+	stdout, stderr := mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "quiet-skill", "--quiet"}, "", false, ExitFindings)
+	if stdout != "" || stderr != "" {
+		t.Fatalf("--quiet should suppress stdout and warnings/hints on stderr; got stdout=%q stderr=%q", stdout, stderr)
+	}
+
+	stdout, _ = mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "quiet-skill", testFlagJSON}, "", false, ExitFindings)
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal exit 3 JSON: %v\n%s", err, stdout)
+	}
+
+	if env.Command != cmdUpdateName || len(env.Warnings) == 0 {
+		t.Fatalf("expected MutatingEnvelope with warnings on exit 3, got %+v", env)
 	}
 }

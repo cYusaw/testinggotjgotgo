@@ -629,3 +629,184 @@ func TestUpdate_ValidationErrors(t *testing.T) {
 		t.Fatalf("expected fuzzy suggestion %q, got %v", localSkill, notFound.Suggestions)
 	}
 }
+
+func TestUpdate_LocalSourcePathEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "local-edge")
+	writeTestSkill(t, srcDir, "local-edge", "v1.")
+
+	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	// Symlink pointing inside ~/.ars/store/ must be rejected with exit 3.
+	storeLink := filepath.Join(t.TempDir(), "store-link")
+	if err := os.Symlink(SkillStorePath(homeDir, "local-edge"), storeLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	// Regular file (not a directory) must be rejected with exit 3.
+	notDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notDir, []byte("file"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	// Directory missing SKILL.md must be rejected with exit 3.
+	noManifest := t.TempDir()
+
+	for _, tc := range []struct {
+		name       string
+		sourcePath string
+	}{
+		{name: "unset sourcePath", sourcePath: ""},
+		{name: "symlink inside store", sourcePath: storeLink},
+		{name: "not a directory", sourcePath: notDir},
+		{name: "missing SKILL.md", sourcePath: noManifest},
+	} {
+		setLocalSourcePathForTest(t, homeDir, "local-edge", tc.sourcePath)
+
+		res := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"local-edge"}})
+		assertSingleItemStatus(t, res, 3, UpdateStatusSkippedError)
+	}
+}
+
+func setLocalSourcePathForTest(t *testing.T, homeDir, skill, sourcePath string) {
+	t.Helper()
+
+	lf, err := schema.LoadLockFile(LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("LoadLockFile: %v", err)
+	}
+
+	e := lf.Skills[skill]
+	e.SourcePath = sourcePath
+	lf.Skills[skill] = e
+
+	if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+}
+
+func TestUpdate_ContainmentRejectsEscapingSymlink(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "escape-skill")
+	writeTestSkill(t, srcDir, "escape-skill", "v1.")
+
+	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+
+	if err := os.Symlink(outside, filepath.Join(srcDir, "leak.txt")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	res := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"escape-skill"}})
+	assertSingleItemStatus(t, res, 3, UpdateStatusSkippedError)
+}
+
+func TestUpdate_DiffOnLocallyEditedAndZeroWrites(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "diff-edited")
+	writeTestSkill(t, srcDir, "diff-edited", "v1.")
+
+	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	// Remove .staging created by Add so we can verify --diff/--dry-run create zero files under ~/.ars/.
+	_ = os.RemoveAll(StagingRootDir(homeDir))
+
+	storeMD := filepath.Join(SkillStorePath(homeDir, "diff-edited"), skillMDFilename)
+	if err := os.WriteFile(storeMD, []byte("---\nname: diff-edited\ndescription: local edit.\n---\n"), 0o600); err != nil {
+		t.Fatalf("local edit: %v", err)
+	}
+
+	writeTestSkill(t, srcDir, "diff-edited", "v2.")
+
+	resDiff := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"diff-edited"}, Diff: true})
+	item := assertSingleItemStatus(t, resDiff, 0, UpdateStatusUpdated)
+
+	if !strings.Contains(item.Diff, "v2.") || !strings.Contains(item.Hint, "--force") {
+		t.Fatalf("expected diff and --force hint, got diff=%q hint=%q", item.Diff, item.Hint)
+	}
+
+	if _, err := os.Stat(StagingRootDir(homeDir)); !os.IsNotExist(err) {
+		t.Fatalf(".staging should not be created during --diff")
+	}
+
+	if _, err := os.Stat(SkillBackupsDir(homeDir)); !os.IsNotExist(err) {
+		t.Fatalf("backups dir should not be created during --diff")
+	}
+}
+
+func TestUpdate_ExitPrecedenceFetchErrorOverExecGateAndLockJSONDrift(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	execRepo := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: exec-a\ndescription: v1.\n---\n",
+	}, nil)
+
+	const (
+		execURL   = "https://github.com/example/exec-a.git"
+		brokenURL = "https://github.com/example/broken.git"
+	)
+
+	c1 := strings.TrimSpace(runGitTest(t, execRepo.workDir, "rev-parse", "HEAD"))
+	installGitSkillFixture(t, homeDir, "exec-a", execURL, "", "main", false, c1, execRepo.workDir)
+	installGitSkillFixture(t, homeDir, "broken-b", brokenURL, "", "main", false, c1, execRepo.workDir)
+
+	execRepo.commitFiles(t, "add script", map[string]string{
+		skillMDFilename: "---\nname: exec-a\ndescription: v2.\n---\n",
+	}, map[string]string{
+		"run.sh": "#!/bin/sh\necho hi\n",
+	})
+
+	fetchFn := func(ctx context.Context, repoURL, ref, destDir string) (string, string, error) {
+		if repoURL == brokenURL {
+			return "", "", errors.New("simulated network failure")
+		}
+
+		return gitx.Fetch(ctx, execRepo.bareDir, ref, destDir)
+	}
+
+	// Non-TTY batch with fetch error (exit 1) + exec gate (exit 2) must exit 1 with zero store mutations.
+	res := mustUpdate(t, UpdateOptions{HomeDir: homeDir, FetchFunc: fetchFn})
+	if res.ExitCode != 1 {
+		t.Fatalf("exit = %d, want 1 (precedence 1 > 2)", res.ExitCode)
+	}
+
+	assertLockEntryRefPinned(t, homeDir, "exec-a", "main", false, c1)
+
+	// Concurrent lock.json mutation triggers drift (exit 3).
+	resDrift := mustUpdate(t, UpdateOptions{
+		HomeDir:   homeDir,
+		Skills:    []string{"exec-a"},
+		Yes:       true,
+		FetchFunc: fetchFn,
+		BeforeLockHook: func() error {
+			lf, err := schema.LoadLockFile(LockFilePath(homeDir))
+			if err != nil {
+				return err
+			}
+
+			e := lf.Skills["exec-a"]
+			e.Ref = "other-branch"
+			lf.Skills["exec-a"] = e
+
+			return schema.SaveLockFile(LockFilePath(homeDir), lf)
+		},
+	})
+	assertSingleItemStatus(t, resDrift, 3, UpdateStatusSkippedDrift)
+}

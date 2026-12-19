@@ -262,7 +262,7 @@ func validateUpdateFlags(opts UpdateOptions) error {
 	}
 
 	if opts.Ref != "" {
-		if err := validateUpdateRef(opts.Ref); err != nil {
+		if err := ValidateUpdateRef(opts.Ref); err != nil {
 			return err
 		}
 	}
@@ -282,8 +282,8 @@ func validateUpdateFlags(opts UpdateOptions) error {
 	return nil
 }
 
-// validateUpdateRef rejects malformed or option-injecting --ref values.
-func validateUpdateRef(ref string) error {
+// ValidateUpdateRef rejects malformed or option-injecting --ref values.
+func ValidateUpdateRef(ref string) error {
 	if strings.HasPrefix(ref, "-") {
 		return &UpdateUsageError{
 			Message: fmt.Sprintf("invalid --ref %q: ref must not start with '-'", ref),
@@ -885,6 +885,17 @@ func isContainmentError(err error) bool {
 // classifyEvaluatedPlan sets the final pre-commit status for a staged skill.
 func classifyEvaluatedPlan(opts UpdateOptions, plan *updatePlan, readOnly bool) {
 	if plan.wasLocallyEdited && !opts.Force {
+		if opts.Diff {
+			plan.item.Status = UpdateStatusUpdated
+			plan.item.Reason = "local edits detected in store"
+			plan.item.Hint = fmt.Sprintf(
+				"Run 'ars update %s --force' to back up and overwrite local edits",
+				plan.skill,
+			)
+
+			return
+		}
+
 		plan.item.Status = UpdateStatusSkippedEdited
 		plan.item.ExitCode = exitCodeFindings
 		plan.item.Reason = "local edits detected in store"
@@ -960,7 +971,7 @@ func runExecChangeGate(opts UpdateOptions, plans []updatePlan) error {
 	}
 
 	if opts.ConfirmExecChanges == nil {
-		return &ExecChangeApprovalError{Items: execItems}
+		return handleNonTTYExecGate(plans, execItems, execPlanIndices)
 	}
 
 	approved, err := opts.ConfirmExecChanges(execItems)
@@ -980,6 +991,40 @@ func runExecChangeGate(opts UpdateOptions, plans []updatePlan) error {
 	}
 
 	return nil
+}
+
+// handleNonTTYExecGate returns *ExecChangeApprovalError in non-interactive
+// mode, or aborts all commits without masking an existing runtime (exit 1)
+// failure so exit-code precedence (1 > 2 > 3 > 0) holds with zero mutations.
+func handleNonTTYExecGate(plans []updatePlan, execItems []ExecChangeItem, execPlanIndices []int) error {
+	execErr := &ExecChangeApprovalError{Items: execItems}
+	if !hasRuntimePlanError(plans) {
+		return execErr
+	}
+
+	for i := range plans {
+		plans[i].readyToCommit = false
+	}
+
+	for _, idx := range execPlanIndices {
+		plans[idx].item.Status = UpdateStatusSkippedExec
+		plans[idx].item.ExitCode = exitCodeUsage
+		plans[idx].item.Reason = execErr.Error()
+	}
+
+	return nil
+}
+
+// hasRuntimePlanError reports whether any plan already recorded a runtime
+// failure (exit 1) during staging.
+func hasRuntimePlanError(plans []updatePlan) bool {
+	for i := range plans {
+		if plans[i].item.ExitCode == exitCodeRuntime {
+			return true
+		}
+	}
+
+	return false
 }
 
 // commitUpdatePlans acquires the library lock, re-verifies each ready skill's
@@ -1140,12 +1185,28 @@ func enrichCommittedUpdates(
 			}
 		}
 
-		plans[idx].item.LintWarning = postRestoreLintWarning(ctx, opts.HomeDir, skill, cfg, lockedLF)
+		plans[idx].item.LintWarning = postUpdateLintWarning(ctx, opts.HomeDir, skill, cfg, lockedLF)
 	}
 
 	slices.Sort(staleAll)
 
 	return staleAll
+}
+
+// postUpdateLintWarning runs a non-blocking lint check on an updated skill and
+// returns a one-line warning when lint errors are present.
+func postUpdateLintWarning(
+	ctx context.Context,
+	homeDir, skill string,
+	cfg *schema.Config,
+	lf *schema.LockFile,
+) string {
+	msg := postRestoreLintWarning(ctx, homeDir, skill, cfg, lf)
+	if msg == "" {
+		return ""
+	}
+
+	return strings.Replace(msg, "restored skill ", "updated skill ", 1)
 }
 
 // finalizeUpdateResult assembles UpdateResult with non-nil slices, actions,

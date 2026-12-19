@@ -129,6 +129,16 @@ func parseUpdateFlags(parsed *ParsedFlags) (string, bool, error) {
 		}
 	}
 
+	if refFlag != "" {
+		if err := library.ValidateUpdateRef(refFlag); err != nil {
+			if usageErr, ok := errors.AsType[*library.UpdateUsageError](err); ok {
+				return "", false, &UsageError{Message: usageErr.Message, Hint: usageErr.Hint}
+			}
+
+			return "", false, &UsageError{Message: err.Error()}
+		}
+	}
+
 	return refFlag, unpinFlag, nil
 }
 
@@ -237,8 +247,10 @@ func writeUpdateOutput(env *runEnv, homeDir string, res library.UpdateResult) er
 		}
 	}
 
-	for _, w := range res.Warnings {
-		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
+	if !env.global.Quiet {
+		for _, w := range res.Warnings {
+			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
+		}
 	}
 
 	for _, e := range res.Errors {
@@ -255,10 +267,10 @@ func writeUpdateOutput(env *runEnv, homeDir string, res library.UpdateResult) er
 	}
 }
 
-// writeUpdateJSON writes either an ErrorEnvelope (when all items failed with a
-// runtime error) or a MutatingEnvelope to stdout.
+// writeUpdateJSON writes an ErrorEnvelope on exit 1 or a MutatingEnvelope on
+// exit 0 / 3 to stdout.
 func writeUpdateJSON(env *runEnv, res library.UpdateResult) error {
-	if res.ExitCode == ExitRuntime && !hasSuccessfulUpdateItem(res.Items) {
+	if res.ExitCode == ExitRuntime {
 		msg := strings.Join(res.Errors, "; ")
 		if msg == "" {
 			msg = "update failed"
@@ -276,31 +288,11 @@ func writeUpdateJSON(env *runEnv, res library.UpdateResult) error {
 		return &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	if res.ExitCode == ExitRuntime {
-		for _, e := range res.Errors {
-			_, _ = fmt.Fprintf(env.stderr, "ars: %s\n", e)
-		}
-
-		return &reportedExitError{code: ExitRuntime}
-	}
-
 	if res.ExitCode == ExitFindings {
 		return &FindingsError{}
 	}
 
 	return nil
-}
-
-// hasSuccessfulUpdateItem reports whether at least one item in a batch
-// completed without a runtime error.
-func hasSuccessfulUpdateItem(items []library.UpdatedSkillItem) bool {
-	for _, it := range items {
-		if it.ExitCode != ExitRuntime {
-			return true
-		}
-	}
-
-	return false
 }
 
 // writeUpdateHuman selects the human output layout (--diff preview, --dry-run

@@ -4,6 +4,7 @@
 package library
 
 import (
+	"ars/internal/schema"
 	"errors"
 	"fmt"
 	"strings"
@@ -119,6 +120,139 @@ type PruneFlagConflictError struct{}
 // Error implements the error interface.
 func (e *PruneFlagConflictError) Error() string {
 	return "--keep and --all cannot be used together"
+}
+
+// SkillExistsError reports that a store entry already exists for Skill when
+// overwriting was not requested or is disallowed.
+type SkillExistsError struct {
+	Skill        string
+	ExistingKind schema.SkillKind
+	AllowForce   bool
+}
+
+// Error implements the error interface.
+func (e *SkillExistsError) Error() string {
+	if e.ExistingKind != "" {
+		return fmt.Sprintf("skill %q already exists in store (kind: %s)", e.Skill, e.ExistingKind)
+	}
+
+	return fmt.Sprintf("skill %q already exists in store", e.Skill)
+}
+
+// SkillNotFoundError reports that a requested skill does not exist in the
+// library store.
+type SkillNotFoundError struct {
+	Skill       string
+	Suggestions []string
+}
+
+// Error implements the error interface.
+func (e *SkillNotFoundError) Error() string {
+	return fmt.Sprintf("skill %q not found in library store", e.Skill)
+}
+
+// LinkTargetError reports an invalid source path passed to Link.
+type LinkTargetError struct {
+	Path   string
+	Reason string
+	Hint   string
+}
+
+// Error implements the error interface.
+func (e *LinkTargetError) Error() string {
+	if e.Path == "" {
+		return e.Reason
+	}
+
+	return fmt.Sprintf("invalid link path %q: %s", e.Path, e.Reason)
+}
+
+// DanglingLinkError reports a linked store entry whose external target cannot
+// be resolved.
+type DanglingLinkError struct {
+	Skill  string
+	Target string
+}
+
+// Error implements the error interface.
+func (e *DanglingLinkError) Error() string {
+	if e.Target != "" {
+		return fmt.Sprintf("linked skill %q points to missing target %q", e.Skill, e.Target)
+	}
+
+	return fmt.Sprintf("linked skill %q has a dangling target", e.Skill)
+}
+
+// NoEditorError reports that no editor command is configured via environment
+// variables or config.json.
+type NoEditorError struct{}
+
+// Error implements the error interface.
+func (e *NoEditorError) Error() string {
+	return "No editor configured. Set one with 'ars config set editor <cmd>' or $EDITOR."
+}
+
+// EditorCommandError reports a malformed editor command string.
+type EditorCommandError struct {
+	Command string
+	Reason  string
+}
+
+// Error implements the error interface.
+func (e *EditorCommandError) Error() string {
+	return fmt.Sprintf("invalid editor command %q: %s", e.Command, e.Reason)
+}
+
+// EditorExitError reports a non-zero exit status from the launched editor.
+type EditorExitError struct {
+	Command string
+	Err     error
+}
+
+// Error implements the error interface.
+func (e *EditorExitError) Error() string {
+	return fmt.Sprintf("editor %q exited with error: %v", e.Command, e.Err)
+}
+
+// Unwrap returns the underlying process execution error.
+func (e *EditorExitError) Unwrap() error {
+	return e.Err
+}
+
+// EditPathError reports an invalid, escaping, or missing relative path passed
+// to Edit.
+type EditPathError struct {
+	Skill   string
+	RelPath string
+	Reason  string
+	Hint    string
+	Err     error
+}
+
+// Error implements the error interface.
+func (e *EditPathError) Error() string {
+	if e.RelPath != "" {
+		return fmt.Sprintf("cannot open %q in skill %q: %s", e.RelPath, e.Skill, e.Reason)
+	}
+
+	return e.Reason
+}
+
+// Unwrap returns the underlying filesystem error, if any.
+func (e *EditPathError) Unwrap() error {
+	return e.Err
+}
+
+// ConcurrentEditError reports that a skill was removed or replaced by another
+// process while an unlocked edit session was open.
+type ConcurrentEditError struct {
+	Skill  string
+	Detail string
+}
+
+// Error implements the error interface.
+func (e *ConcurrentEditError) Error() string {
+	return fmt.Sprintf("skill %q was modified concurrently while editing: %s", e.Skill, e.Detail)
 }
 
 // Action describes a single planned or applied library mutation for human and

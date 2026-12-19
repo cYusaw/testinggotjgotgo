@@ -180,7 +180,7 @@ func Add(ctx context.Context, opts AddOptions) (AddResult, error) {
 		return buildAddDryRun(ctx, opts, src, plans, cfg)
 	}
 
-	return executeAdd(ctx, opts, src, plans, cfg)
+	return executeAdd(ctx, opts, src, plans)
 }
 
 // preflightAdd validates basic options, parses source and selectors, and loads
@@ -661,7 +661,7 @@ func sameSourceChangeSummary(onDisk bool) string {
 func sameSourceCollisionHint(opts AddOptions, src resolvedAddSource, storeName string) string {
 	if src.parsed.Kind == gitx.SourceKindGit {
 		if src.parsed.Pinned && src.resolvedRef != "" {
-			return fmt.Sprintf("run 'ars update %s --ref %s' or re-run with '--force'", storeName, src.resolvedRef)
+			return fmt.Sprintf("run 'ars update %s --ref %s' or re-run with '--force'", storeName, ShellQuoteArg(src.resolvedRef))
 		}
 
 		return fmt.Sprintf("run 'ars update %s' or re-run with '--force'", storeName)
@@ -765,7 +765,6 @@ func executeAdd(
 	opts AddOptions,
 	src resolvedAddSource,
 	plans []plannedAddItem,
-	cfg *schema.Config,
 ) (AddResult, error) {
 	defer cleanupPlannedStages(plans)
 
@@ -797,6 +796,11 @@ func executeAdd(
 	res := newAddResult(false, src)
 	skillNames := make([]string, 0, len(plans))
 	skillKinds := make(map[string]schema.SkillKind, len(plans))
+
+	cfg, err := schema.LoadConfig(ConfigFilePath(opts.HomeDir))
+	if err != nil {
+		return AddResult{}, fmt.Errorf("reload config.json: %w", err)
+	}
 
 	affectedBySkill := make(map[string][]string, len(plans))
 

@@ -245,7 +245,10 @@ func buildDiscoveredSkill(
 		contentHash = ""
 	}
 
-	status, existingKind := classifyCandidate(storeName, contentHash, fullSubpath, skillDir, info, lf)
+	status, existingKind, classErr := classifyCandidate(storeName, contentHash, fullSubpath, skillDir, info, lf)
+	if classErr != nil {
+		return DiscoveredSkill{}, classErr
+	}
 
 	return DiscoveredSkill{
 		StoreName:       storeName,
@@ -387,28 +390,34 @@ func classifyCandidate(
 	storeName, contentHash, fullSubpath, skillDir string,
 	info DiscoverSourceInfo,
 	lf *schema.LockFile,
-) (CandidateStatus, schema.SkillKind) {
+) (CandidateStatus, schema.SkillKind, error) {
 	if storeName == "" || info.HomeDir == "" {
-		return StatusNew, ""
+		return StatusNew, "", nil
 	}
 
 	entry, inLock := lf.Skills[storeName]
-	_, lstatErr := os.Lstat(SkillStorePath(info.HomeDir, storeName))
+	storePath := SkillStorePath(info.HomeDir, storeName)
+
+	_, lstatErr := os.Lstat(storePath)
+	if lstatErr != nil && !errors.Is(lstatErr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("lstat store skill %q: %w", storePath, lstatErr)
+	}
+
 	onDisk := lstatErr == nil
 
 	if !inLock && !onDisk {
-		return StatusNew, ""
+		return StatusNew, "", nil
 	}
 
 	if inLock && isSameSource(entry, info, fullSubpath, skillDir) {
 		if onDisk && contentHash != "" && entry.ContentHash == contentHash {
-			return StatusInstalled, entry.Kind
+			return StatusInstalled, entry.Kind, nil
 		}
 
-		return StatusUpdateAvailable, entry.Kind
+		return StatusUpdateAvailable, entry.Kind, nil
 	}
 
-	return StatusConflictDifferentSource, entry.Kind
+	return StatusConflictDifferentSource, entry.Kind, nil
 }
 
 // isSameSource reports whether an existing lock entry originated from the same

@@ -481,7 +481,7 @@ func handlePartialAddError(env *runEnv, parsed *ParsedFlags, homeDir string, res
 
 		_, _ = fmt.Fprintf(env.stderr, "ars: %s\n", cause.Error())
 
-		return &FindingsError{}
+		return &reportedExitError{code: addPartialErrorExitCode(cause)}
 	}
 
 	if !env.global.Quiet {
@@ -698,4 +698,31 @@ func buildAddYesRerunCommand(parsed *ParsedFlags) string {
 	parts = append(parts, "--yes")
 
 	return strings.Join(parts, " ")
+}
+
+// addPartialErrorExitCode maps the underlying cause of a partial add failure to
+// the same exit code as text mode.
+func addPartialErrorExitCode(err error) int {
+	if _, ok := errors.AsType[*AbortError](err); ok {
+		return ExitFindings
+	}
+
+	if _, ok := errors.AsType[*library.AddCollisionError](err); ok {
+		return ExitFindings
+	}
+
+	if _, ok := errors.AsType[*library.LockDriftError](err); ok {
+		return ExitFindings
+	}
+
+	if _, ok := errors.AsType[*library.RemoteReviewRequiredError](err); ok {
+		return ExitUsage
+	}
+
+	mapped := mapAddUsageOrRuntimeError(err)
+	if _, ok := errors.AsType[*UsageError](mapped); ok {
+		return ExitUsage
+	}
+
+	return ExitRuntime
 }

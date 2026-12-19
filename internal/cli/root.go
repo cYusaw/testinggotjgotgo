@@ -434,6 +434,10 @@ func handleCommandError(ctx context.Context, env *runEnv, err error, jsonMode bo
 		return ExitFindings
 	}
 
+	if repErr, ok := errors.AsType[*reportedExitError](err); ok {
+		return repErr.code
+	}
+
 	if usageErr, ok := errors.AsType[*UsageError](err); ok {
 		return env.writeErrorOutput(
 			ExitUsage,
@@ -594,4 +598,16 @@ func lookupCommand(registry map[string]commandSpec, name string) (commandSpec, b
 	}
 
 	return commandSpec{}, false
+}
+
+// reportedExitError signals that command diagnostics (such as a JSON
+// MutatingEnvelope containing errors) have already been written and the process
+// should exit with code without emitting duplicate output.
+type reportedExitError struct {
+	code int
+}
+
+// Error implements the error interface.
+func (e *reportedExitError) Error() string {
+	return fmt.Sprintf("exit status %d", e.code)
 }

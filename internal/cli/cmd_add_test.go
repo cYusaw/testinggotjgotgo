@@ -327,12 +327,12 @@ func TestCLI_HandlePartialAddErrorJSON(t *testing.T) {
 	}
 
 	retErr := handlePartialAddError(jsonEnv, &ParsedFlags{}, homeDir, res, cause)
-	if _, ok := errors.AsType[*FindingsError](retErr); !ok {
-		t.Fatalf("expected *FindingsError in JSON mode to avoid double envelope, got %T: %v", retErr, retErr)
+	if _, ok := errors.AsType[*reportedExitError](retErr); !ok {
+		t.Fatalf("expected *reportedExitError in JSON mode to avoid double envelope, got %T: %v", retErr, retErr)
 	}
 
-	if code := handleCommandError(t.Context(), jsonEnv, retErr, true); code != ExitFindings {
-		t.Fatalf("handleCommandError exit = %d, want %d", code, ExitFindings)
+	if code := handleCommandError(t.Context(), jsonEnv, retErr, true); code != ExitRuntime {
+		t.Fatalf("handleCommandError exit = %d, want %d", code, ExitRuntime)
 	}
 
 	var env MutatingEnvelope

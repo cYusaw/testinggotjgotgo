@@ -350,7 +350,7 @@ func emitRemoveFindingsStderr(env *runEnv, res library.RemoveResult) {
 		)
 
 		for _, h := range b.Hints {
-			_, _ = fmt.Fprintf(env.stderr, "Hint: Detach with '%s'\n", h)
+			_, _ = fmt.Fprintf(env.stderr, "Hint: Detach with: %s\n", h)
 		}
 
 		_, _ = fmt.Fprintf(env.stderr, "Hint: Or pass '--force' to remove %q anyway\n", b.Skill)

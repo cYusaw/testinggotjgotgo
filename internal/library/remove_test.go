@@ -312,3 +312,42 @@ func TestRemove_NoBackupAndDanglingLinkedSymlink(t *testing.T) {
 		t.Fatalf("Remove(dangling symlink) = (%+v, %v), want 1 removed", dlRes, err)
 	}
 }
+
+func TestRemove_BeforeLockProfileReferenceTriggersLockDrift(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "toctou-skill"}); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	_, err := Remove(t.Context(), RemoveOptions{
+		HomeDir: homeDir,
+		Skills:  []string{"toctou-skill"},
+		BeforeLockHook: func() error {
+			cfg, loadErr := schema.LoadConfig(ConfigFilePath(homeDir))
+			if loadErr != nil {
+				return loadErr
+			}
+
+			if cfg.Profiles == nil {
+				cfg.Profiles = make(map[string][]string)
+			}
+
+			cfg.Profiles["concurrent"] = []string{"toctou-skill"}
+
+			return schema.SaveConfig(ConfigFilePath(homeDir), cfg)
+		},
+	})
+	if err == nil {
+		t.Fatal("expected LockDriftError when profile reference appears before lock, got nil")
+	}
+
+	if _, ok := errors.AsType[*LockDriftError](err); !ok {
+		t.Fatalf("expected *LockDriftError, got %T: %v", err, err)
+	}
+
+	if _, statErr := os.Stat(SkillStorePath(homeDir, "toctou-skill")); statErr != nil {
+		t.Fatalf("expected skill to remain in store after drift abort, stat err=%v", statErr)
+	}
+}

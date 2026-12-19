@@ -401,6 +401,10 @@ func executeRemovals(
 		}
 	}
 
+	if err := recheckRemoveReferencesLocked(opts.HomeDir, opts.Force, toRemove, res); err != nil {
+		return err
+	}
+
 	now := resolveNow(opts.Now)
 	for _, p := range toRemove {
 		item, actions, warnings, rmErr := removeOneLocked(opts.HomeDir, p, now, lf)
@@ -555,4 +559,50 @@ func BackupDisplayPath(homeDir, skill, backupDir, backupTS string) string {
 	}
 
 	return SkillBackupsDir(homeDir)
+}
+
+// recheckRemoveReferencesLocked reloads config.json under the held library
+// lock and re-verifies referencing projects and profiles to close the TOCTOU
+// gap between pre-lock planning and deletion.
+func recheckRemoveReferencesLocked(
+	homeDir string,
+	force bool,
+	toRemove []plannedRemoveItem,
+	res *RemoveResult,
+) error {
+	cfg, err := schema.LoadConfig(ConfigFilePath(homeDir))
+	if err != nil {
+		return fmt.Errorf("reload config.json: %w", err)
+	}
+
+	staleSet := make(map[string]struct{}, len(res.StaleProjects))
+	for _, s := range res.StaleProjects {
+		staleSet[s] = struct{}{}
+	}
+
+	for i := range toRemove {
+		refProjects, stale, refErr := project.ReferencingProjectsWithStale(homeDir, toRemove[i].skill, cfg)
+		if refErr != nil {
+			return refErr
+		}
+
+		for _, s := range stale {
+			staleSet[s] = struct{}{}
+		}
+
+		refProfiles := profilesContainingSkill(cfg, toRemove[i].skill)
+		if !force && (len(refProjects) > 0 || len(refProfiles) > 0) {
+			return &LockDriftError{
+				Skill:  toRemove[i].skill,
+				Detail: fmt.Sprintf("skill is now referenced by %d project(s) and %d profile(s)", len(refProjects), len(refProfiles)),
+			}
+		}
+
+		toRemove[i].affectedProjects = refProjects
+		toRemove[i].affectedProfiles = refProfiles
+	}
+
+	res.StaleProjects = slices.Sorted(maps.Keys(staleSet))
+
+	return nil
 }

@@ -8,6 +8,7 @@ package syncer
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -280,7 +281,7 @@ func executeInitWithAdoption(
 
 	committed = true
 
-	cleanupAdoptedOriginals(stashed)
+	res.Warnings = append(res.Warnings, cleanupAdoptedOriginals(stashed)...)
 
 	if opts.DryRun && len(adoptedPaths) > 0 {
 		initRes.Conflicts = filterDryRunAdoptedConflicts(initRes.Conflicts, adoptedPaths)
@@ -387,6 +388,12 @@ func importAdoptedSkills(
 			}
 
 			if hash != "" {
+				if s.Status == library.ImportStatusReplaced {
+					maps.DeleteFunc(seenInBatch, func(k adoptDedupKey, v string) bool {
+						return v == s.Skill && k != key
+					})
+				}
+
 				seenInBatch[key] = s.Skill
 				dryRunNames[u.Name] = hash
 				dryRunNames[s.Skill] = hash
@@ -478,6 +485,9 @@ func handleDryRunIntraBatchConflict(
 		dryRunNames[u.Name] = hash
 
 		if hash != "" {
+			maps.DeleteFunc(seenInBatch, func(k adoptDedupKey, v string) bool {
+				return v == u.Name && k != key
+			})
 			seenInBatch[key] = u.Name
 		}
 
@@ -701,15 +711,23 @@ func restoreAdoptedOriginals(stashed []stashedAdoptedOriginal) {
 	}
 }
 
-// cleanupAdoptedOriginals permanently removes backed-up originals after commit.
-func cleanupAdoptedOriginals(stashed []stashedAdoptedOriginal) {
+// cleanupAdoptedOriginals permanently removes backed-up originals after commit
+// and returns warnings for any backup directories that could not be removed.
+func cleanupAdoptedOriginals(stashed []stashedAdoptedOriginal) []string {
+	var warnings []string
+
 	for _, s := range stashed {
 		if s.isLink || s.backupPath == "" {
 			continue
 		}
 
-		_ = os.RemoveAll(filepath.Dir(s.backupPath))
+		bakDir := filepath.Dir(s.backupPath)
+		if err := os.RemoveAll(bakDir); err != nil {
+			warnings = append(warnings, fmt.Sprintf("could not remove temporary adopt backup %s: %v", bakDir, err))
+		}
 	}
+
+	return warnings
 }
 
 // runLockedProjectInit acquires ~/.ars/.lock (unless DryRun) and runs

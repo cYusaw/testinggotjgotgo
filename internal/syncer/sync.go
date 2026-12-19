@@ -407,7 +407,7 @@ func collectDesiredFetches(
 					canonicalURL: gitx.CanonicalRepoURL(parsed.RepoURL),
 					subpath:      parsed.Subpath,
 					ref:          parsed.Ref,
-					pinned:       parsed.Ref != "",
+					pinned:       parsed.Pinned,
 					projects:     []string{t.root},
 				}
 
@@ -764,7 +764,7 @@ func locateSubpathSkillDir(checkoutDir string, d desiredFetch) (string, string, 
 }
 
 // inspectFetchedSkill collects file count, total bytes, executable file paths,
-// and frontmatter description for FR-L9 remote review output.
+// and frontmatter description for remote review output.
 func inspectFetchedSkill(skillDir string) (int, int64, []string, string, error) {
 	var (
 		fileCount  int

@@ -186,6 +186,14 @@ func mapInitAdoptError(env *runEnv, err error) error {
 		return handleLibraryMutationError(env, "init", env.global.DryRun, err)
 	}
 
+	if mapped := mapImportUsageError(err); mapped != nil {
+		return mapped
+	}
+
+	if skillErr, ok := errors.AsType[*library.InvalidSkillNameError](err); ok {
+		return &UsageError{Message: skillErr.Error()}
+	}
+
 	return mapProjectError(err)
 }
 

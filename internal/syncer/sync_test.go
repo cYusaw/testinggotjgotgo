@@ -209,7 +209,7 @@ func TestSyncFetchAndPreflightZeroMutationOrdering(t *testing.T) {
 		t.Fatalf("save manifest: %v", err)
 	}
 
-	// Place a stale managed symlink to verify FR-L9 refusal performs ZERO --prune mutations.
+	// Place a stale managed symlink to verify remote review refusal performs ZERO --prune mutations.
 	targetDir := filepath.Join(projDir, schema.DefaultTarget)
 	if err := os.MkdirAll(targetDir, 0o750); err != nil {
 		t.Fatalf("mkdir target: %v", err)
@@ -240,7 +240,7 @@ func TestSyncFetchAndPreflightZeroMutationOrdering(t *testing.T) {
 	}
 
 	if _, statErr := os.Lstat(staleLink); statErr != nil {
-		t.Fatalf("expected zero --prune mutations on FR-L9 refusal, got %v", statErr)
+		t.Fatalf("expected zero --prune mutations on remote review refusal, got %v", statErr)
 	}
 
 	// 2. sync --apply --yes installs custom-name (with originalName="orig-skill" and pinned=true),
@@ -453,7 +453,7 @@ func TestSyncFetchNonTTYSkipsNetwork(t *testing.T) {
 	}
 
 	if fetchCalled {
-		t.Fatal("FetchFunc must not be called when non-TTY FR-L9 guard rejects before fetch")
+		t.Fatal("FetchFunc must not be called when non-TTY remote review guard rejects before fetch")
 	}
 }
 

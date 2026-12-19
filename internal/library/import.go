@@ -1689,7 +1689,7 @@ func applyImportMoveUpdates(
 
 	committed = true
 
-	cleanupStashedOriginals(stashed)
+	res.Warnings = append(res.Warnings, cleanupStashedOriginals(stashed)...)
 
 	return nil
 }
@@ -1830,15 +1830,23 @@ func restoreStashedOriginals(stashed []stashedOriginal) {
 	}
 }
 
-// cleanupStashedOriginals permanently deletes backed-up originals after commit.
-func cleanupStashedOriginals(stashed []stashedOriginal) {
+// cleanupStashedOriginals permanently deletes backed-up originals after commit
+// and returns warnings for any backup directories that could not be removed.
+func cleanupStashedOriginals(stashed []stashedOriginal) []string {
+	var warnings []string
+
 	for _, s := range stashed {
 		if s.isLink || s.backupPath == "" {
 			continue
 		}
 
-		_ = os.RemoveAll(filepath.Dir(s.backupPath))
+		bakDir := filepath.Dir(s.backupPath)
+		if err := os.RemoveAll(bakDir); err != nil {
+			warnings = append(warnings, fmt.Sprintf("could not remove temporary move backup %s: %v", bakDir, err))
+		}
 	}
+
+	return warnings
 }
 
 // addSkillsToManifest activates skills in manifest, unmuting profile-provided

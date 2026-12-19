@@ -245,14 +245,14 @@ func parseAddSourceAndSelectors(opts AddOptions) (gitx.ParsedSource, []string, e
 // into a temporary staging directory (outside ~/.ars when DryRun is true).
 func prepareAddSource(ctx context.Context, opts AddOptions, parsed gitx.ParsedSource) (resolvedAddSource, error) {
 	if parsed.Kind == gitx.SourceKindLocal {
-		return prepareLocalAddSource(parsed)
+		return prepareLocalAddSource(opts.HomeDir, parsed)
 	}
 
 	return prepareGitAddSource(ctx, opts, parsed)
 }
 
 // prepareLocalAddSource validates and canonicalizes a local source directory.
-func prepareLocalAddSource(parsed gitx.ParsedSource) (resolvedAddSource, error) {
+func prepareLocalAddSource(homeDir string, parsed gitx.ParsedSource) (resolvedAddSource, error) {
 	info, err := os.Stat(parsed.LocalPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -274,6 +274,18 @@ func prepareLocalAddSource(parsed gitx.ParsedSource) (resolvedAddSource, error) 
 	canonical, err := project.CanonicalRoot(parsed.LocalPath)
 	if err != nil {
 		return resolvedAddSource{}, fmt.Errorf("canonicalize local source %q: %w", parsed.LocalPath, err)
+	}
+
+	canonicalStore, err := project.CanonicalStoreDir(homeDir)
+	if err != nil {
+		return resolvedAddSource{}, fmt.Errorf("canonicalize store dir: %w", err)
+	}
+
+	if isPathWithin(canonical, canonicalStore) {
+		return resolvedAddSource{}, &gitx.SourceError{
+			Message: fmt.Sprintf("local source %q cannot be inside the ars store", parsed.LocalPath),
+			Hint:    "pass a local directory outside ~/.ars/store/",
+		}
 	}
 
 	return resolvedAddSource{
@@ -356,7 +368,7 @@ func resolveContainedSubpath(fetchDir, subpath string) (string, error) {
 		_ = root.Close()
 	}()
 
-	info, err := root.Stat(subpath)
+	info, err := root.Lstat(subpath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", &gitx.SourceError{
@@ -366,6 +378,13 @@ func resolveContainedSubpath(fetchDir, subpath string) (string, error) {
 
 		return "", &gitx.SourceError{
 			Message: fmt.Sprintf("invalid subpath %q: %v", subpath, err),
+		}
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", &gitx.SourceError{
+			Message: fmt.Sprintf("subpath %q must not be a symlink", subpath),
+			Hint:    "pass the real directory path inside the repository",
 		}
 	}
 
@@ -581,7 +600,7 @@ func classifyAddPlan(
 			Skill:         storeName,
 			SameSource:    true,
 			ExistingKind:  preSnap.LockEntry.Kind,
-			ChangeSummary: "content hash changed",
+			ChangeSummary: sameSourceChangeSummary(preSnap.OnDisk),
 			Hint:          sameSourceCollisionHint(opts, src, storeName),
 		}
 	}
@@ -590,6 +609,15 @@ func classifyAddPlan(
 	plan.overwrite = true
 
 	return plan, nil
+}
+
+// sameSourceChangeSummary describes why a same-source store entry differs.
+func sameSourceChangeSummary(onDisk bool) string {
+	if !onDisk {
+		return "missing from store directory"
+	}
+
+	return "content hash changed"
 }
 
 // sameSourceCollisionHint formats the recovery hint when a same-source skill

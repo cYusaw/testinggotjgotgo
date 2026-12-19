@@ -183,3 +183,73 @@ func runAddTestGit(t *testing.T, dir string, args ...string) {
 		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 	}
 }
+
+func TestCLI_AddAbortConflictRenamePrintsSingleAbortedAndRejectsEmptyFlags(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	if code, _, stderr := runCLIForTest(t, []string{testFlagHome, homeDir, cmdNewName, "alpha"}, "", false); code != ExitOK {
+		t.Fatalf("new alpha exit = %d, stderr=%s", code, stderr)
+	}
+
+	srcRoot := t.TempDir()
+	writeAddTestSkill(t, filepath.Join(srcRoot, "alpha"), "alpha", "Conflicting alpha.")
+	writeAddTestSkill(t, filepath.Join(srcRoot, "beta"), "beta", "Fresh beta.")
+
+	// Aborting inline rename must print "Aborted." exactly once and exit 3.
+	code, _, stderr := runCLIForTest(t, []string{testFlagHome, homeDir, cmdAddName, srcRoot}, "1\nq\n", true)
+	if code != ExitFindings {
+		t.Fatalf("add abort inline rename exit = %d, want 3 (stderr=%s)", code, stderr)
+	}
+
+	if got := strings.Count(stderr, "Aborted."); got != 1 {
+		t.Fatalf("expected exactly 1 'Aborted.' line, got %d in stderr:\n%s", got, stderr)
+	}
+
+	// Empty --ref, --subpath, --skill, --name must fail with exit 2.
+	for _, flagArgs := range [][]string{
+		{"--ref", ""},
+		{"--subpath", ""},
+		{"--skill", ""},
+		{"--name", ""},
+	} {
+		args := append([]string{testFlagHome, homeDir, cmdAddName, srcRoot}, flagArgs...)
+
+		c, _, errOut := runCLIForTest(t, args, "", false)
+		if c != ExitUsage {
+			t.Fatalf("add %v exit = %d, want 2 (stderr=%s)", flagArgs, c, errOut)
+		}
+	}
+}
+
+func TestCLI_AddCollisionJSONAndDryRunRemote(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	if code, _, stderr := runCLIForTest(t, []string{testFlagHome, homeDir, cmdNewName, "dup"}, "", false); code != ExitOK {
+		t.Fatalf("new dup exit = %d, stderr=%s", code, stderr)
+	}
+
+	otherDir := filepath.Join(t.TempDir(), "dup")
+	writeAddTestSkill(t, otherDir, "dup", "Different source dup.")
+
+	code, stdout, _ := runCLIForTest(
+		t,
+		[]string{testFlagHome, homeDir, cmdAddName, otherDir, testFlagForce, testJSONArg},
+		"",
+		false,
+	)
+	if code != ExitFindings {
+		t.Fatalf("different-source collision exit = %d, want 3", code)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal collision json: %v\n%s", err, stdout)
+	}
+
+	if len(env.Errors) == 0 {
+		t.Fatalf("expected non-empty errors in collision json envelope: %+v", env)
+	}
+}

@@ -614,3 +614,37 @@ func initTestProjectWithSkill(t *testing.T, homeDir, skillName string) string {
 
 	return projRoot
 }
+
+func TestAdd_RejectsLocalSourceInsideStore(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "inside-store"}); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	_, err := Add(t.Context(), AddOptions{
+		HomeDir:   homeDir,
+		RawSource: SkillStorePath(homeDir, "inside-store"),
+	})
+	if !errors.Is(err, gitx.ErrInvalidSource) {
+		t.Fatalf("Add(local inside store) err = %v, want gitx.ErrInvalidSource", err)
+	}
+}
+
+func TestAdd_RejectsSymlinkSubpath(t *testing.T) {
+	t.Parallel()
+
+	fetchDir := t.TempDir()
+	realSub := filepath.Join(fetchDir, "real")
+	writeTestSkill(t, realSub, "real", "Real skill.")
+
+	if err := os.Symlink("real", filepath.Join(fetchDir, "link-sub")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	_, err := resolveContainedSubpath(fetchDir, "link-sub")
+	if !errors.Is(err, gitx.ErrInvalidSource) {
+		t.Fatalf("resolveContainedSubpath(symlink) err = %v, want gitx.ErrInvalidSource", err)
+	}
+}

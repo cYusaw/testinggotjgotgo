@@ -113,3 +113,53 @@ func TestCLI_RemoveTTYPicker(t *testing.T) {
 		t.Fatalf("remove TTY picker exit = %d, stdout=%s, stderr=%s", code, stdout, stderr)
 	}
 }
+
+func TestCLI_RemovePartialFailureStdinTTYAndBlockedJSON(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	if c, _, errOut := runCLIForTest(t, []string{testFlagHome, homeDir, cmdNewName, "valid-skill"}, "", false); c != ExitOK {
+		t.Fatalf("new valid-skill failed: %d %s", c, errOut)
+	}
+
+	// "-" on a TTY exits 2.
+	if c, _, _ := runCLIForTest(t, []string{testFlagHome, homeDir, cmdRemoveName, "-"}, "", true); c != ExitUsage {
+		t.Fatalf("remove - on TTY exit = %d, want 2", c)
+	}
+
+	// Partial failure (1 valid + 1 unknown) exits 3 while removing valid-skill.
+	code, stdout, stderr := runCLIForTest(
+		t,
+		[]string{testFlagHome, homeDir, cmdRemoveName, "valid-skill", "missing-skill"},
+		"",
+		false,
+	)
+	if code != ExitFindings || !strings.Contains(stdout, `Removed "valid-skill"`) {
+		t.Fatalf("remove partial exit = %d, stdout=%s, stderr=%s", code, stdout, stderr)
+	}
+
+	// Blocked remove with --json emits MutatingEnvelope and exits 3.
+	if c, _, errOut := runCLIForTest(t, []string{testFlagHome, homeDir, "-C", projDir, testCmdInit}, "", false); c != ExitOK {
+		t.Fatalf("init failed: %d %s", c, errOut)
+	}
+
+	if c, _, errOut := runCLIForTest(t, []string{testFlagHome, homeDir, "-C", projDir, cmdNewName, "pinned-skill", "--enable"}, "", false); c != ExitOK {
+		t.Fatalf("new --enable failed: %d %s", c, errOut)
+	}
+
+	code, stdout, _ = runCLIForTest(t, []string{testFlagHome, homeDir, cmdRemoveName, "pinned-skill", testJSONArg}, "", false)
+	if code != ExitFindings {
+		t.Fatalf("blocked remove --json exit = %d, want 3", code)
+	}
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("unmarshal blocked remove json: %v\n%s", err, stdout)
+	}
+
+	if len(env.Errors) == 0 {
+		t.Fatalf("expected non-empty errors in blocked remove json: %+v", env)
+	}
+}

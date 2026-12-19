@@ -250,9 +250,14 @@ func planRemovals(
 			continue
 		}
 
-		reason, err := resolveRemoveBackupReason(opts.HomeDir, opts.NoBackup, snap)
+		reason, liveHash, err := resolveRemoveBackupReason(opts.HomeDir, opts.NoBackup, snap)
 		if err != nil {
 			return nil, nil, err
+		}
+
+		if liveHash != "" {
+			snap.CheckDiskHash = true
+			snap.DiskHash = liveHash
 		}
 
 		toRemove = append(toRemove, plannedRemoveItem{
@@ -304,37 +309,37 @@ func buildDetachHints(skill string, projects, profiles []string) []string {
 // resolveRemoveBackupReason determines whether removing snap requires an
 // automatic undo backup (authored/local -> "remove", edited git ->
 // "remove-edited", linked -> none).
-func resolveRemoveBackupReason(homeDir string, noBackup bool, snap StoreSnapshot) (schema.BackupReason, error) {
+func resolveRemoveBackupReason(homeDir string, noBackup bool, snap StoreSnapshot) (schema.BackupReason, string, error) {
 	if noBackup || !snap.OnDisk || snap.IsSymlink {
-		return "", nil
+		return "", "", nil
 	}
 
 	if !snap.InLock {
-		return schema.ReasonRemove, nil
+		return schema.ReasonRemove, "", nil
 	}
 
 	switch snap.LockEntry.Kind {
 	case schema.KindAuthored, schema.KindLocal:
-		return schema.ReasonRemove, nil
+		return schema.ReasonRemove, "", nil
 	case schema.KindGit:
 		if !snap.IsDir {
-			return "", nil
+			return "", "", nil
 		}
 
 		liveHash, err := fsx.HashSkillDir(SkillStorePath(homeDir, snap.Skill))
 		if err != nil {
-			return "", fmt.Errorf("hash store dir for %q: %w", snap.Skill, err)
+			return "", "", fmt.Errorf("hash store dir for %q: %w", snap.Skill, err)
 		}
 
 		if liveHash != snap.LockEntry.ContentHash {
-			return schema.ReasonRemoveEdited, nil
+			return schema.ReasonRemoveEdited, liveHash, nil
 		}
 
-		return "", nil
+		return "", liveHash, nil
 	case schema.KindLinked:
-		return "", nil
+		return "", "", nil
 	default:
-		return schema.ReasonRemove, nil
+		return schema.ReasonRemove, "", nil
 	}
 }
 

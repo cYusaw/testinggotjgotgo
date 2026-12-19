@@ -220,3 +220,33 @@ func TestRemove_DryRunLeavesStoreUntouched(t *testing.T) {
 		t.Fatalf("dry-run deleted store dir: %v", statErr)
 	}
 }
+
+//nolint:paralleltest // uses t.Setenv for GIT_CONFIG_GLOBAL offline repo redirect
+func TestRemove_ConcurrentGitEditTriggersLockDrift(t *testing.T) {
+	homeDir := t.TempDir()
+	bareDir := createBareGitSkillRepo(t, "drift-git", "clean body", false)
+	repoURL := "https://github.com/acme/drift-git.git"
+	configureOfflineGitRedirects(t, map[string]string{repoURL: bareDir})
+
+	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true}); err != nil {
+		t.Fatalf("Add(git): %v", err)
+	}
+
+	_, err := Remove(t.Context(), RemoveOptions{
+		HomeDir: homeDir,
+		Skills:  []string{"drift-git"},
+		BeforeLockHook: func() error {
+			skillMD := filepath.Join(SkillStorePath(homeDir, "drift-git"), "SKILL.md")
+
+			return os.WriteFile(skillMD, []byte("---\nname: drift-git\ndescription: Edited concurrently.\n---\nRace!\n"), 0o600)
+		},
+	})
+	if !errors.Is(err, ErrLockDrift) {
+		t.Fatalf("Remove(concurrent git edit) err = %v, want ErrLockDrift", err)
+	}
+
+	// Store entry must remain untouched so concurrent local edits are not lost.
+	if _, statErr := os.Stat(SkillStorePath(homeDir, "drift-git")); statErr != nil {
+		t.Fatalf("drift-git should still exist after LockDriftError: %v", statErr)
+	}
+}

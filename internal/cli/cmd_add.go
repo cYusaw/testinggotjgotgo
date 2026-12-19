@@ -101,7 +101,7 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	nameOverride, err := parseOptionalNameFlag(parsed)
+	nameOverride, refFlag, subpathFlag, skillFlags, err := parseAddStringFlags(parsed)
 	if err != nil {
 		return err
 	}
@@ -110,11 +110,11 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		HomeDir:      homeDir,
 		RawSource:    parsed.Positionals[0],
 		NameOverride: nameOverride,
-		Ref:          parsed.Strings[flagRef],
-		Subpath:      parsed.Strings[flagSubpath],
+		Ref:          refFlag,
+		Subpath:      subpathFlag,
 		Cwd:          workDir,
 		ProjectRoot:  projectRoot,
-		Skills:       parsed.StringSlices[flagSkill],
+		Skills:       skillFlags,
 		All:          parsed.Bools[flagAll],
 		Enable:       parsed.Bools[flagEnable],
 		Force:        parsed.Bools[flagForce],
@@ -139,18 +139,49 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	return writeAddOutput(env, res)
 }
 
-// parseOptionalNameFlag validates that an explicitly supplied --name flag is
-// non-empty.
-func parseOptionalNameFlag(parsed *ParsedFlags) (string, error) {
-	raw, ok := parsed.Strings[flagName]
+// parseAddStringFlags validates that explicitly passed --name, --ref,
+// --subpath, and --skill values are non-empty.
+func parseAddStringFlags(parsed *ParsedFlags) (string, string, string, []string, error) {
+	nameOverride, err := requireNonEmptyOptionalFlag(parsed, flagName, "pass a valid kebab-case skill name")
+	if err != nil {
+		return "", "", "", nil, err
+	}
+
+	refFlag, err := requireNonEmptyOptionalFlag(parsed, flagRef, "pass a Git branch, tag, or commit SHA")
+	if err != nil {
+		return "", "", "", nil, err
+	}
+
+	subpathFlag, err := requireNonEmptyOptionalFlag(parsed, flagSubpath, "pass a relative directory inside the repository")
+	if err != nil {
+		return "", "", "", nil, err
+	}
+
+	skills := parsed.StringSlices[flagSkill]
+	for _, sk := range skills {
+		if strings.TrimSpace(sk) == "" {
+			return "", "", "", nil, &UsageError{
+				Message: "--skill cannot be empty",
+				Hint:    "pass a skill directory name, relative subpath, or frontmatter name",
+			}
+		}
+	}
+
+	return nameOverride, refFlag, subpathFlag, skills, nil
+}
+
+// requireNonEmptyOptionalFlag rejects explicitly supplied string flags whose
+// value is empty or whitespace.
+func requireNonEmptyOptionalFlag(parsed *ParsedFlags, flagKey, hint string) (string, error) {
+	raw, ok := parsed.Strings[flagKey]
 	if !ok {
 		return "", nil
 	}
 
 	if strings.TrimSpace(raw) == "" {
 		return "", &UsageError{
-			Message: "--name cannot be empty",
-			Hint:    "pass a valid kebab-case skill name",
+			Message: fmt.Sprintf("--%s cannot be empty", flagKey),
+			Hint:    hint,
 		}
 	}
 
@@ -246,15 +277,11 @@ func promptConflictRename(
 				return "", &RuntimeError{Message: fmt.Sprintf("read rename input: %v", err), Err: err}
 			}
 
-			_, _ = fmt.Fprintln(stderr, "Aborted.")
-
 			return "", &AbortError{}
 		}
 
 		line := strings.TrimSpace(scanner.Text())
 		if line == "q" || line == "Q" {
-			_, _ = fmt.Fprintln(stderr, "Aborted.")
-
 			return "", &AbortError{}
 		}
 
@@ -554,17 +581,26 @@ func mapAddUsageOrRuntimeError(err error) error {
 // buildAddYesRerunCommand formats a copy-pasteable re-run command with --yes
 // appended for non-TTY remote installs.
 func buildAddYesRerunCommand(parsed *ParsedFlags) string {
-	parts := []string{"ars", cmdAddName}
+	parts := []string{"ars"}
+	if v := parsed.Strings["home"]; v != "" {
+		parts = append(parts, "--home", shellQuoteArg(v))
+	}
+
+	if v := parsed.Strings["cwd"]; v != "" {
+		parts = append(parts, "-C", shellQuoteArg(v))
+	}
+
+	parts = append(parts, cmdAddName)
 	if len(parsed.Positionals) > 0 {
-		parts = append(parts, parsed.Positionals[0])
+		parts = append(parts, shellQuoteArg(parsed.Positionals[0]))
 	}
 
 	if v := parsed.Strings[flagName]; v != "" {
-		parts = append(parts, "--name", v)
+		parts = append(parts, "--name", shellQuoteArg(v))
 	}
 
 	for _, s := range parsed.StringSlices[flagSkill] {
-		parts = append(parts, "--skill", s)
+		parts = append(parts, "--skill", shellQuoteArg(s))
 	}
 
 	if parsed.Bools[flagAll] {
@@ -572,11 +608,11 @@ func buildAddYesRerunCommand(parsed *ParsedFlags) string {
 	}
 
 	if v := parsed.Strings[flagRef]; v != "" {
-		parts = append(parts, "--ref", v)
+		parts = append(parts, "--ref", shellQuoteArg(v))
 	}
 
 	if v := parsed.Strings[flagSubpath]; v != "" {
-		parts = append(parts, "--subpath", v)
+		parts = append(parts, "--subpath", shellQuoteArg(v))
 	}
 
 	if parsed.Bools[flagEnable] {
@@ -590,4 +626,19 @@ func buildAddYesRerunCommand(parsed *ParsedFlags) string {
 	parts = append(parts, "--yes")
 
 	return strings.Join(parts, " ")
+}
+
+// shellQuoteArg POSIX-single-quotes s when it contains whitespace or shell
+// metacharacters, leaving simple CLI tokens unquoted.
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+
+	needsQuote := strings.ContainsAny(s, " \t\n\r\"'\\$`&|;<>()*?[]{}!#~")
+	if !needsQuote {
+		return s
+	}
+
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }

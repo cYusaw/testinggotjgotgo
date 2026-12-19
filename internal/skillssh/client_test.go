@@ -531,3 +531,179 @@ func TestClient_Search_RejectsUnsafeRedirects(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateBaseURL_AdditionalEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	validCases := []struct {
+		raw  string
+		want string
+	}{
+		{"HTTP://LOCALHOST:8080/", "http://LOCALHOST:8080"},
+		{"http://[::1]:8080/prefix/", "http://[::1]:8080/prefix"},
+	}
+
+	for _, tc := range validCases {
+		got, allowHTTP, err := ValidateBaseURL(tc.raw)
+		if err != nil {
+			t.Errorf("ValidateBaseURL(%q) unexpected error: %v", tc.raw, err)
+
+			continue
+		}
+
+		if got != tc.want || !allowHTTP {
+			t.Errorf("ValidateBaseURL(%q) = (%q, %v), want (%q, true)", tc.raw, got, allowHTTP, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"http://127.0.0.2:8080",
+		" https://skills.sh ",
+		"/api/search",
+		"skills.sh",
+	}
+
+	for _, raw := range invalidCases {
+		if _, _, err := ValidateBaseURL(raw); err == nil {
+			t.Errorf("ValidateBaseURL(%q) = nil error, want *ConfigError", raw)
+		}
+	}
+}
+
+func TestClient_CheckRedirect_HTTPSDowngradeAndEmptyHost(t *testing.T) {
+	t.Parallel()
+
+	client, err := NewClient(ClientOptions{BaseURL: "https://127.0.0.1:8443"})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	downgradeReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/api/search", http.NoBody)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+
+	if err := client.checkRedirect(downgradeReq, nil); err == nil {
+		t.Fatal("expected error when HTTPS base redirects to loopback HTTP")
+	}
+
+	emptyHostReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https:///empty-host", http.NoBody)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+
+	err = client.checkRedirect(emptyHostReq, nil)
+	if err == nil || !strings.Contains(err.Error(), "missing host") {
+		t.Fatalf("checkRedirect empty host err = %v, want missing host error", err)
+	}
+}
+
+func TestClient_Search_StrictJSONv2EdgeCases(t *testing.T) {
+	t.Parallel()
+
+	badPayloads := []struct {
+		name string
+		body string
+	}{
+		{"duplicate top-level keys", `{"skills":[],"skills":[]}`},
+		{"trailing garbage", `{"skills":[]} trailing`},
+		{"skills null", `{"skills":null}`},
+		{"skills object", `{"skills":{}}`},
+		{"duplicate entry keys", `{"skills":[{"name":"a","name":"b","source":"o/r","installs":1}]}`},
+	}
+
+	for _, tc := range badPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+
+			client, err := NewClient(ClientOptions{BaseURL: srv.URL})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			if _, err := client.Search(t.Context(), SearchOptions{Query: "test"}); err == nil {
+				t.Fatalf("expected error for payload %s", tc.body)
+			}
+		})
+	}
+}
+
+func TestClient_Search_SkipsBlankNameAndWhitespaceSource(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"skills":[
+			{"name":"","source":"org/repo","installs":10},
+			{"name":null,"source":"org/repo","installs":10},
+			{"name":"float-skill","source":"org/repo","installs":12.0},
+			{"name":"bool-skill","source":"org/repo","installs":true},
+			{"name":"good","source":"org /repo","installs":10},
+			{"name":"valid-skill","source":"org/repo","installs":5}
+		]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := NewClient(ClientOptions{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	res, err := client.Search(t.Context(), SearchOptions{Query: "test"})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+
+	if len(res.Results) != 1 || res.Results[0].Name != "valid-skill" {
+		t.Fatalf("Results = %+v, want only valid-skill", res.Results)
+	}
+}
+
+func TestIsSkillInstalled_SubpathAndNonGitHubEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	lock := &schema.LockFile{
+		SchemaVersion: 1,
+		Skills: map[string]schema.LockEntry{
+			"trailing-slash-key": {
+				Kind:    schema.KindGit,
+				Source:  "https://github.com/org/repo.git",
+				Subpath: "skills/sub-skill/",
+			},
+			"dot-subpath-key": {
+				Kind:    schema.KindGit,
+				Source:  "https://github.com/org/repo.git",
+				Subpath: ".",
+			},
+			"single-segment-key": {
+				Kind:    schema.KindGit,
+				Source:  "https://github.com/org/repo.git",
+				Subpath: "solo-skill",
+			},
+			"gitlab-skill": {
+				Kind:   schema.KindGit,
+				Source: "https://gitlab.com/org/repo.git",
+			},
+		},
+	}
+
+	if !isSkillInstalled(lock, "org", "repo", "sub-skill") {
+		t.Error("expected trailing-slash subpath to match sub-skill")
+	}
+
+	if !isSkillInstalled(lock, "org", "repo", "solo-skill") {
+		t.Error("expected single-segment subpath to match solo-skill")
+	}
+
+	if isSkillInstalled(lock, "org", "repo", "gitlab-skill") {
+		t.Error("expected non-GitHub repo URL not to match GitHub org/repo")
+	}
+
+	if isSkillInstalled(lock, "org", "repo", "unmatched-skill") {
+		t.Error("expected dot subpath not to match unrelated skill")
+	}
+}

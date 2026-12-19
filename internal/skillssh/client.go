@@ -13,7 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -284,7 +284,11 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	scheme := strings.ToLower(req.URL.Scheme)
 	host := req.URL.Hostname()
 
-	if scheme == "https" && host != "" {
+	if scheme == "https" {
+		if host == "" {
+			return errors.New("redirect URL is missing host")
+		}
+
 		return nil
 	}
 
@@ -525,7 +529,7 @@ func isSkillInstalled(lock *schema.LockFile, owner, repo, name string) bool {
 		}
 
 		if entry.Subpath != "" {
-			base := filepath.Base(strings.ReplaceAll(entry.Subpath, "\\", "/"))
+			base := path.Base(strings.ReplaceAll(entry.Subpath, "\\", "/"))
 			if matchesSkillName(base, name, normName, normErr) {
 				return true
 			}

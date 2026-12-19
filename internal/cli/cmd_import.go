@@ -433,7 +433,9 @@ func writeImportHumanSummary(env *runEnv, res library.ImportResult) error {
 	}
 
 	if res.OutsideProjectHint != "" {
-		_, _ = fmt.Fprintf(env.stdout, "Hint: %s\n", res.OutsideProjectHint)
+		if _, err := fmt.Fprintf(env.stdout, "Hint: %s\n", res.OutsideProjectHint); err != nil {
+			return fmt.Errorf("write outside-project hint: %w", err)
+		}
 	}
 
 	if res.EnableResult != nil {

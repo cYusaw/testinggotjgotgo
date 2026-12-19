@@ -230,7 +230,7 @@ func LoadBackupEntry(path string) (*BackupEntry, error) {
 	}
 
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("backup entry %s is not a regular file", path)
+		return nil, fmt.Errorf("%w: backup entry %s", fsx.ErrNotRegularFile, path)
 	}
 
 	data, err := os.ReadFile(path) //nolint:gosec // path is a resolved regular lock-entry.json path

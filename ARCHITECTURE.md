@@ -33,7 +33,7 @@ External dependencies in `go.mod` are intentionally minimal: `github.com/yuin/go
 ## Data Persistence & Locking
 
 - JSON files (`config.json`, `lock.json`, `projects.json`, `ars.json`, `lock-entry.json`) are decoded through raw JSON maps using Go's `encoding/json/v2` and `encoding/json/jsontext` so unknown keys survive round-trips.
-- Writes go through `internal/fsx.WriteFileAtomic` (temp file in target directory, write, `fsync`, atomic rename). Existing hygiene files (`.gitignore`, `.git/info/exclude`) preserve their original file permissions on update.
+- Writes go through `internal/fsx.WriteFileAtomic` (temp file in target directory, write, temp file `fsync`, atomic rename). Existing hygiene files (`.gitignore`, `.git/info/exclude`) and `ars.json` pass `preserveMode=true` to keep their existing file permissions on update, while library JSON files use `preserveMode=false` (`0o600`).
 - Concurrent library mutations are serialized with advisory locks in `~/.ars/.lock` via `internal/fsx` (`flock` on Unix, lock-file fallback on Windows) with metadata diagnostics and configurable timeouts.
 - Schema validation rejects unsupported `schemaVersion` values fail-closed and writes timestamped non-colliding migration backups before upgrading.
 
@@ -45,7 +45,7 @@ External dependencies in `go.mod` are intentionally minimal: `github.com/yuin/go
 
 ## Error Handling & Concurrency Model
 
-- Sentinel errors and typed errors (`*cli.UsageError`, `*cli.RuntimeError`, `*cli.AbortError`, `*gitx.SourceError`, `*skill.FrontmatterError`, `*fsx.LockTimeoutError`, `*schema.UnsupportedVersionError`) flow cleanly from domain packages to `internal/cli`, which maps them to exit codes and structured `--json` error envelopes.
+- Sentinel errors and typed errors (`*cli.UsageError`, `*cli.RuntimeError`, `*gitx.SourceError`, `*skill.FrontmatterError`, `*fsx.LockTimeoutError`, `*schema.UnsupportedVersionError`) flow from domain packages to `internal/cli`, which maps them to exit codes and structured `--json` error envelopes. `*cli.AbortError` and `*cli.FindingsError` return exit code `3` without emitting an error envelope.
 - All CLI streams (`stdin`, `stdout`, `stderr`) are injected into `cli.Run` rather than reading `os.Stdin`/`os.Stdout`/`os.Stderr` directly, enabling parallel deterministic testing.
 - Signal handling uses `context.WithCancelCause` with a buffered channel and `sync.OnceFunc` cleanup so `SIGINT` and `SIGTERM` map cleanly to exit codes `130` and `143` without leaking goroutines.
 - Subprocess execution in `internal/gitx` enforces `ARS_GIT_TIMEOUT` via `context.WithTimeout`, sets `cmd.WaitDelay`, strips repository-override environment variables (`GIT_DIR`, `GIT_WORK_TREE`, etc.), and caps captured output to 16 MiB per stream.

@@ -182,8 +182,7 @@ func snapshotDir(dir string) (map[string]dirSnapshotEntry, error) {
 }
 
 // readRegularSnapshotFile opens path, verifies the opened descriptor is a
-// regular file (closing the TOCTOU window between walk and read), and reads
-// its contents.
+// regular file via f.Stat(), and reads its contents.
 func readRegularSnapshotFile(fullPath, relPath string) ([]byte, error) {
 	f, err := os.Open(fullPath) //nolint:gosec // fullPath comes from collectSkillEntries inside dir
 	if err != nil {

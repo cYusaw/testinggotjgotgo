@@ -648,6 +648,14 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 		)
 	}
 
+	if stdout.truncated || stderr.truncated {
+		return "", "", fmt.Errorf(
+			"%w: git output exceeded %d byte limit",
+			ErrGitFailed,
+			maxGitOutputBytes,
+		)
+	}
+
 	return stdout.String(), stderr.String(), nil
 }
 
@@ -659,8 +667,9 @@ const maxGitOutputBytes = 16 << 20
 // while reporting len(p) to callers so git subprocesses never fail with a
 // spurious short-write error on verbose output.
 type limitedBuffer struct {
-	buf   bytes.Buffer
-	limit int
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
 }
 
 // newLimitedBuffer returns a limitedBuffer retaining up to limit bytes.
@@ -671,12 +680,19 @@ func newLimitedBuffer(limit int) *limitedBuffer {
 // Write appends up to the remaining capacity to buf and discards any overflow.
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	remaining := b.limit - b.buf.Len()
-	if remaining > 0 {
-		if len(p) > remaining {
-			_, _ = b.buf.Write(p[:remaining])
-		} else {
-			_, _ = b.buf.Write(p)
+	if remaining <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
 		}
+
+		return len(p), nil
+	}
+
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+	} else {
+		_, _ = b.buf.Write(p)
 	}
 
 	return len(p), nil

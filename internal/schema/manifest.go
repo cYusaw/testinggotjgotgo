@@ -533,7 +533,7 @@ func validateParsedURL(raw string) error {
 		return fmt.Errorf("%w: skills.sh URL is not allowed in ars.json: %q", ErrInvalidSource, raw)
 	}
 
-	if err := validateURLPath(raw, u.Path); err != nil {
+	if err := validateURLPath(raw, u.Path, u.EscapedPath()); err != nil {
 		return err
 	}
 
@@ -590,10 +590,10 @@ func validateURLHostAndPort(raw string, u *url.URL) error {
 
 // validateURLPath checks the decoded URL path for percent-decoded control
 // characters, ".." traversal segments, or an empty repository path.
-func validateURLPath(raw, urlPath string) error {
-	lowerRaw := strings.ToLower(raw)
+func validateURLPath(raw, urlPath, escapedPath string) error {
+	lowerPath := strings.ToLower(escapedPath)
 	for _, enc := range []string{"%2f", "%5c", "%3f", "%23", "%00"} {
-		if strings.Contains(lowerRaw, enc) {
+		if strings.Contains(lowerPath, enc) {
 			return fmt.Errorf("%w: URL path contains encoded delimiter %s in %q", ErrInvalidSource, enc, raw)
 		}
 	}

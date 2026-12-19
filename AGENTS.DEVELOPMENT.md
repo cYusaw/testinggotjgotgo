@@ -22,7 +22,7 @@ Local build, tooling, formatting, linting, testing, and verification workflows f
 
 - `specs/` — v1 functional specification (`specs/README.md` is the index; `01`–`08` cover overview/invariants, library management, project/sync, lint/budget/doctor, CLI reference, data model, NFRs/acceptance criteria, and open questions).
 - `cmd/ars/` — minimal CLI entry point (`main.go` delegates to `internal/cli.Run`).
-- `internal/` — private domain and CLI packages (`internal/cli/` today; domain packages live under `internal/`).
+- `internal/` — private domain and CLI packages (`budget`, `cli`, `fsx`, `gitx`, `library`, `lint`, `naming`, `project`, `schema`, `skill`, `syncer`).
 - `.golangci.yml` — `golangci-lint` v2 configuration (`version: "2"`).
 - `.agents/skills/` — upstream Go and Nix agent skills:
   - Go: `golang-cli`, `golang-project-layout`, `golang-code-style`, `golang-error-handling`, `golang-testing`, `golang-lint`, `golang-safety`, `golang-security`, `use-modern-go`

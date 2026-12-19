@@ -209,6 +209,23 @@ func runE2EGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// createProjectGitRepo initializes a new Git repository for a test project.
+func (e *e2eEnv) createProjectGitRepo(t *testing.T, name string) string {
+	t.Helper()
+
+	projDir := filepath.Join(e.rootDir, "projects", name)
+	if err := os.MkdirAll(projDir, 0o750); err != nil {
+		t.Fatalf("mkdir project dir: %v", err)
+	}
+
+	runE2EGit(t, projDir, "init", "--initial-branch=main")
+	writeE2EFile(t, filepath.Join(projDir, "README.md"), "# "+name+"\n")
+	runE2EGit(t, projDir, "add", "README.md")
+	runE2EGit(t, projDir, "commit", "-m", "initial")
+
+	return projDir
+}
+
 // writeE2EFile creates parent directories and writes content to path.
 func writeE2EFile(tb testing.TB, path, content string) {
 	tb.Helper()
@@ -301,4 +318,110 @@ func decodeJSONObject[T any](t *testing.T, raw string) T {
 	}
 
 	return out
+}
+
+// assertSymlinkTarget verifies path is a symlink resolving to wantTarget.
+func assertSymlinkTarget(t *testing.T, path, wantTarget string) {
+	t.Helper()
+
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", path, err)
+	}
+
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected %s to be a symlink, got mode %v", path, info.Mode())
+	}
+
+	got, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("eval symlink %s: %v", path, err)
+	}
+
+	want, err := filepath.EvalSymlinks(wantTarget)
+	if err != nil {
+		want = wantTarget
+	}
+
+	if got != want {
+		t.Fatalf("symlink %s resolves to %s, want %s", path, got, want)
+	}
+}
+
+// assertPathNotExist fails if path exists (following Lstat so dangling symlinks fail).
+func assertPathNotExist(t *testing.T, path string) {
+	t.Helper()
+
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s not to exist, lstat err=%v", path, err)
+	}
+}
+
+// assertNoANSI fails the test if s contains an ANSI escape sequence.
+func assertNoANSI(t *testing.T, s string) {
+	t.Helper()
+
+	if strings.Contains(s, "\x1b[") {
+		t.Fatalf("unexpected ANSI escape sequence in output:\n%q", s)
+	}
+}
+
+// readE2EFile reads path and returns its string contents.
+func readE2EFile(t *testing.T, path string) string {
+	t.Helper()
+
+	data, err := os.ReadFile(path) //nolint:gosec // test helper reads test-created file
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+
+	return string(data)
+}
+
+// addLocalSkill creates a local skill directory under env.rootDir and installs
+// it into the library via ars add.
+func (e *e2eEnv) addLocalSkill(t *testing.T, name, desc, body string) string {
+	t.Helper()
+
+	srcDir := filepath.Join(e.rootDir, "local-sources", name)
+	writeE2ESkillDir(t, srcDir, name, desc, body)
+	e.mustBin(t, "", ExitOK, nil, "add", srcDir)
+
+	return srcDir
+}
+
+// snapshotDirTree returns a sorted map of relative paths to file mode + size
+// for verifying zero mutations under --dry-run.
+func snapshotDirTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+
+	snap := make(map[string]string)
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return snap
+	}
+
+	err := filepath.WalkDir(root, func(p string, _ os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil || rel == "." {
+			return relErr
+		}
+
+		info, lErr := os.Lstat(p)
+		if lErr != nil {
+			return lErr
+		}
+
+		snap[rel] = fmt.Sprintf("%v:%d:%d", info.Mode(), info.Size(), info.ModTime().UnixNano())
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshot %s: %v", root, err)
+	}
+
+	return snap
 }

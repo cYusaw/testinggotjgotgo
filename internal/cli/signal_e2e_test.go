@@ -291,7 +291,7 @@ func TestConcurrentLockDriftAbortE2E(t *testing.T) {
 	remoteURL := "https://example.com/acme/drift-skill.git"
 
 	bareRepo, workRepo := env.createBareRepoWithFiles(t, "drift-skill", map[string]string{
-		"SKILL.md": "---\nname: drift-skill\ndescription: Initial version for drift test.\n---\n\n# Drift Skill\n\nVersion 1.\n",
+		testUpdateSkillMD: "---\nname: drift-skill\ndescription: Initial version for drift test.\n---\n\n# Drift Skill\n\nVersion 1.\n",
 	})
 	redirectEnv := env.gitRedirectEnv(t, map[string]string{remoteURL: bareRepo})
 

@@ -5,6 +5,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -142,8 +143,8 @@ func TestFindCommand_TruncationNoteAndSuppression(t *testing.T) {
 		t.Fatalf("--quiet exit = %d, want 0", code)
 	}
 
-	if stderr.Len() != 0 {
-		t.Errorf("--quiet stderr = %q, want empty", stderr.String())
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Errorf("--quiet output = (stdout=%q, stderr=%q), want both empty", stdout.String(), stderr.String())
 	}
 
 	// Suppressed under --json.
@@ -340,5 +341,158 @@ func TestFindCommand_AddZeroUninstalledAndPickerAbort(t *testing.T) {
 
 	if !strings.Contains(stderr.String(), "Aborted.") {
 		t.Errorf("stderr = %q, want Aborted.", stderr.String())
+	}
+}
+
+func TestFindCommand_JSONErrorEnvelopes(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("ARS_HOME", homeDir)
+
+	type errEnvelope struct {
+		Error struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Hint    string `json:"hint"`
+		} `json:"error"`
+	}
+
+	// Exit 2 usage error envelope (--json with missing query).
+	var stdout, stderr bytes.Buffer
+
+	code := Run(t.Context(), []string{cmdFindName, testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitUsage {
+		t.Fatalf("usage --json exit = %d, want %d", code, ExitUsage)
+	}
+
+	var usageEnv errEnvelope
+	if err := jsonv2.Unmarshal(stdout.Bytes(), &usageEnv); err != nil {
+		t.Fatalf("unmarshal usage envelope (%q): %v", stdout.String(), err)
+	}
+
+	if usageEnv.Error.Code != ExitUsage || usageEnv.Error.Message == "" {
+		t.Errorf("usage envelope = %+v, want code=2 and non-empty message", usageEnv.Error)
+	}
+
+	// Exit 1 runtime SearchError envelope includes FallbackHint.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream down", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv(skillssh.EnvBaseURL, srv.URL)
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{cmdFindName, "react", testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitRuntime {
+		t.Fatalf("runtime --json exit = %d, want %d", code, ExitRuntime)
+	}
+
+	var rtEnv errEnvelope
+	if err := jsonv2.Unmarshal(stdout.Bytes(), &rtEnv); err != nil {
+		t.Fatalf("unmarshal runtime envelope (%q): %v", stdout.String(), err)
+	}
+
+	if rtEnv.Error.Code != ExitRuntime || rtEnv.Error.Message == "" || rtEnv.Error.Hint != skillssh.FallbackHint {
+		t.Errorf("runtime envelope = %+v, want code=1 and FallbackHint", rtEnv.Error)
+	}
+}
+
+func TestFindCommand_UninstalledFlagHumanAndJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"skills":[
+			{"name":"installed-skill","source":"org/repo","installs":100},
+			{"name":"fresh-skill","source":"org/repo","installs":50}
+		]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	homeDir := t.TempDir()
+
+	lockJSON := `{"schemaVersion":1,"skills":{"installed-skill":{"kind":"git","source":"https://github.com/org/repo.git"}}}`
+	if err := os.WriteFile(filepath.Join(homeDir, "lock.json"), []byte(lockJSON), 0o600); err != nil {
+		t.Fatalf("write lock.json: %v", err)
+	}
+
+	t.Setenv(skillssh.EnvBaseURL, srv.URL)
+	t.Setenv("ARS_HOME", homeDir)
+
+	var stdout, stderr bytes.Buffer
+
+	code := Run(t.Context(), []string{cmdFindName, "skill", "--uninstalled"}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("human --uninstalled exit = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+
+	if strings.Contains(stdout.String(), "installed-skill") || !strings.Contains(stdout.String(), "fresh-skill") {
+		t.Errorf("human --uninstalled stdout = %q, want only fresh-skill", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{cmdFindName, "skill", "--uninstalled", testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("json --uninstalled exit = %d, want 0", code)
+	}
+
+	var parsed struct {
+		Results []struct {
+			Name string `json:"name"`
+		} `json:"results"`
+	}
+	if err := jsonv2.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	if len(parsed.Results) != 1 || parsed.Results[0].Name != "fresh-skill" {
+		t.Errorf("json --uninstalled results = %+v, want only fresh-skill", parsed.Results)
+	}
+}
+
+func TestFindCommand_AddPostPickerSelectionAndMergeExitCode(t *testing.T) {
+	// Exercise post-picker addSelectedSkill path with a canceled context after
+	// selecting item 1 (or dry-run with unreachable host) so lines 288-370 execute
+	// deterministically without hitting the public internet.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"skills":[{"name":"demo-skill","source":"invalid-org/nonexistent-repo-xyz","installs":10}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	homeDir := t.TempDir()
+	t.Setenv(skillssh.EnvBaseURL, srv.URL)
+	t.Setenv("ARS_HOME", homeDir)
+	// Point git to a nonexistent proxy/binary via PATH so library.Add fails fast offline.
+	t.Setenv("PATH", t.TempDir())
+
+	tty := true
+
+	var stdout, stderr bytes.Buffer
+
+	code := runWithOptions(t.Context(), []string{cmdFindName, "demo", testFlagAdd, testFlagDryRun, testFlagYes}, runOptions{
+		stdin:      strings.NewReader("1\n"),
+		stdout:     &stdout,
+		stderr:     &stderr,
+		stdinIsTTY: &tty,
+	})
+	if code == ExitOK {
+		t.Errorf("expected non-zero exit when git is unavailable in offline test, got 0")
+	}
+
+	// Unit-test mergeFindAddExitCode signal and severity precedence directly.
+	if got := mergeFindAddExitCode(ExitRuntime, ExitSIGINT); got != ExitSIGINT {
+		t.Errorf("mergeFindAddExitCode(Runtime, SIGINT) = %d, want %d", got, ExitSIGINT)
+	}
+
+	if got := mergeFindAddExitCode(ExitSIGTERM, ExitRuntime); got != ExitSIGTERM {
+		t.Errorf("mergeFindAddExitCode(SIGTERM, Runtime) = %d, want %d", got, ExitSIGTERM)
+	}
+
+	if got := mergeFindAddExitCode(ExitFindings, ExitUsage); got != ExitUsage {
+		t.Errorf("mergeFindAddExitCode(Findings, Usage) = %d, want %d", got, ExitUsage)
+	}
+
+	if got := mergeFindAddExitCode(ExitUsage, ExitRuntime); got != ExitRuntime {
+		t.Errorf("mergeFindAddExitCode(Usage, Runtime) = %d, want %d", got, ExitRuntime)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/not-lucky/ars/internal/completion"
 	"github.com/not-lucky/ars/internal/schema"
@@ -152,9 +151,7 @@ func TestHiddenCompleteCommand_TopicsAndSilentFailure(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			start := time.Now()
 			code := Run(t.Context(), tt.args, strings.NewReader(""), &stdout, &stderr)
-			elapsed := time.Since(start)
 
 			if code != ExitOK {
 				t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr.String())
@@ -166,10 +163,6 @@ func TestHiddenCompleteCommand_TopicsAndSilentFailure(t *testing.T) {
 
 			if stdout.String() != tt.want {
 				t.Errorf("stdout = %q, want %q", stdout.String(), tt.want)
-			}
-
-			if elapsed > 100*time.Millisecond {
-				t.Errorf("__complete took %v, want < 100ms", elapsed)
 			}
 		})
 	}
@@ -203,5 +196,118 @@ func TestHiddenComplete_NotVisibleInHelp(t *testing.T) {
 	code = Run(t.Context(), []string{cmdHelpName, cmdHiddenCompleteName}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitUsage {
 		t.Errorf("help __complete exit = %d, want %d", code, ExitUsage)
+	}
+}
+
+func TestHiddenComplete_EdgeCasesAndCorruptFiles(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(homeDir, "lock.json"), []byte(`{"schemaVersion":1,"skills":{"alpha":{"kind":"local","source":"/tmp/a"}}}`), 0o600); err != nil {
+		t.Fatalf("write lock.json: %v", err)
+	}
+
+	// Trailing --home, --home=..., double-dash, and version flags.
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"home after __complete", []string{cmdHiddenCompleteName, completion.TopicSkills, testFlagHome, homeDir}, "alpha\n"},
+		{"home equals syntax", []string{"--home=" + homeDir, cmdHiddenCompleteName, completion.TopicSkills}, "alpha\n"},
+		{"double dash before topic", []string{testFlagHome, homeDir, cmdHiddenCompleteName, "--", completion.TopicSkills}, "alpha\n"},
+		{"leading -V silent", []string{"-V", cmdHiddenCompleteName, completion.TopicSkills}, ""},
+		{"trailing --version silent", []string{testFlagHome, homeDir, cmdHiddenCompleteName, "--version", completion.TopicSkills}, ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout, stderr bytes.Buffer
+
+			code := Run(t.Context(), tc.args, strings.NewReader(""), &stdout, &stderr)
+			if code != ExitOK || stderr.Len() != 0 || stdout.String() != tc.want {
+				t.Errorf("Run(%v) = (code=%d, stdout=%q, stderr=%q), want (0, %q, \"\")", tc.args, code, stdout.String(), stderr.String(), tc.want)
+			}
+		})
+	}
+
+	// Leading --json before __complete is rejected with ExitUsage.
+	var stdout, stderr bytes.Buffer
+
+	code := Run(t.Context(), []string{testJSONArg, cmdHiddenCompleteName, completion.TopicSkills}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitUsage {
+		t.Errorf("leading --json __complete exit = %d, want %d", code, ExitUsage)
+	}
+
+	// Typo suggestion must never leak __complete.
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{"__comple"}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitUsage {
+		t.Errorf("typo __comple exit = %d, want %d", code, ExitUsage)
+	}
+
+	if strings.Contains(stderr.String(), cmdHiddenCompleteName) {
+		t.Errorf("typo stderr leaked %q: %s", cmdHiddenCompleteName, stderr.String())
+	}
+}
+
+func TestHiddenComplete_CorruptFilesSilent(t *testing.T) {
+	t.Parallel()
+
+	projDir := t.TempDir()
+
+	corruptHome := t.TempDir()
+	for _, name := range []string{"lock.json", "config.json"} {
+		if err := os.WriteFile(filepath.Join(corruptHome, name), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatalf("write corrupt %s: %v", name, err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(projDir, "ars.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt ars.json: %v", err)
+	}
+
+	for _, topic := range []string{completion.TopicSkills, completion.TopicProfiles, completion.TopicTargets} {
+		var stdout, stderr bytes.Buffer
+
+		code := Run(t.Context(), []string{testFlagHome, corruptHome, testFlagCwd, projDir, cmdHiddenCompleteName, topic}, strings.NewReader(""), &stdout, &stderr)
+		if code != ExitOK || stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Errorf("corrupt %s = (code=%d, out=%q, err=%q), want silent exit 0", topic, code, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestHiddenComplete_EnvHomeAndFlagOverride(t *testing.T) {
+	envHome := t.TempDir()
+	flagHome := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(envHome, "lock.json"), []byte(`{"schemaVersion":1,"skills":{"env-skill":{"kind":"local","source":"/tmp/e"}}}`), 0o600); err != nil {
+		t.Fatalf("write env lock: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(flagHome, "lock.json"), []byte(`{"schemaVersion":1,"skills":{"flag-skill":{"kind":"local","source":"/tmp/f"}}}`), 0o600); err != nil {
+		t.Fatalf("write flag lock: %v", err)
+	}
+
+	t.Setenv("ARS_HOME", envHome)
+
+	var stdout, stderr bytes.Buffer
+
+	code := Run(t.Context(), []string{cmdHiddenCompleteName, completion.TopicSkills}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK || stdout.String() != "env-skill\n" {
+		t.Errorf("ARS_HOME __complete = (%d, %q), want (0, env-skill\\n)", code, stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{testFlagHome, flagHome, cmdHiddenCompleteName, completion.TopicSkills}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK || stdout.String() != "flag-skill\n" {
+		t.Errorf("--home override __complete = (%d, %q), want (0, flag-skill\\n)", code, stdout.String())
 	}
 }

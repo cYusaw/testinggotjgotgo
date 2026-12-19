@@ -260,14 +260,14 @@ func dispatchHiddenCommand(ctx context.Context, env *runEnv, spec commandSpec, r
 	}
 
 	global, err := ResolveGlobalOptions(parsed)
-	if err != nil || global.Help {
+	if err != nil || global.Help || global.Version {
 		return ExitOK
 	}
 
 	env.global = global
 
 	if err := spec.run(ctx, env, parsed); err != nil {
-		return handleCommandError(ctx, env, err, global.JSON)
+		return ExitOK
 	}
 
 	return ExitOK

@@ -204,11 +204,11 @@ func mapFindError(err error) error {
 
 // writeFindHuman renders search results in human-readable form.
 func writeFindHuman(env *runEnv, res *skillssh.SearchResult) error {
-	if len(res.Results) == 0 {
-		if env.global.Quiet {
-			return nil
-		}
+	if env.global.Quiet {
+		return nil
+	}
 
+	if len(res.Results) == 0 {
 		_, err := fmt.Fprintf(env.stdout, "No skills found matching %q.\n", res.Query)
 
 		return err
@@ -248,34 +248,10 @@ func runFindInteractiveAdd(
 	enable bool,
 ) error {
 	if len(res.Results) == 0 {
-		if env.global.Quiet {
-			return nil
-		}
-
-		if uninstalledOnly {
-			_, err := fmt.Fprintf(env.stdout, "No uninstalled skills found matching %q.\n", res.Query)
-
-			return err
-		}
-
-		_, err := fmt.Fprintf(env.stdout, "No skills found matching %q.\n", res.Query)
-
-		return err
+		return writeFindAddEmpty(env, res.Query, uninstalledOnly)
 	}
 
-	items := make([]PickerItem, 0, len(res.Results))
-	for _, r := range res.Results {
-		badge := ""
-		if r.Installed {
-			badge = "[installed]"
-		}
-
-		items = append(items, PickerItem{
-			Name:  r.Name,
-			Badge: badge,
-			Meta:  fmt.Sprintf("%s (%d installs)", r.Source, r.Installs),
-		})
-	}
+	items := buildFindPickerItems(res)
 
 	selections, err := runPickerWithScanner(env.scanner(), env.stderr, items, PickerOptions{
 		Title:       fmt.Sprintf("Select skills to install for %q", res.Query),
@@ -307,6 +283,10 @@ func runFindInteractiveAdd(
 		itemCode, aborted := addSelectedSkill(ctx, env, homeDir, workDir, projectRoot, chosen.URL, enable)
 		if aborted {
 			return &AbortError{}
+		}
+
+		if itemCode == ExitSIGINT || itemCode == ExitSIGTERM {
+			return &reportedExitError{code: itemCode}
 		}
 
 		worstCode = mergeFindAddExitCode(worstCode, itemCode)
@@ -370,7 +350,7 @@ func addSelectedSkill(
 }
 
 // mergeFindAddExitCode retains the highest-severity non-zero exit code across
-// multiple selected installs (ExitRuntime > ExitUsage > ExitFindings > ExitOK).
+// multiple selected installs (signal > ExitRuntime > ExitUsage > ExitFindings > ExitOK).
 func mergeFindAddExitCode(current, next int) int {
 	if next == ExitOK {
 		return current
@@ -378,6 +358,14 @@ func mergeFindAddExitCode(current, next int) int {
 
 	if current == ExitOK {
 		return next
+	}
+
+	if next == ExitSIGINT || next == ExitSIGTERM {
+		return next
+	}
+
+	if current == ExitSIGINT || current == ExitSIGTERM {
+		return current
 	}
 
 	if current == ExitRuntime || next == ExitRuntime {
@@ -389,4 +377,40 @@ func mergeFindAddExitCode(current, next int) int {
 	}
 
 	return next
+}
+
+// writeFindAddEmpty prints the empty-result message for find --add unless quiet.
+func writeFindAddEmpty(env *runEnv, query string, uninstalledOnly bool) error {
+	if env.global.Quiet {
+		return nil
+	}
+
+	if uninstalledOnly {
+		_, err := fmt.Fprintf(env.stdout, "No uninstalled skills found matching %q.\n", query)
+
+		return err
+	}
+
+	_, err := fmt.Fprintf(env.stdout, "No skills found matching %q.\n", query)
+
+	return err
+}
+
+// buildFindPickerItems converts search results into picker display entries.
+func buildFindPickerItems(res *skillssh.SearchResult) []PickerItem {
+	items := make([]PickerItem, 0, len(res.Results))
+	for _, r := range res.Results {
+		badge := ""
+		if r.Installed {
+			badge = "[installed]"
+		}
+
+		items = append(items, PickerItem{
+			Name:  r.Name,
+			Badge: badge,
+			Meta:  fmt.Sprintf("%s (%d installs)", r.Source, r.Installs),
+		})
+	}
+
+	return items
 }

@@ -48,6 +48,8 @@ func TestRegistryLifecycleAndResilience(t *testing.T) {
 		}
 	}
 
+	canonDeleted := mustCanonicalRoot(t, projDeleted)
+
 	if err := os.RemoveAll(projDeleted); err != nil {
 		t.Fatalf("remove projDeleted: %v", err)
 	}
@@ -55,7 +57,7 @@ func TestRegistryLifecycleAndResilience(t *testing.T) {
 	canonA := mustCanonicalRoot(t, projA)
 	canonB := mustCanonicalRoot(t, projB)
 
-	assertRegistryQueries(t, homeDir, canonA, canonB)
+	assertRegistryQueries(t, homeDir, canonA, canonB, canonDeleted)
 }
 
 func mustSaveManifest(t *testing.T, projDir, homeDir string, m *schema.Manifest) {
@@ -77,7 +79,7 @@ func mustCanonicalRoot(t *testing.T, dir string) string {
 	return canon
 }
 
-func assertRegistryQueries(t *testing.T, homeDir, canonA, canonB string) {
+func assertRegistryQueries(t *testing.T, homeDir, canonA, canonB, canonDeleted string) {
 	t.Helper()
 
 	all, err := AllProjects(homeDir)
@@ -101,13 +103,17 @@ func assertRegistryQueries(t *testing.T, homeDir, canonA, canonB string) {
 	cfg.Profiles = map[string][]string{}
 	cfg.Profiles[testProfileCore] = []string{"shared-skill"}
 
-	refs, err := ReferencingProjects(homeDir, "shared-skill", cfg)
+	refs, stale, err := ReferencingProjectsWithStale(homeDir, "shared-skill", cfg)
 	if err != nil {
-		t.Fatalf("ReferencingProjects: %v", err)
+		t.Fatalf("ReferencingProjectsWithStale: %v", err)
 	}
 
 	if !slices.Equal(refs, []string{canonA}) {
-		t.Fatalf("ReferencingProjects = %v, want [%s]", refs, canonA)
+		t.Fatalf("ReferencingProjectsWithStale refs = %v, want [%s]", refs, canonA)
+	}
+
+	if !slices.Equal(stale, []string{canonDeleted}) {
+		t.Fatalf("ReferencingProjectsWithStale stale = %v, want [%s]", stale, canonDeleted)
 	}
 
 	usingCore, err := ProjectsUsingProfile(homeDir, testProfileCore)

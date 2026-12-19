@@ -85,71 +85,56 @@ func RegisterProject(homeDir, projectRoot string, now time.Time) error {
 // projects sorted by canonical root path. Deleted, inaccessible, or corrupt
 // project manifests are skipped gracefully without failing the caller.
 func AllProjects(homeDir string) ([]RegisteredProject, error) {
-	projectsPath := filepath.Join(homeDir, ProjectsFilename)
-
-	pf, err := schema.LoadProjectsFile(projectsPath)
+	valid, _, err := scanRegisteredProjects(homeDir)
 	if err != nil {
-		return nil, fmt.Errorf("load projects registry: %w", err)
+		return nil, err
 	}
 
-	roots := slices.Sorted(maps.Keys(pf.Projects))
-	out := make([]RegisteredProject, 0, len(roots))
-
-	for _, root := range roots {
-		manifestPath := filepath.Join(root, ManifestFilename)
-
-		m, err := schema.LoadManifest(manifestPath)
-		if err != nil {
-			continue
-		}
-
-		out = append(out, RegisteredProject{
-			Root:       root,
-			Manifest:   m,
-			LastSynced: pf.Projects[root].LastSynced,
-		})
-	}
-
-	return out, nil
+	return valid, nil
 }
 
 // ReferencingProjects returns the sorted canonical roots of all valid
 // registered projects where skill is in the resolved active set.
 func ReferencingProjects(homeDir, skill string, cfg *schema.Config) ([]string, error) {
-	projects, err := AllProjects(homeDir)
+	refs, _, err := ReferencingProjectsWithStale(homeDir, skill, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	out := make([]string, 0)
+	return refs, nil
+}
 
-	for _, p := range projects {
+// ReferencingProjectsWithStale returns the sorted canonical roots of existing
+// registered projects where skill is in the resolved active set, along with
+// the sorted roots of stale registry entries whose directories or ars.json
+// manifests no longer exist on disk.
+func ReferencingProjectsWithStale(homeDir, skill string, cfg *schema.Config) ([]string, []string, error) {
+	valid, stale, err := scanRegisteredProjects(homeDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	refs := make([]string, 0)
+
+	for _, p := range valid {
 		res := ResolveActive(p.Manifest, cfg)
 		if slices.Contains(res.Active, skill) {
-			out = append(out, p.Root)
+			refs = append(refs, p.Root)
 		}
 	}
 
-	return out, nil
+	return refs, stale, nil
 }
 
 // ProjectsUsingProfile returns the sorted canonical roots of all valid
 // registered projects whose manifest attaches profile.
 func ProjectsUsingProfile(homeDir, profile string) ([]string, error) {
-	projects, err := AllProjects(homeDir)
+	using, _, err := ProjectsUsingProfileWithStale(homeDir, profile)
 	if err != nil {
 		return nil, err
 	}
 
-	out := make([]string, 0)
-
-	for _, p := range projects {
-		if slices.Contains(p.Manifest.Profiles, profile) {
-			out = append(out, p.Root)
-		}
-	}
-
-	return out, nil
+	return using, nil
 }
 
 // ProjectsUsingProfileWithStale returns the sorted canonical roots of existing
@@ -157,6 +142,26 @@ func ProjectsUsingProfile(homeDir, profile string) ([]string, error) {
 // roots of stale registry entries whose directories or ars.json manifests no
 // longer exist on disk.
 func ProjectsUsingProfileWithStale(homeDir, profile string) ([]string, []string, error) {
+	valid, stale, err := scanRegisteredProjects(homeDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	using := make([]string, 0)
+
+	for _, p := range valid {
+		if slices.Contains(p.Manifest.Profiles, profile) {
+			using = append(using, p.Root)
+		}
+	}
+
+	return using, stale, nil
+}
+
+// scanRegisteredProjects loads projects.json and classifies entries into valid
+// projects (sorted by root) and stale entries whose directories or ars.json
+// files no longer exist on disk. Corrupt or inaccessible manifests are skipped.
+func scanRegisteredProjects(homeDir string) ([]RegisteredProject, []string, error) {
 	projectsPath := filepath.Join(homeDir, ProjectsFilename)
 
 	pf, err := schema.LoadProjectsFile(projectsPath)
@@ -165,7 +170,7 @@ func ProjectsUsingProfileWithStale(homeDir, profile string) ([]string, []string,
 	}
 
 	roots := slices.Sorted(maps.Keys(pf.Projects))
-	using := make([]string, 0)
+	valid := make([]RegisteredProject, 0, len(roots))
 	stale := make([]string, 0)
 
 	for _, root := range roots {
@@ -193,10 +198,12 @@ func ProjectsUsingProfileWithStale(homeDir, profile string) ([]string, []string,
 			continue
 		}
 
-		if slices.Contains(m.Profiles, profile) {
-			using = append(using, root)
-		}
+		valid = append(valid, RegisteredProject{
+			Root:       root,
+			Manifest:   m,
+			LastSynced: pf.Projects[root].LastSynced,
+		})
 	}
 
-	return using, stale, nil
+	return valid, stale, nil
 }

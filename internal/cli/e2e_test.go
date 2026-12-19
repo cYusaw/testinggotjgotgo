@@ -722,12 +722,12 @@ func testAC16LinkSafetyAndDryRunZeroMutation(t *testing.T) {
 	env.mustBin(t, proj, ExitOK, nil, testCmdInit, testFlagDryRun)
 	env.mustBin(t, "", ExitOK, nil, "new", "dry-skill", "--description", "Dry run test.", testFlagDryRun)
 
-	if !maps.Equal(beforeHome, snapshotDirTree(t, env.arsHome)) {
-		t.Fatalf("--dry-run mutated ~/.ars")
+	if afterHome := snapshotDirTree(t, env.arsHome); !maps.Equal(beforeHome, afterHome) {
+		t.Fatalf("--dry-run mutated ~/.ars:\nbefore=%v\nafter=%v", beforeHome, afterHome)
 	}
 
-	if !maps.Equal(beforeProj, snapshotDirTree(t, proj)) {
-		t.Fatalf("--dry-run mutated project directory")
+	if afterProj := snapshotDirTree(t, proj); !maps.Equal(beforeProj, afterProj) {
+		t.Fatalf("--dry-run mutated project directory:\nbefore=%v\nafter=%v", beforeProj, afterProj)
 	}
 }
 

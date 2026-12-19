@@ -1815,8 +1815,9 @@ func restoreStashedOriginals(stashed []stashedOriginal) {
 			continue
 		}
 
-		_ = os.Rename(s.backupPath, s.origPath)
-		_ = os.RemoveAll(filepath.Dir(s.backupPath))
+		if err := os.Rename(s.backupPath, s.origPath); err == nil {
+			_ = os.RemoveAll(filepath.Dir(s.backupPath))
+		}
 	}
 }
 

@@ -1107,7 +1107,9 @@ func reconcileSyncProject(
 
 	pr.Conflicts = append(pr.Conflicts, linkRes.Conflicts...)
 
-	classifyMissingSyncSkills(opts.HomeDir, t, linkRes.MissingStore, fetchedSet, opts.DryRun, projTag, &pr)
+	if err := classifyMissingSyncSkills(opts.HomeDir, t, linkRes.MissingStore, fetchedSet, opts.DryRun, projTag, &pr); err != nil {
+		return ProjectSyncResult{}, err
+	}
 
 	if err := handleSyncStaleSymlinks(opts, doPrune, t, resolved.Active, projTag, &pr); err != nil {
 		return ProjectSyncResult{}, err
@@ -1253,12 +1255,15 @@ func classifyMissingSyncSkills(
 	dryRun bool,
 	projTag string,
 	pr *ProjectSyncResult,
-) {
+) error {
 	storeDir := library.StoreDir(homeDir)
+	canonStoreDir := canonicalPath(storeDir)
 
 	for _, skillName := range missing {
 		if dryRun && fetchedSet[skillName] {
-			appendDryRunFetchedLinks(t, storeDir, skillName, projTag, pr)
+			if err := appendDryRunFetchedLinks(t, storeDir, canonStoreDir, skillName, projTag, pr); err != nil {
+				return err
+			}
 
 			continue
 		}
@@ -1269,21 +1274,25 @@ func classifyMissingSyncSkills(
 			pr.MissingUnfetchable = append(pr.MissingUnfetchable, skillName)
 		}
 	}
+
+	return nil
 }
 
 // appendDryRunFetchedLinks previews planned target symlinks (or unmanaged
 // conflicts) for a skill that --fetch --dry-run will install into the store.
 func appendDryRunFetchedLinks(
 	t syncProjectTarget,
-	storeDir, skillName, projTag string,
+	storeDir, canonStoreDir, skillName, projTag string,
 	pr *ProjectSyncResult,
-) {
+) error {
+	wantDest := filepath.Join(canonStoreDir, skillName)
+
 	for _, target := range t.manifest.Targets {
 		linkPath := filepath.Join(t.root, target, skillName)
 
 		kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
 		if err != nil {
-			continue
+			return fmt.Errorf("classify %s: %w", linkPath, err)
 		}
 
 		switch kind {
@@ -1294,7 +1303,18 @@ func appendDryRunFetchedLinks(
 				Detail:  fmt.Sprintf("link %s into %s", skillName, target),
 				Project: projTag,
 			})
-		case fsx.EntryManaged, fsx.EntryManagedWrongDest, fsx.EntryManagedDangling:
+		case fsx.EntryManaged, fsx.EntryManagedDangling:
+			if rawDest, readErr := os.Readlink(linkPath); readErr == nil && rawDest == wantDest {
+				continue
+			}
+
+			pr.Actions = append(pr.Actions, SyncAction{
+				Kind:    "repair-link",
+				Target:  target + "/" + skillName,
+				Detail:  fmt.Sprintf("repair managed symlink for %s in %s", skillName, target),
+				Project: projTag,
+			})
+		case fsx.EntryManagedWrongDest:
 			pr.Actions = append(pr.Actions, SyncAction{
 				Kind:    "repair-link",
 				Target:  target + "/" + skillName,
@@ -1307,9 +1327,16 @@ func appendDryRunFetchedLinks(
 				Skill:     skillName,
 				LinkPath:  linkPath,
 				EntryKind: kind,
+				Hint: fmt.Sprintf(
+					"Run 'ars import %s/%s --move --on-conflict replace' to adopt it, or rename/remove it manually",
+					target,
+					skillName,
+				),
 			})
 		}
 	}
+
+	return nil
 }
 
 // handleSyncStaleSymlinks either prunes stale managed symlinks (under --prune)

@@ -283,11 +283,9 @@ func executeInitWithAdoption(
 
 	if opts.DryRun && len(adoptedPaths) > 0 {
 		initRes.Conflicts = filterDryRunAdoptedConflicts(initRes.Conflicts, adoptedPaths)
-		initRes.UnmanagedCount = max(0, initRes.UnmanagedCount-len(adoptedPaths))
-
-		if initRes.UnmanagedCount == 0 {
-			initRes.UnmanagedTargets = make([]string, 0)
-		}
+		remaining := filterRemainingUnmanaged(unmanaged, adoptedPaths)
+		initRes.UnmanagedCount = len(remaining)
+		initRes.UnmanagedTargets = collectUnmanagedTargets(remaining)
 	}
 
 	res.Init = initRes
@@ -334,6 +332,7 @@ func importAdoptedSkills(
 	toRemove := make([]project.UnmanagedSkill, 0, len(unmanaged))
 	seenInBatch := make(map[adoptDedupKey]string, len(unmanaged))
 	dryRunNames := make(map[string]string, len(unmanaged))
+	dryRunReserved := loadDryRunReservedStoreNames(opts.HomeDir, opts.DryRun)
 
 	for _, u := range unmanaged {
 		hash := hashUnmanagedSkillBestEffort(u.AbsPath)
@@ -355,7 +354,7 @@ func importAdoptedSkills(
 			continue
 		}
 
-		if opts.DryRun && handleDryRunIntraBatchConflict(opts, u, hash, dryRunNames, &adoptedNames, adoptedPaths, res) {
+		if opts.DryRun && handleDryRunIntraBatchConflict(opts, u, hash, dryRunNames, dryRunReserved, &adoptedNames, adoptedPaths, res) {
 			continue
 		}
 
@@ -388,7 +387,9 @@ func importAdoptedSkills(
 
 			if hash != "" {
 				seenInBatch[key] = s.Skill
+				dryRunNames[u.Name] = hash
 				dryRunNames[s.Skill] = hash
+				dryRunReserved[s.Skill] = struct{}{}
 			}
 
 			adoptedNames = append(adoptedNames, s.Skill)
@@ -408,6 +409,7 @@ func handleDryRunIntraBatchConflict(
 	u project.UnmanagedSkill,
 	hash string,
 	dryRunNames map[string]string,
+	dryRunReserved map[string]struct{},
 	adoptedNames *[]string,
 	adoptedPaths map[string]struct{},
 	res *InitAdoptResult,
@@ -441,7 +443,8 @@ func handleDryRunIntraBatchConflict(
 		return true
 
 	case library.ConflictRename:
-		renamed := nextDryRunRename(u.Name, dryRunNames)
+		renamed := nextDryRunRename(u.Name, dryRunReserved)
+		dryRunReserved[renamed] = struct{}{}
 		dryRunNames[renamed] = hash
 		*adoptedNames = append(*adoptedNames, renamed)
 		adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
@@ -486,14 +489,53 @@ func handleDryRunIntraBatchConflict(
 	return false
 }
 
-// nextDryRunRename picks the first free <base>-N suffix not in used.
-func nextDryRunRename(base string, used map[string]string) string {
+// nextDryRunRename picks the first free <base>-N suffix not in reserved.
+func nextDryRunRename(base string, reserved map[string]struct{}) string {
 	for n := 2; ; n++ {
 		cand := fmt.Sprintf("%s-%d", base, n)
-		if _, taken := used[cand]; !taken {
+		if _, taken := reserved[cand]; !taken {
 			return cand
 		}
 	}
+}
+
+// loadDryRunReservedStoreNames pre-populates the reserved skill-name set from
+// the store and lockfile when --dry-run is active.
+func loadDryRunReservedStoreNames(homeDir string, dryRun bool) map[string]struct{} {
+	reserved := make(map[string]struct{})
+	if !dryRun {
+		return reserved
+	}
+
+	if lf, err := schema.LoadLockFile(library.LockFilePath(homeDir)); err == nil {
+		for name := range lf.Skills {
+			reserved[name] = struct{}{}
+		}
+	}
+
+	if entries, err := os.ReadDir(library.StoreDir(homeDir)); err == nil {
+		for _, e := range entries {
+			reserved[e.Name()] = struct{}{}
+		}
+	}
+
+	return reserved
+}
+
+// filterRemainingUnmanaged returns unmanaged skills whose path is not in adoptedPaths.
+func filterRemainingUnmanaged(
+	unmanaged []project.UnmanagedSkill,
+	adoptedPaths map[string]struct{},
+) []project.UnmanagedSkill {
+	out := make([]project.UnmanagedSkill, 0, len(unmanaged))
+
+	for _, u := range unmanaged {
+		if _, adopted := adoptedPaths[filepath.Clean(u.AbsPath)]; !adopted {
+			out = append(out, u)
+		}
+	}
+
+	return out
 }
 
 // hashUnmanagedSkillBestEffort returns the content hash of absPath, or empty
@@ -631,8 +673,9 @@ func restoreAdoptedOriginals(stashed []stashedAdoptedOriginal) {
 			continue
 		}
 
-		_ = os.Rename(s.backupPath, s.origPath)
-		_ = os.RemoveAll(filepath.Dir(s.backupPath))
+		if err := os.Rename(s.backupPath, s.origPath); err == nil {
+			_ = os.RemoveAll(filepath.Dir(s.backupPath))
+		}
 	}
 }
 

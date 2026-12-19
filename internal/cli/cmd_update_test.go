@@ -310,4 +310,10 @@ func TestCLI_Update_StdinErrorsQuietAndJSONFindings(t *testing.T) {
 	if env.Command != cmdUpdateName || len(env.Warnings) == 0 {
 		t.Fatalf("expected MutatingEnvelope with warnings on exit 3, got %+v", env)
 	}
+
+	// --diff on locally edited skill exits 0, prints diff on stdout, and surfaces --force warning on stderr.
+	stdout, stderr = mustRunCLI(t, []string{testFlagHome, homeDir, cmdUpdateName, "quiet-skill", "--diff"}, "", false, ExitOK)
+	if !strings.Contains(stdout, "v2.") || !strings.Contains(stderr, "--force") {
+		t.Fatalf("expected diff on stdout and --force warning on stderr; stdout=%q stderr=%q", stdout, stderr)
+	}
 }

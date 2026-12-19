@@ -1266,7 +1266,16 @@ func appendPlanDiagnostics(res *UpdateResult, item UpdatedSkillItem, readOnly bo
 		} else {
 			res.Warnings = append(res.Warnings, msg)
 		}
-	case UpdateStatusUpdated, UpdateStatusUpToDate, UpdateStatusPinned, UpdateStatusSkippedNonGit:
+	case UpdateStatusUpdated:
+		if item.Reason != "" {
+			msg := fmt.Sprintf("%s: %s", item.Skill, item.Reason)
+			if item.Hint != "" {
+				msg += " (" + item.Hint + ")"
+			}
+
+			res.Warnings = append(res.Warnings, msg)
+		}
+	case UpdateStatusUpToDate, UpdateStatusPinned, UpdateStatusSkippedNonGit:
 	}
 }
 

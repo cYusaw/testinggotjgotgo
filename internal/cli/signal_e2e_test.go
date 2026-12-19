@@ -503,3 +503,10 @@ exec %s "$@"
 		t.Fatalf("write drift git wrapper: %v", err)
 	}
 }
+
+// assertAC29SIGINT verifies SIGINT cancellation during staging on Unix.
+func assertAC29SIGINT(t *testing.T) {
+	t.Helper()
+
+	testSignalDuringStaging(t, syscall.SIGINT, ExitSIGINT)
+}

@@ -397,18 +397,39 @@ func InspectTarget(projectRoot, homeDir, target string) (int, int, error) {
 	return managed, unmanaged, nil
 }
 
-// DiscoverUnmanagedSkills scans targets for unmanaged directories or symlinks
-// containing a SKILL.md file, returning the total count and the sorted target
-// paths that contain at least one unmanaged skill.
-func DiscoverUnmanagedSkills(projectRoot, homeDir string, targets []string) (int, []string, error) {
+// UnmanagedSkill describes an unmanaged skill directory or symlink discovered
+// inside a configured project target directory.
+type UnmanagedSkill struct {
+	Target    string
+	Name      string
+	AbsPath   string
+	EntryKind fsx.EntryKind
+}
+
+// StaleManagedSymlink describes an ars-managed symlink inside a target
+// directory that is outside the active set or points to a missing store entry.
+type StaleManagedSymlink struct {
+	Target   string
+	Skill    string
+	LinkPath string
+}
+
+// ResolveContainedTargetDir normalizes target and returns both its normalized
+// relative path and its absolute path inside projectRoot, verifying containment.
+func ResolveContainedTargetDir(projectRoot, target string) (string, string, error) {
+	return resolveContainedTargetDir(projectRoot, target)
+}
+
+// ListUnmanagedSkills scans targets for unmanaged directories or symlinks
+// containing a SKILL.md file, returning them in deterministic sorted order.
+func ListUnmanagedSkills(projectRoot, homeDir string, targets []string) ([]UnmanagedSkill, error) {
 	storeDir := filepath.Join(homeDir, StoreDirName)
-	total := 0
-	foundTargets := make([]string, 0)
+	found := make([]UnmanagedSkill, 0)
 
 	for _, target := range sortedUniqueStrings(targets) {
 		normTarget, targetDir, err := resolveContainedTargetDir(projectRoot, target)
 		if err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 
 		entries, err := os.ReadDir(targetDir)
@@ -417,17 +438,15 @@ func DiscoverUnmanagedSkills(projectRoot, homeDir string, targets []string) (int
 				continue
 			}
 
-			return 0, nil, fmt.Errorf("read target directory %s: %w", targetDir, err)
+			return nil, fmt.Errorf("read target directory %s: %w", targetDir, err)
 		}
-
-		targetCount := 0
 
 		for _, entry := range entries {
 			entryPath := filepath.Join(targetDir, entry.Name())
 
 			kind, _, err := fsx.ClassifyTargetEntry(entryPath, storeDir)
 			if err != nil {
-				return 0, nil, fmt.Errorf("classify %s: %w", entryPath, err)
+				return nil, fmt.Errorf("classify %s: %w", entryPath, err)
 			}
 
 			if kind != fsx.EntryUnmanagedDir && kind != fsx.EntryUnmanagedSymlink {
@@ -435,30 +454,55 @@ func DiscoverUnmanagedSkills(projectRoot, homeDir string, targets []string) (int
 			}
 
 			if hasSkillMD(entryPath) {
-				targetCount++
+				found = append(found, UnmanagedSkill{
+					Target:    normTarget,
+					Name:      entry.Name(),
+					AbsPath:   entryPath,
+					EntryKind: kind,
+				})
 			}
-		}
-
-		if targetCount > 0 {
-			total += targetCount
-
-			foundTargets = append(foundTargets, normTarget)
 		}
 	}
 
-	return total, foundTargets, nil
+	return found, nil
 }
 
-// HasStaleManagedSymlinks reports whether any configured target contains a
-// managed symlink whose skill name is not in activeSkills.
-func HasStaleManagedSymlinks(projectRoot, homeDir string, targets, activeSkills []string) (bool, error) {
+// DiscoverUnmanagedSkills scans targets for unmanaged directories or symlinks
+// containing a SKILL.md file, returning the total count and the sorted target
+// paths that contain at least one unmanaged skill.
+func DiscoverUnmanagedSkills(projectRoot, homeDir string, targets []string) (int, []string, error) {
+	items, err := ListUnmanagedSkills(projectRoot, homeDir, targets)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	foundTargets := make([]string, 0)
+	seen := make(map[string]struct{})
+
+	for _, item := range items {
+		if _, ok := seen[item.Target]; !ok {
+			seen[item.Target] = struct{}{}
+			foundTargets = append(foundTargets, item.Target)
+		}
+	}
+
+	return len(items), foundTargets, nil
+}
+
+// ListStaleManagedSymlinks returns all ars-managed symlinks across targets that
+// are outside activeSkills or point to a missing store entry.
+func ListStaleManagedSymlinks(
+	projectRoot, homeDir string,
+	targets, activeSkills []string,
+) ([]StaleManagedSymlink, error) {
 	storeDir := filepath.Join(homeDir, StoreDirName)
 	activeSet := toStringSet(activeSkills)
+	stale := make([]StaleManagedSymlink, 0)
 
 	for _, target := range sortedUniqueStrings(targets) {
-		_, targetDir, err := resolveContainedTargetDir(projectRoot, target)
+		normTarget, targetDir, err := resolveContainedTargetDir(projectRoot, target)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 
 		entries, err := os.ReadDir(targetDir)
@@ -467,28 +511,103 @@ func HasStaleManagedSymlinks(projectRoot, homeDir string, targets, activeSkills 
 				continue
 			}
 
-			return false, fmt.Errorf("read target directory %s: %w", targetDir, err)
+			return nil, fmt.Errorf("read target directory %s: %w", targetDir, err)
 		}
 
 		for _, entry := range entries {
-			if _, ok := activeSet[entry.Name()]; ok {
-				continue
-			}
+			name := entry.Name()
+			entryPath := filepath.Join(targetDir, name)
 
-			entryPath := filepath.Join(targetDir, entry.Name())
-
-			kind, _, err := fsx.ClassifyTargetEntry(entryPath, storeDir)
+			isStale, err := isStaleManagedEntry(entryPath, storeDir, name, activeSet)
 			if err != nil {
-				return false, fmt.Errorf("classify %s: %w", entryPath, err)
+				return nil, err
 			}
 
-			if isManagedKind(kind) {
-				return true, nil
+			if isStale {
+				stale = append(stale, StaleManagedSymlink{
+					Target:   normTarget,
+					Skill:    name,
+					LinkPath: entryPath,
+				})
 			}
 		}
 	}
 
-	return false, nil
+	return stale, nil
+}
+
+// isStaleManagedEntry reports whether entryPath is an ars-managed symlink that
+// should be pruned (outside activeSet, or dangling because its store entry was
+// removed).
+func isStaleManagedEntry(
+	entryPath, storeDir, name string,
+	activeSet map[string]struct{},
+) (bool, error) {
+	kind, _, err := fsx.ClassifyTargetEntry(entryPath, storeDir)
+	if err != nil {
+		return false, fmt.Errorf("classify %s: %w", entryPath, err)
+	}
+
+	if !isManagedKind(kind) {
+		return false, nil
+	}
+
+	if _, ok := activeSet[name]; !ok {
+		return true, nil
+	}
+
+	if kind != fsx.EntryManagedDangling {
+		return false, nil
+	}
+
+	// Preserve a linked skill whose external directory is missing, since its
+	// store symlink still exists. Prune only when the store entry itself is gone.
+	_, statErr := os.Lstat(filepath.Join(storeDir, name))
+
+	return errors.Is(statErr, fs.ErrNotExist), nil
+}
+
+// PruneStaleManagedSymlinks removes all stale ars-managed symlinks across
+// targets while leaving active managed symlinks and unmanaged entries untouched.
+func PruneStaleManagedSymlinks(
+	projectRoot, homeDir string,
+	targets, activeSkills []string,
+	dryRun bool,
+) ([]SymlinkAction, error) {
+	stale, err := ListStaleManagedSymlinks(projectRoot, homeDir, targets, activeSkills)
+	if err != nil {
+		return nil, err
+	}
+
+	actions := make([]SymlinkAction, 0, len(stale))
+	for _, item := range stale {
+		if !dryRun {
+			if err := fsx.UnlinkOnly(item.LinkPath); err != nil {
+				return nil, fmt.Errorf("unlink %s: %w", item.LinkPath, err)
+			}
+		}
+
+		actions = append(actions, SymlinkAction{
+			Kind:     "prune",
+			Target:   item.Target + "/" + item.Skill,
+			Skill:    item.Skill,
+			LinkPath: item.LinkPath,
+			Detail:   fmt.Sprintf("pruned stale symlink %s/%s", item.Target, item.Skill),
+		})
+	}
+
+	return actions, nil
+}
+
+// HasStaleManagedSymlinks reports whether any configured target contains a
+// managed symlink outside activeSkills or pointing to a missing store entry.
+func HasStaleManagedSymlinks(projectRoot, homeDir string, targets, activeSkills []string) (bool, error) {
+	stale, err := ListStaleManagedSymlinks(projectRoot, homeDir, targets, activeSkills)
+	if err != nil {
+		return false, err
+	}
+
+	return len(stale) > 0, nil
 }
 
 // RemoveTarget unlinks all managed symlinks in target and removes the target

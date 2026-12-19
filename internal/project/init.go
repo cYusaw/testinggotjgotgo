@@ -22,15 +22,16 @@ import (
 
 // InitOptions configures a project initialization operation.
 type InitOptions struct {
-	HomeDir    string
-	WorkDir    string
-	DirFlag    string
-	Targets    []string
-	Profiles   []string
-	IgnoreMode string
-	Force      bool
-	DryRun     bool
-	Now        time.Time
+	HomeDir      string
+	WorkDir      string
+	DirFlag      string
+	Targets      []string
+	Profiles     []string
+	ExtraEnabled []string
+	IgnoreMode   string
+	Force        bool
+	DryRun       bool
+	Now          time.Time
 }
 
 // InitResult reports the outcome of Init, including all planned or applied
@@ -243,6 +244,10 @@ func buildInitManifest(
 	m.Targets = targets
 	m.Profiles = profiles
 
+	if len(opts.ExtraEnabled) > 0 {
+		m.Enabled = sortedUniqueStrings(opts.ExtraEnabled)
+	}
+
 	if opts.IgnoreMode != "" {
 		m.IgnoreMode = new(opts.IgnoreMode)
 	}
@@ -434,4 +439,22 @@ func validateProfilesExist(requested []string, cfg *schema.Config) ([]string, er
 	}
 
 	return sortedUniqueStrings(requested), nil
+}
+
+// ResolveInitRoot determines the target project directory: --dir when provided,
+// otherwise the Git repository root of workDir, falling back to workDir itself.
+func ResolveInitRoot(ctx context.Context, workDir, dirFlag string) (string, error) {
+	return resolveInitRoot(ctx, workDir, dirFlag)
+}
+
+// PreflightInitManifest verifies that manifestPath can be created or
+// overwritten (returning ErrManifestExists when force is false).
+func PreflightInitManifest(manifestPath string, force bool) error {
+	return preflightInitManifest(manifestPath, force)
+}
+
+// ResolveInitTargets selects and normalizes target directories using the
+// precedence: explicit --targets -> config.json defaultTargets -> [".agents/skills"].
+func ResolveInitTargets(explicit []string, cfg *schema.Config) ([]string, error) {
+	return resolveInitTargets(explicit, cfg)
 }

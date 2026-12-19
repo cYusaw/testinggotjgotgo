@@ -4,10 +4,11 @@
 package library
 
 import (
-	"ars/internal/schema"
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // ErrLockDrift indicates that lock.json or store state changed concurrently

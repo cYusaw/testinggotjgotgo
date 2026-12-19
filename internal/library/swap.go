@@ -4,15 +4,16 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
-	"ars/internal/schema"
 	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // SwapRequest describes a store replacement to execute while holding the

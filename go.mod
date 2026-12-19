@@ -1,4 +1,4 @@
-module ars
+module github.com/not-lucky/ars
 
 go 1.27.4
 

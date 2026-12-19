@@ -4,11 +4,12 @@
 package naming_test
 
 import (
-	"ars/internal/naming"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 func TestValidateSkillAndProfileNames(t *testing.T) {

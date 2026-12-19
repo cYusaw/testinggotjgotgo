@@ -6,9 +6,6 @@
 package project
 
 import (
-	"ars/internal/budget"
-	"ars/internal/naming"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +18,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/not-lucky/ars/internal/budget"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // ActivateOptions configures Enable and Disable operations.

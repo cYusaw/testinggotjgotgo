@@ -4,10 +4,6 @@
 package lint
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
-	"ars/internal/schema"
-	"ars/internal/skill"
 	"bytes"
 	"context"
 	"errors"
@@ -20,6 +16,11 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
 )
 
 const skillMDFile = "SKILL.md"

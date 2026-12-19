@@ -5,13 +5,14 @@
 package project
 
 import (
-	"ars/internal/schema"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // ManifestFilename is the project manifest filename located at a project root.

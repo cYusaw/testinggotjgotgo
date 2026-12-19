@@ -4,10 +4,11 @@
 package schema
 
 import (
-	"ars/internal/naming"
 	"errors"
 	"slices"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 const testEditorNvim = "nvim"

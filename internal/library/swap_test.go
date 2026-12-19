@@ -1,14 +1,15 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/schema"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

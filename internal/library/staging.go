@@ -5,13 +5,14 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

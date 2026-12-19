@@ -4,9 +4,6 @@
 package cli
 
 import (
-	"ars/internal/gitx"
-	"ars/internal/library"
-	"ars/internal/naming"
 	"bufio"
 	"cmp"
 	"context"
@@ -15,6 +12,10 @@ import (
 	"io"
 	"maps"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/gitx"
+	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 const (

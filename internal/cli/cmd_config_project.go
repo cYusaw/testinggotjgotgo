@@ -5,13 +5,14 @@
 package cli
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
-	"ars/internal/project"
-	"ars/internal/schema"
 	"context"
 	"fmt"
 	"path/filepath"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const flagProject = "project"

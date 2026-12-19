@@ -5,10 +5,11 @@
 package project
 
 import (
-	"ars/internal/schema"
 	"fmt"
 	"maps"
 	"slices"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // ProfileDrift describes the difference between a local profile definition in

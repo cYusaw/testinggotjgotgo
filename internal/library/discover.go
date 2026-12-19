@@ -4,11 +4,6 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/gitx"
-	"ars/internal/naming"
-	"ars/internal/schema"
-	"ars/internal/skill"
 	"cmp"
 	"errors"
 	"fmt"
@@ -18,6 +13,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/gitx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
 )
 
 // CandidateStatus classifies a discovered skill relative to the current store

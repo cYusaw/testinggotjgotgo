@@ -1,7 +1,6 @@
 package project
 
 import (
-	"ars/internal/schema"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 func TestRegistryLifecycleAndResilience(t *testing.T) {

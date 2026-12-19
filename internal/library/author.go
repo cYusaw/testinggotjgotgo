@@ -4,11 +4,6 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
-	"ars/internal/project"
-	"ars/internal/schema"
-	"ars/internal/skill"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +13,12 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
 )
 
 const (

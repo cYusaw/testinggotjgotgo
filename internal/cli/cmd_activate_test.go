@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"ars/internal/project"
-	"ars/internal/schema"
 	"bytes"
 	json "encoding/json/v2"
 	"errors"
@@ -12,6 +10,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const testSkillBeta = "beta"

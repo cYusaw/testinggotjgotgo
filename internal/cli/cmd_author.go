@@ -5,14 +5,15 @@
 package cli
 
 import (
-	"ars/internal/library"
-	"ars/internal/project"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"ars/internal/project"
 	json "encoding/json/v2"
 	"errors"
 	"io/fs"
@@ -9,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/project"
 )
 
 const (

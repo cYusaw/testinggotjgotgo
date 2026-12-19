@@ -1,7 +1,6 @@
 package project
 
 import (
-	"ars/internal/schema"
 	"errors"
 	"io/fs"
 	"os"
@@ -10,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

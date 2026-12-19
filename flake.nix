@@ -44,7 +44,7 @@
               "-s"
               "-w"
               # Inject the flake version into internal/cli.Version at link time.
-              "-X ars/internal/cli.Version=${version}"
+              "-X github.com/not-lucky/ars/internal/cli.Version=${version}"
             ];
             # Override the default checkPhase so all internal packages are tested,
             # not only subPackages (cmd/ars).

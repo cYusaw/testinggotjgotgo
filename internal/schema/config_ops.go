@@ -5,7 +5,6 @@
 package schema
 
 import (
-	"ars/internal/naming"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -13,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 // Built-in default values for global configuration keys.

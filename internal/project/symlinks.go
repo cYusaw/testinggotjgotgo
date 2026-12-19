@@ -5,8 +5,6 @@
 package project
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +12,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 // StoreDirName is the skill store subdirectory under ARS_HOME.

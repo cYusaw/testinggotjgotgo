@@ -12,8 +12,6 @@
 package schema
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
 	"bytes"
 	"cmp"
 	"encoding/json/jsontext"
@@ -26,6 +24,9 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 // ErrInvalidSource indicates an ars.json sources entry is malformed or uses a

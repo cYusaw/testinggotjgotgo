@@ -1,8 +1,6 @@
 package library
 
 import (
-	"ars/internal/project"
-	"ars/internal/schema"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const testSharedSkillName = "shared-skill"

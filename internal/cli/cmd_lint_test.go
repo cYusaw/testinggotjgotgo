@@ -1,10 +1,6 @@
 package cli
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/lint"
-	"ars/internal/schema"
-	"ars/internal/skill"
 	"bytes"
 	json "encoding/json/v2"
 	"os"
@@ -13,6 +9,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/lint"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
 )
 
 const (

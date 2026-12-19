@@ -5,8 +5,6 @@
 package library
 
 import (
-	"ars/internal/naming"
-	"ars/internal/schema"
 	"cmp"
 	"context"
 	"errors"
@@ -19,6 +17,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

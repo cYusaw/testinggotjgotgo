@@ -8,8 +8,6 @@
 package schema
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
 	"bytes"
 	"encoding/json/jsontext"
 	"errors"
@@ -18,6 +16,9 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 // SkillKind identifies how a skill in lock.json is managed.

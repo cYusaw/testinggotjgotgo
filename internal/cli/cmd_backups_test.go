@@ -1,9 +1,6 @@
 package cli
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/library"
-	"ars/internal/schema"
 	"bytes"
 	json "encoding/json/v2"
 	"io"
@@ -13,6 +10,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

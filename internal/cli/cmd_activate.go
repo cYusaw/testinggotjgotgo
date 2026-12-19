@@ -5,10 +5,6 @@
 package cli
 
 import (
-	"ars/internal/budget"
-	"ars/internal/fsx"
-	"ars/internal/project"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +12,11 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/not-lucky/ars/internal/budget"
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

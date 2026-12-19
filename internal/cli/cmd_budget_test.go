@@ -1,15 +1,16 @@
 package cli
 
 import (
-	"ars/internal/budget"
-	"ars/internal/schema"
-	"ars/internal/skill"
 	"bytes"
 	json "encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/budget"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
 )
 
 const (

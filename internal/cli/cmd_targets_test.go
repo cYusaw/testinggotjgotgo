@@ -1,9 +1,6 @@
 package cli
 
 import (
-	"ars/internal/project"
-	"ars/internal/schema"
-	"ars/internal/skill"
 	"encoding/json/v2"
 	"errors"
 	"io/fs"
@@ -11,6 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
 )
 
 func TestTargets_ListAddRmAndEmptyDirHandling(t *testing.T) {

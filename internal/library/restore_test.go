@@ -1,9 +1,6 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/project"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"os"
@@ -12,6 +9,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 func TestRestore_OverExistingStoreCreatesPreRestoreBackup(t *testing.T) {

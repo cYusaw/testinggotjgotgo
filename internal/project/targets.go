@@ -4,13 +4,14 @@
 package project
 
 import (
-	"ars/internal/naming"
-	"ars/internal/schema"
 	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // TargetInfo summarizes a configured project target directory.

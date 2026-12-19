@@ -10,7 +10,6 @@
 package cli
 
 import (
-	"ars/internal/naming"
 	"bufio"
 	"context"
 	"errors"
@@ -21,6 +20,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 // Version is overridden at build time via ldflags.

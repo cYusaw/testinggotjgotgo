@@ -1,7 +1,6 @@
 package gitx_test
 
 import (
-	"ars/internal/gitx"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/gitx"
 )
 
 func TestGitTimeout(t *testing.T) {

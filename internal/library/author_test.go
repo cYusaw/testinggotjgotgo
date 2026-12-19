@@ -1,10 +1,6 @@
 package library_test
 
 import (
-	"ars/internal/library"
-	"ars/internal/lint"
-	"ars/internal/project"
-	"ars/internal/schema"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +8,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/lint"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

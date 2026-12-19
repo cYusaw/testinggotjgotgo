@@ -5,9 +5,6 @@
 package project
 
 import (
-	"ars/internal/gitx"
-	"ars/internal/naming"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +14,10 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/not-lucky/ars/internal/gitx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // InitOptions configures a project initialization operation.

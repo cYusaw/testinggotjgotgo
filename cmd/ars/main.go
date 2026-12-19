@@ -6,9 +6,10 @@
 package main
 
 import (
-	"ars/internal/cli"
 	"context"
 	"os"
+
+	"github.com/not-lucky/ars/internal/cli"
 )
 
 func main() {

@@ -4,12 +4,13 @@
 package cli
 
 import (
-	"ars/internal/naming"
 	"cmp"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 const cmdHelpName = "help"

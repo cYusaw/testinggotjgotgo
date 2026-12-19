@@ -1,13 +1,14 @@
 package cli
 
 import (
-	"ars/internal/project"
-	"ars/internal/schema"
 	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const testVerboseFlag = "--verbose"

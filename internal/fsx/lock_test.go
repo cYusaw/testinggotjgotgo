@@ -4,7 +4,6 @@
 package fsx_test
 
 import (
-	"ars/internal/fsx"
 	"context"
 	"errors"
 	"os"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
 )
 
 func TestParseLockMeta(t *testing.T) {

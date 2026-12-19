@@ -1,14 +1,15 @@
 package project
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/schema"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 func TestRefreshGitHygiene_NormalRepoAndModeSwitching(t *testing.T) {

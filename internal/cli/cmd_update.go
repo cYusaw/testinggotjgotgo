@@ -6,15 +6,16 @@
 package cli
 
 import (
-	"ars/internal/gitx"
-	"ars/internal/library"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"text/tabwriter"
+
+	"github.com/not-lucky/ars/internal/gitx"
+	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

@@ -5,9 +5,6 @@
 package project
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/gitx"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +13,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/gitx"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

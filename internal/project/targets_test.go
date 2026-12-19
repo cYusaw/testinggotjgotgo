@@ -1,13 +1,14 @@
 package project
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/schema"
 	"errors"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 func TestTargets_ListAddRemove(t *testing.T) {

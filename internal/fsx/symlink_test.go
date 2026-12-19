@@ -4,11 +4,12 @@
 package fsx_test
 
 import (
-	"ars/internal/fsx"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/fsx"
 )
 
 func TestCheckSymlinkCapability(t *testing.T) {

@@ -7,10 +7,11 @@
 package schema
 
 import (
-	"ars/internal/naming"
 	"encoding/json/jsontext"
 	"fmt"
 	"math"
+
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 // TokenBudgetConfig holds optional token-budget overrides in config.json.

@@ -3,8 +3,6 @@
 package lint
 
 import (
-	"ars/internal/naming"
-	"ars/internal/schema"
 	"cmp"
 	"context"
 	"errors"
@@ -12,6 +10,9 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // Rule ID constants matching naming.AllLintRuleIDs.

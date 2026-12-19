@@ -1,9 +1,6 @@
 package lint
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/schema"
-	"ars/internal/skill"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +8,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
 )
 
 const testSkillAlpha = "alpha-skill"

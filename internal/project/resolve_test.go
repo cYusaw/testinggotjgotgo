@@ -1,9 +1,10 @@
 package project
 
 import (
-	"ars/internal/schema"
 	"slices"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 func TestResolveActiveAndDrift(t *testing.T) {

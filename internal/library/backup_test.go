@@ -1,7 +1,6 @@
 package library
 
 import (
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"os"
@@ -10,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // seedBackup creates a synthetic skill backup directory with lock-entry.json

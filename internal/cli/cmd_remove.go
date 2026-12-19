@@ -5,12 +5,13 @@
 package cli
 
 import (
-	"ars/internal/library"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

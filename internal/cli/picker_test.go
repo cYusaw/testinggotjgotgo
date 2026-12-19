@@ -4,7 +4,6 @@
 package cli_test
 
 import (
-	"ars/internal/cli"
 	"bufio"
 	"bytes"
 	"errors"
@@ -13,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/cli"
 )
 
 func makePickerItems(n int) []cli.PickerItem {

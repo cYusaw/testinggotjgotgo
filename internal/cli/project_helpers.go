@@ -5,13 +5,14 @@
 package cli
 
 import (
-	"ars/internal/project"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/project"
 )
 
 const dryRunPrefix = "[dry-run] "

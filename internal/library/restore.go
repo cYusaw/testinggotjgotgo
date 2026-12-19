@@ -5,10 +5,6 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/lint"
-	"ars/internal/project"
-	"ars/internal/schema"
 	"cmp"
 	"context"
 	"errors"
@@ -17,6 +13,11 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/lint"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // RestoreOptions configures a Restore operation.

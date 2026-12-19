@@ -5,11 +5,6 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/lint"
-	"ars/internal/naming"
-	"ars/internal/schema"
-	"ars/internal/skill"
 	"cmp"
 	"context"
 	"errors"
@@ -22,6 +17,12 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/lint"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
 )
 
 const errReasonPathEscape = "path escapes skill directory"

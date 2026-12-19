@@ -1,9 +1,6 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/gitx"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"os"
@@ -13,6 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/gitx"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // updateTestRepo holds a local bare Git repository and a working clone used

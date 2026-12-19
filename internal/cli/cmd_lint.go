@@ -5,10 +5,6 @@
 package cli
 
 import (
-	"ars/internal/lint"
-	"ars/internal/naming"
-	"ars/internal/project"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/not-lucky/ars/internal/lint"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

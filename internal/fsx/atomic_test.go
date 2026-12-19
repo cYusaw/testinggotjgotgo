@@ -4,11 +4,12 @@
 package fsx_test
 
 import (
-	"ars/internal/fsx"
 	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/fsx"
 )
 
 func TestWriteFileAtomicExplicit0600(t *testing.T) {

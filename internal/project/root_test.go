@@ -1,11 +1,12 @@
 package project
 
 import (
-	"ars/internal/schema"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 func TestFindProjectRoot(t *testing.T) {

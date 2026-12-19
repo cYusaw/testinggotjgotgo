@@ -3,9 +3,6 @@
 package budget
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/schema"
-	"ars/internal/skill"
 	"cmp"
 	"errors"
 	"fmt"
@@ -14,6 +11,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/skill"
 )
 
 // DefaultBarWidth is the standard character width of the ASCII budget bar.

@@ -1,8 +1,6 @@
 package project
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/schema"
 	"errors"
 	"io/fs"
 	"os"
@@ -10,6 +8,9 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 func TestInit_ProfileLinkingForceAndDryRun(t *testing.T) {

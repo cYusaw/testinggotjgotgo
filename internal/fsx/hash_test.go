@@ -4,10 +4,11 @@
 package fsx_test
 
 import (
-	"ars/internal/fsx"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/fsx"
 )
 
 func TestHashSkillDirIgnoresNoise(t *testing.T) {

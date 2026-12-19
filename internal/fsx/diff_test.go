@@ -4,11 +4,12 @@
 package fsx_test
 
 import (
-	"ars/internal/fsx"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/fsx"
 )
 
 func TestDiffDirsIdentical(t *testing.T) {

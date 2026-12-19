@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"ars/internal/library"
 	"bytes"
 	"context"
 	"encoding/json/v2"
@@ -11,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/library"
 )
 
 func TestCLI_AddLocalAndEnableAndJSON(t *testing.T) {

@@ -1,7 +1,6 @@
 package gitx
 
 import (
-	"ars/internal/naming"
 	"cmp"
 	"fmt"
 	"net"
@@ -11,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 const (

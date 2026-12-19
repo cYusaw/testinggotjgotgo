@@ -1,10 +1,6 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/gitx"
-	"ars/internal/project"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"os"
@@ -14,6 +10,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/gitx"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 func TestAdd_LocalSingleAndNormalization(t *testing.T) {

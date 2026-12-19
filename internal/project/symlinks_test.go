@@ -1,7 +1,6 @@
 package project
 
 import (
-	"ars/internal/fsx"
 	"errors"
 	"io/fs"
 	"os"
@@ -9,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/fsx"
 )
 
 func TestLinkSkillsToTargets_CreateRepairConflictAndLinkedSkill(t *testing.T) {

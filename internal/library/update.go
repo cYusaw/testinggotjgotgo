@@ -6,11 +6,6 @@
 package library
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/gitx"
-	"ars/internal/naming"
-	"ars/internal/project"
-	"ars/internal/schema"
 	"cmp"
 	"context"
 	"errors"
@@ -21,6 +16,12 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/gitx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // UpdateStatus describes the outcome for a single skill during Update.

@@ -11,8 +11,6 @@
 package schema
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -26,6 +24,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
 )
 
 // CurrentSchemaVersion is the maximum JSON schemaVersion supported by this binary.

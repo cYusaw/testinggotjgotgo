@@ -5,9 +5,10 @@
 package cli_test
 
 import (
-	"ars/internal/cli"
 	"slices"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/cli"
 )
 
 func testFlagDefs() []cli.FlagDef {

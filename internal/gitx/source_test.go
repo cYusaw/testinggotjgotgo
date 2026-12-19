@@ -1,12 +1,13 @@
 package gitx_test
 
 import (
-	"ars/internal/gitx"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/gitx"
 )
 
 const (

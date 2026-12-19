@@ -4,11 +4,12 @@
 package cli_test
 
 import (
-	"ars/internal/cli"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/cli"
 )
 
 func TestReadSkillNamesFromStdin(t *testing.T) {

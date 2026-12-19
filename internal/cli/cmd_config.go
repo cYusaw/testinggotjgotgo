@@ -5,9 +5,6 @@
 package cli
 
 import (
-	"ars/internal/fsx"
-	"ars/internal/naming"
-	"ars/internal/schema"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +14,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (

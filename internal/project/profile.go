@@ -4,9 +4,6 @@
 package project
 
 import (
-	"ars/internal/budget"
-	"ars/internal/naming"
-	"ars/internal/schema"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/not-lucky/ars/internal/budget"
+	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // ProfileSummary describes a named profile and its sorted member skills.

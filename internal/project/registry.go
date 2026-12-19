@@ -4,7 +4,6 @@
 package project
 
 import (
-	"ars/internal/schema"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // ProjectsFilename is the advisory project registry file under ARS_HOME.

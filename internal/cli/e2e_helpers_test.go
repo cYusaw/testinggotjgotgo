@@ -1,0 +1,304 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+// arsTestBin holds the path to the compiled ars binary built once in TestMain.
+var arsTestBin string
+
+func TestMain(m *testing.M) {
+	tmpDir, err := os.MkdirTemp("", "ars-e2e-bin-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create temp dir for ars test binary: %v\n", err)
+		os.Exit(1)
+	}
+
+	binName := "ars"
+	if runtime.GOOS == "windows" {
+		binName = "ars.exe"
+	}
+
+	binPath := filepath.Join(tmpDir, binName)
+
+	cmd := exec.CommandContext(context.Background(), "go", "build", "-o", binPath, "github.com/not-lucky/ars/cmd/ars") //nolint:gosec // builds test binary from fixed package path
+	if out, buildErr := cmd.CombinedOutput(); buildErr != nil {
+		fmt.Fprintf(os.Stderr, "build ars test binary: %v\n%s\n", buildErr, out)
+
+		_ = os.RemoveAll(tmpDir)
+
+		os.Exit(1)
+	}
+
+	arsTestBin = binPath
+	code := m.Run()
+	_ = os.RemoveAll(tmpDir)
+
+	os.Exit(code)
+}
+
+// e2eEnv encapsulates an isolated HOME, ARS_HOME, and workspace directory for
+// black-box E2E tests against the compiled ars binary and cli.Run.
+type e2eEnv struct {
+	rootDir string
+	homeDir string
+	arsHome string
+}
+
+// newE2EEnv creates a fully isolated temporary environment for a test.
+func newE2EEnv(tb testing.TB) *e2eEnv {
+	tb.Helper()
+
+	rootDir := tb.TempDir()
+	homeDir := filepath.Join(rootDir, "home")
+	arsHome := filepath.Join(homeDir, ".ars")
+
+	if err := os.MkdirAll(homeDir, 0o750); err != nil {
+		tb.Fatalf("create isolated home dir: %v", err)
+	}
+
+	return &e2eEnv{
+		rootDir: rootDir,
+		homeDir: homeDir,
+		arsHome: arsHome,
+	}
+}
+
+// baseEnv constructs a sanitized subprocess environment isolated to e.homeDir
+// and e.arsHome without mutating the test process environment.
+func (e *e2eEnv) baseEnv(extra ...string) []string {
+	strip := map[string]bool{
+		"ARS_HOME":             true,
+		"ARS_EDITOR":           true,
+		"ARS_GIT_TIMEOUT":      true,
+		"ARS_SKILLS_SH_URL":    true,
+		"ARS_HTTP_TIMEOUT":     true,
+		"HOME":                 true,
+		"XDG_CONFIG_HOME":      true,
+		"NO_COLOR":             true,
+		"GIT_DIR":              true,
+		"GIT_WORK_TREE":        true,
+		"GIT_COMMON_DIR":       true,
+		"GIT_INDEX_FILE":       true,
+		"GIT_OBJECT_DIRECTORY": true,
+		"GIT_CONFIG_GLOBAL":    true,
+		"VISUAL":               true,
+		"EDITOR":               true,
+	}
+
+	overrides := make(map[string]bool, len(extra))
+
+	for _, kv := range extra {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			overrides[k] = true
+		}
+	}
+
+	env := make([]string, 0, len(os.Environ())+len(extra)+4)
+
+	for _, kv := range os.Environ() {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || strip[k] || overrides[k] {
+			continue
+		}
+
+		env = append(env, kv)
+	}
+
+	defaults := []string{
+		"HOME=" + e.homeDir,
+		"ARS_HOME=" + e.arsHome,
+		"XDG_CONFIG_HOME=" + filepath.Join(e.homeDir, ".config"),
+	}
+
+	for _, kv := range defaults {
+		k, _, _ := strings.Cut(kv, "=")
+		if !overrides[k] {
+			env = append(env, kv)
+		}
+	}
+
+	return append(env, extra...)
+}
+
+// runBin executes the compiled ars binary in workDir with isolated env vars.
+func (e *e2eEnv) runBin(
+	t *testing.T,
+	workDir string,
+	stdin string,
+	extraEnv []string,
+	args ...string,
+) (string, string, int) {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), arsTestBin, args...) //nolint:gosec // invokes test-built ars binary
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+
+	cmd.Env = e.baseEnv(extraEnv...)
+	cmd.Stdin = strings.NewReader(stdin)
+
+	var stdout, stderr bytes.Buffer
+
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if err == nil {
+		return stdout.String(), stderr.String(), 0
+	}
+
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return stdout.String(), stderr.String(), exitErr.ExitCode()
+	}
+
+	t.Fatalf("run ars binary %v: %v (stderr: %s)", args, err, stderr.String())
+
+	return "", "", -1
+}
+
+// mustBin runs the compiled ars binary and fails the test if exit code != wantCode.
+func (e *e2eEnv) mustBin(
+	t *testing.T,
+	workDir string,
+	wantCode int,
+	extraEnv []string,
+	args ...string,
+) (string, string) {
+	t.Helper()
+
+	stdout, stderr, code := e.runBin(t, workDir, "", extraEnv, args...)
+	if code != wantCode {
+		t.Fatalf("ars %v: exit %d, want %d\nstdout:\n%s\nstderr:\n%s", args, code, wantCode, stdout, stderr)
+	}
+
+	return stdout, stderr
+}
+
+// runE2EGit runs git in dir with isolated author identity.
+func runE2EGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper runs git on temp dirs
+	cmd.Dir = dir
+
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=ARS Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=ARS Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_TERMINAL_PROMPT=0",
+	)
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+	}
+
+	return strings.TrimSpace(string(out))
+}
+
+// writeE2EFile creates parent directories and writes content to path.
+func writeE2EFile(tb testing.TB, path, content string) {
+	tb.Helper()
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		tb.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		tb.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// writeE2ESkillDir writes a lint-clean SKILL.md into dir.
+func writeE2ESkillDir(tb testing.TB, dir, name, description, body string) {
+	tb.Helper()
+
+	if description == "" {
+		description = "Skill " + name + " for testing workflows."
+	}
+
+	if body == "" {
+		body = "# " + name + "\n\nUse this skill for " + name + " tasks.\n"
+	}
+
+	content := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s", name, description, body)
+	writeE2EFile(tb, filepath.Join(dir, "SKILL.md"), content)
+}
+
+// createBareRepoWithFiles creates a local bare Git repo and a linked working
+// checkout pre-populated with files (map of relative path -> content), returning
+// (bareDir, workDir).
+func (e *e2eEnv) createBareRepoWithFiles(
+	t *testing.T,
+	repoName string,
+	files map[string]string,
+) (string, string) {
+	t.Helper()
+
+	bareDir := filepath.Join(e.rootDir, "remotes", repoName+".git")
+	workDir := filepath.Join(e.rootDir, "work-remotes", repoName)
+
+	if err := os.MkdirAll(bareDir, 0o750); err != nil {
+		t.Fatalf("mkdir bare repo: %v", err)
+	}
+
+	if err := os.MkdirAll(workDir, 0o750); err != nil {
+		t.Fatalf("mkdir work repo: %v", err)
+	}
+
+	runE2EGit(t, bareDir, "init", "--bare", "--initial-branch=main")
+	runE2EGit(t, workDir, "init", "--initial-branch=main")
+	runE2EGit(t, workDir, "remote", "add", "origin", bareDir)
+
+	for rel, content := range files {
+		writeE2EFile(t, filepath.Join(workDir, rel), content)
+	}
+
+	runE2EGit(t, workDir, "add", "-A")
+	runE2EGit(t, workDir, "commit", "-m", "initial commit")
+	runE2EGit(t, workDir, "push", "-u", "origin", "main")
+
+	return bareDir, workDir
+}
+
+// gitRedirectEnv writes a temporary gitconfig mapping remoteURL prefixes to
+// local bareDirs and returns a GIT_CONFIG_GLOBAL env entry for subprocesses.
+func (e *e2eEnv) gitRedirectEnv(t *testing.T, redirects map[string]string) string {
+	t.Helper()
+
+	var buf strings.Builder
+
+	for remoteURL, bareDir := range redirects {
+		fmt.Fprintf(&buf, "[url %q]\n\tinsteadOf = %s\n", bareDir, remoteURL)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "gitconfig")
+	writeE2EFile(t, cfgPath, buf.String())
+
+	return "GIT_CONFIG_GLOBAL=" + cfgPath
+}
+
+// decodeJSONObject unmarshals raw JSON into target, failing the test if invalid.
+func decodeJSONObject[T any](t *testing.T, raw string) T {
+	t.Helper()
+
+	var out T
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("invalid JSON output: %v\nraw:\n%s", err, raw)
+	}
+
+	return out
+}

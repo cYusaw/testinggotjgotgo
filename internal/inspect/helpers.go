@@ -63,6 +63,18 @@ func (e *DanglingLinkedSkillError) Error() string {
 	return fmt.Sprintf("linked skill %q points to a missing target", e.Skill)
 }
 
+// MissingStoreDirError reports a skill recorded in lock.json whose directory
+// is missing from ~/.ars/store/.
+type MissingStoreDirError struct {
+	Skill     string
+	StorePath string
+}
+
+// Error implements error.
+func (e *MissingStoreDirError) Error() string {
+	return fmt.Sprintf("skill %q is missing from library store (%s)", e.Skill, e.StorePath)
+}
+
 // InvalidSkillFileError reports an invalid, missing, non-regular, or escaping
 // relative path requested via --file or --readme.
 type InvalidSkillFileError struct {
@@ -170,9 +182,17 @@ func formatVersion(entry schema.LockEntry, hasEntry, locallyEdited bool) string 
 		shortSHA = shortSHA[:shortSHALen]
 	}
 
-	version := shortSHA
-	if entry.Pinned && entry.Ref != "" {
+	var version string
+
+	switch {
+	case entry.Pinned && entry.Ref != "" && shortSHA != "":
 		version = fmt.Sprintf("%s (%s)", entry.Ref, shortSHA)
+	case entry.Pinned && entry.Ref != "":
+		version = entry.Ref
+	case shortSHA != "":
+		version = shortSHA
+	default:
+		version = string(schema.KindGit)
 	}
 
 	if locallyEdited {
@@ -183,68 +203,102 @@ func formatVersion(entry schema.LockEntry, hasEntry, locallyEdited bool) string 
 }
 
 // isLocallyEdited reports whether a git skill's live store directory hash
-// differs from the contentHash recorded in lock.json.
-func isLocallyEdited(storePath string, entry schema.LockEntry) bool {
+// differs from the contentHash recorded in lock.json. Missing or non-directory
+// entries return (false, nil); unexpected stat or hashing errors are returned.
+func isLocallyEdited(storePath string, entry schema.LockEntry) (bool, error) {
 	if entry.Kind != schema.KindGit || entry.ContentHash == "" {
-		return false
+		return false, nil
 	}
 
 	info, err := os.Lstat(storePath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return false
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("lstat %s: %w", storePath, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, nil
 	}
 
 	actual, err := fsx.HashSkillDir(storePath)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("hash skill directory %s: %w", storePath, err)
 	}
 
-	return actual != entry.ContentHash
+	return actual != entry.ContentHash, nil
 }
 
 // isDanglingLinked reports whether a linked skill's store symlink points to a
 // missing or non-directory external path, along with its raw link target.
-func isDanglingLinked(storePath string, entry schema.LockEntry) (bool, string) {
+func isDanglingLinked(storePath string, entry schema.LockEntry) (bool, string, error) {
 	if entry.Kind != schema.KindLinked {
-		return false, ""
+		return false, "", nil
 	}
 
 	info, err := os.Lstat(storePath)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return false, ""
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, "", nil
+		}
+
+		return false, "", fmt.Errorf("lstat linked skill %s: %w", storePath, err)
 	}
 
-	rawTarget, readErr := os.Readlink(storePath)
-	if readErr != nil {
-		// Fall back to the lockfile path if readlink fails transiently.
-		rawTarget = entry.Path
+	if info.Mode()&os.ModeSymlink == 0 {
+		return false, "", nil
+	}
+
+	rawTarget, err := os.Readlink(storePath)
+	if err != nil {
+		return false, "", fmt.Errorf("readlink %s: %w", storePath, err)
 	}
 
 	targetInfo, statErr := os.Stat(storePath)
-	if statErr != nil || !targetInfo.IsDir() {
-		return true, cmp.Or(rawTarget, entry.Path)
+	if statErr != nil {
+		if errors.Is(statErr, fs.ErrNotExist) {
+			return true, cmp.Or(rawTarget, entry.Path), nil
+		}
+
+		return false, "", fmt.Errorf("stat linked target %s: %w", storePath, statErr)
 	}
 
-	return false, rawTarget
+	if !targetInfo.IsDir() {
+		return true, cmp.Or(rawTarget, entry.Path), nil
+	}
+
+	return false, rawTarget, nil
 }
 
-// readSkillMeta extracts description and token estimates from a skill directory
-// without failing on missing or malformed SKILL.md files.
-func readSkillMeta(storePath string) (string, int, int) {
+// readSkillMeta extracts description and token estimates from a skill directory.
+// Missing store directories, dangling linked skills, missing SKILL.md files,
+// and malformed frontmatter return zero metadata without failing; unexpected
+// containment or I/O errors are returned.
+func readSkillMeta(storePath string, dangling bool) (string, int, int, error) {
+	if dangling {
+		return "", 0, 0, nil
+	}
+
 	data, err := fsx.ReadFileContained(storePath, skillMDName)
 	if err != nil {
-		return "", 0, 0
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", 0, 0, nil
+		}
+
+		return "", 0, 0, fmt.Errorf("read %s in %s: %w", skillMDName, storePath, err)
 	}
 
 	parsed, err := skill.ParseSkillMD(data)
 	if err != nil {
-		return "", 0, skill.EstimateBodyTokens(data)
+		return "", 0, skill.EstimateBodyTokens(data), nil //nolint:nilerr // malformed frontmatter falls back to zero metadata and body tokens
 	}
 
 	metaTokens := skill.EstimateMetadataTokens(parsed.Name, parsed.Description)
 	bodyTokens := skill.EstimateBodyTokens(parsed.Body)
 
-	return parsed.Description, metaTokens, bodyTokens
+	return parsed.Description, metaTokens, bodyTokens, nil
 }
 
 // skillProfiles returns the sorted list of global profile names in cfg that
@@ -299,7 +353,8 @@ func projectSkillState(
 }
 
 // listSkillFiles enumerates non-noise regular files and internal symlinks in
-// skillDir sorted lexicographically by POSIX relative path.
+// skillDir sorted lexicographically by POSIX relative path. Non-regular files
+// (such as FIFOs or sockets) return fsx.ErrNotRegularFile.
 func listSkillFiles(skillDir string) ([]FileEntry, error) {
 	canonDir, err := filepath.EvalSymlinks(skillDir)
 	if err != nil {
@@ -364,23 +419,34 @@ func buildSkillFileEntry(canonDir, path string, d fs.DirEntry, walkErr error) (F
 		return FileEntry{}, false, err
 	}
 
+	posixRel := filepath.ToSlash(rel)
+
 	finfo, err := d.Info()
 	if err != nil {
 		return FileEntry{}, false, err
 	}
 
+	if !isSymlink && !finfo.Mode().IsRegular() {
+		return FileEntry{}, false, fmt.Errorf("%w: %s", fsx.ErrNotRegularFile, posixRel)
+	}
+
 	return FileEntry{
-		Path:       filepath.ToSlash(rel),
+		Path:       posixRel,
 		SizeBytes:  finfo.Size(),
-		Executable: !isSymlink && finfo.Mode().IsRegular() && finfo.Mode()&0o111 != 0,
+		Executable: !isSymlink && finfo.Mode()&0o111 != 0,
 	}, true, nil
 }
 
 // isSkillNoiseEntry matches the OS/Python/Git noise exclusion rules used by
-// content hashing.
+// content hashing (excluding .git directories and regular .git worktree files,
+// while preserving .git symlinks).
 func isSkillNoiseEntry(name string, isDir, isSymlink bool) bool {
+	if name == ".git" && !isSymlink {
+		return true
+	}
+
 	if isDir && !isSymlink {
-		return name == ".git" || name == "__pycache__"
+		return name == "__pycache__"
 	}
 
 	switch name {

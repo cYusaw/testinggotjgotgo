@@ -105,6 +105,10 @@ func LibrarySummary(homeDir string) (int, int, error) {
 // Status inspects an initialized project and returns targets, profiles, active
 // counts, token budget, drift details, and the highest-priority nextAction.
 func Status(ctx context.Context, opts StatusOptions) (StatusResult, error) {
+	if err := ctx.Err(); err != nil {
+		return StatusResult{}, err
+	}
+
 	cfg, lockFile, err := loadLibraryConfigAndLock(opts.HomeDir)
 	if err != nil {
 		return StatusResult{}, err
@@ -280,7 +284,10 @@ func evaluateProjectDrift(
 		gitHygieneStale = true
 	}
 
-	locallyEdited := collectLocallyEditedActive(storeDir, activeSkills, lockFile)
+	locallyEdited, err := collectLocallyEditedActive(ctx, storeDir, activeSkills, lockFile)
+	if err != nil {
+		return driftDetails{}, err
+	}
 
 	missingSymlinks := sortedKeysOrEmpty(missingSet)
 	staleSymlinks := sortedKeysOrEmpty(staleSet)
@@ -445,29 +452,39 @@ func inspectMissingStoreConflicts(
 // collectLocallyEditedActive returns the sorted active git skills whose store
 // directory hash differs from lock.json.
 func collectLocallyEditedActive(
+	ctx context.Context,
 	storeDir string,
 	activeSkills []string,
 	lockFile *schema.LockFile,
-) []string {
+) ([]string, error) {
 	edited := make([]string, 0)
 	if lockFile == nil {
-		return edited
+		return edited, nil
 	}
 
 	for _, name := range activeSkills {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		entry, ok := lockFile.Skills[name]
 		if !ok {
 			continue
 		}
 
-		if isLocallyEdited(filepath.Join(storeDir, name), entry) {
+		mod, err := isLocallyEdited(filepath.Join(storeDir, name), entry)
+		if err != nil {
+			return nil, err
+		}
+
+		if mod {
 			edited = append(edited, name)
 		}
 	}
 
 	slices.Sort(edited)
 
-	return edited
+	return edited, nil
 }
 
 // selectNextAction returns the single highest-priority next-action command

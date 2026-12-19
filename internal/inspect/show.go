@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 
@@ -79,6 +80,10 @@ type ShowResult struct {
 // tree, token breakdown, single-skill lint summary (excluding
 // overlapping-trigger), and referencing projects.
 func Show(ctx context.Context, opts ShowOptions) (ShowResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ShowResult{}, err
+	}
+
 	cfg, lockFile, err := loadLibraryConfigAndLock(opts.HomeDir)
 	if err != nil {
 		return ShowResult{}, err
@@ -106,11 +111,13 @@ func Show(ctx context.Context, opts ShowOptions) (ShowResult, error) {
 	}
 
 	storePath := filepath.Join(storeDir, opts.Skill)
-	edited := hasEntry && isLocallyEdited(storePath, entry)
 
-	desc, metaTokens, bodyTokens := readSkillMeta(storePath)
+	edited, err := checkRowLocallyEdited(storePath, entry, hasEntry)
+	if err != nil {
+		return ShowResult{}, err
+	}
 
-	refTokens, files, err := readShowFilesAndRefs(opts.Skill, storePath, entry)
+	desc, tokens, files, err := readShowContent(opts.Skill, storePath, entry)
 	if err != nil {
 		return ShowResult{}, err
 	}
@@ -155,12 +162,8 @@ func Show(ctx context.Context, opts ShowOptions) (ShowResult, error) {
 		UpdatedAt:      entry.UpdatedAt,
 		LocallyEdited:  edited,
 		Profiles:       skillProfiles(opts.Skill, cfg),
-		Tokens: TokenBreakdown{
-			Metadata:   metaTokens,
-			Body:       bodyTokens,
-			References: refTokens,
-		},
-		Files: files,
+		Tokens:         tokens,
+		Files:          files,
 		Lint: ShowLintSummary{
 			ErrorCount:   lintRes.ErrorCount,
 			WarningCount: lintRes.WarningCount,
@@ -227,7 +230,8 @@ func currentProjectStateForSkill(
 
 // ReadSkillFile reads a single regular file inside a skill directory using
 // os.Root containment. Dangling linked skills return *DanglingLinkedSkillError
-// (runtime error), while invalid, missing, directory, or escaping paths return
+// (runtime error), missing store directories return *MissingStoreDirError
+// (runtime error), and invalid, missing, directory, or escaping paths return
 // *InvalidSkillFileError (usage error).
 func ReadSkillFile(homeDir, skillName, relPath string) ([]byte, error) {
 	_, lockFile, err := loadLibraryConfigAndLock(homeDir)
@@ -252,12 +256,28 @@ func ReadSkillFile(homeDir, skillName, relPath string) ([]byte, error) {
 	storePath := filepath.Join(storeDir, skillName)
 
 	if entry, ok := lockFile.Skills[skillName]; ok {
-		if dangling, target := isDanglingLinked(storePath, entry); dangling {
+		dangling, target, checkErr := isDanglingLinked(storePath, entry)
+		if checkErr != nil {
+			return nil, checkErr
+		}
+
+		if dangling {
 			return nil, &DanglingLinkedSkillError{
 				Skill:  skillName,
 				Target: target,
 			}
 		}
+	}
+
+	if _, statErr := os.Lstat(storePath); statErr != nil {
+		if errors.Is(statErr, fs.ErrNotExist) {
+			return nil, &MissingStoreDirError{
+				Skill:     skillName,
+				StorePath: storePath,
+			}
+		}
+
+		return nil, fmt.Errorf("lstat store directory %s: %w", storePath, statErr)
 	}
 
 	if relPath == "" {
@@ -309,15 +329,23 @@ func mapSkillFileReadError(skillName, relPath string, err error) error {
 	}
 }
 
-// readShowFilesAndRefs loads reference token counts and file listings for a
+// readShowContent loads description, token counts, and file listings for a
 // skill, tolerating missing or dangling-linked targets while surfacing I/O errors.
-func readShowFilesAndRefs(skillName, storePath string, entry schema.LockEntry) (int, []FileEntry, error) {
-	dangling, _ := isDanglingLinked(storePath, entry)
+func readShowContent(skillName, storePath string, entry schema.LockEntry) (string, TokenBreakdown, []FileEntry, error) {
+	dangling, _, err := isDanglingLinked(storePath, entry)
+	if err != nil {
+		return "", TokenBreakdown{}, nil, err
+	}
+
+	desc, metaTokens, bodyTokens, err := readSkillMeta(storePath, dangling)
+	if err != nil {
+		return "", TokenBreakdown{}, nil, err
+	}
 
 	refTokens, err := skill.EstimateReferencesTokens(storePath)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) && !dangling {
-			return 0, nil, fmt.Errorf("estimate references tokens for %q: %w", skillName, err)
+			return "", TokenBreakdown{}, nil, fmt.Errorf("estimate references tokens for %q: %w", skillName, err)
 		}
 
 		refTokens = 0
@@ -326,11 +354,17 @@ func readShowFilesAndRefs(skillName, storePath string, entry schema.LockEntry) (
 	files, err := listSkillFiles(storePath)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) && !dangling {
-			return 0, nil, fmt.Errorf("list files for %q: %w", skillName, err)
+			return "", TokenBreakdown{}, nil, fmt.Errorf("list files for %q: %w", skillName, err)
 		}
 
 		files = []FileEntry{}
 	}
 
-	return refTokens, files, nil
+	tokens := TokenBreakdown{
+		Metadata:   metaTokens,
+		Body:       bodyTokens,
+		References: refTokens,
+	}
+
+	return desc, tokens, files, nil
 }

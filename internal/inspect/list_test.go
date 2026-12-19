@@ -30,6 +30,9 @@ const (
 	testDeltaUnused = "delta-unused"
 	testRemoteSkill = "remote-skill"
 	testStateOn     = "enabled"
+	testTieA        = "a-tie"
+	testTieB        = "b-tie"
+	testHeavyC      = "c-heavy"
 )
 
 func writeTestSkill(t *testing.T, homeDir, name, description, body string) string {
@@ -148,13 +151,22 @@ func TestListEmptyStore(t *testing.T) {
 
 	homeDir := t.TempDir()
 
-	res, err := inspect.List(inspect.ListOptions{HomeDir: homeDir})
+	res, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
 
 	if !res.StoreEmpty || len(res.Skills) != 0 {
 		t.Fatalf("StoreEmpty=%v len=%d, want true/0", res.StoreEmpty, len(res.Skills))
+	}
+
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal empty ListResult: %v", err)
+	}
+
+	if string(raw) != `{"skills":[]}` {
+		t.Fatalf("empty ListResult JSON = %s, want {\"skills\":[]}", string(raw))
 	}
 }
 
@@ -164,7 +176,7 @@ func TestListStateAndProvenance(t *testing.T) {
 	homeDir, projRoot := setupListFixture(t)
 
 	// Outside project: state must serialize as JSON null.
-	outside, err := inspect.List(inspect.ListOptions{HomeDir: homeDir})
+	outside, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir})
 	if err != nil {
 		t.Fatalf("List outside: %v", err)
 	}
@@ -185,7 +197,7 @@ func TestListStateAndProvenance(t *testing.T) {
 		t.Fatalf("outside state = %#v, want nil", decoded.Skills[0]["state"])
 	}
 
-	inside, err := inspect.List(inspect.ListOptions{HomeDir: homeDir, ProjectRoot: projRoot})
+	inside, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir, ProjectRoot: projRoot})
 	if err != nil {
 		t.Fatalf("List inside: %v", err)
 	}
@@ -202,6 +214,128 @@ func TestListStateAndProvenance(t *testing.T) {
 
 	if byName[testAlphaGit].Version != "v1.2.0 (9f2c1ab)*" || !byName[testAlphaGit].LocallyEdited {
 		t.Fatalf("alpha-git version/edited = %q/%v", byName[testAlphaGit].Version, byName[testAlphaGit].LocallyEdited)
+	}
+
+	assertInsideListJSON(t, inside)
+}
+
+func assertInsideListJSON(t *testing.T, inside inspect.ListResult) {
+	t.Helper()
+
+	rawInside, err := json.Marshal(inside)
+	if err != nil {
+		t.Fatalf("marshal inside: %v", err)
+	}
+
+	var insideDecoded struct {
+		Skills []map[string]any `json:"skills"`
+	}
+	if err := json.Unmarshal(rawInside, &insideDecoded); err != nil {
+		t.Fatalf("unmarshal inside: %v", err)
+	}
+
+	for _, item := range insideDecoded.Skills {
+		if item["name"] == testDeltaUnused {
+			if item["state"] != "-" {
+				t.Fatalf("delta-unused JSON state = %#v, want \"-\"", item["state"])
+			}
+
+			profs, ok := item["profiles"].([]any)
+			if !ok || len(profs) != 0 {
+				t.Fatalf("delta-unused JSON profiles = %#v, want empty []", item["profiles"])
+			}
+		}
+	}
+}
+
+func TestListMultiProfileProvenanceAndCleanGitNoise(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+
+	cleanGitDir := writeTestSkill(t, homeDir, "clean-git", "Clean git skill", "body")
+
+	cleanHash, err := fsx.HashSkillDir(cleanGitDir)
+	if err != nil {
+		t.Fatalf("HashSkillDir: %v", err)
+	}
+
+	// Add ignored OS/editor noise after hashing; skill must still be clean.
+	if err := os.WriteFile(filepath.Join(cleanGitDir, ".DS_Store"), []byte("noise"), 0o600); err != nil {
+		t.Fatalf("write .DS_Store: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(cleanGitDir, "__pycache__"), 0o750); err != nil {
+		t.Fatalf("mkdir __pycache__: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(cleanGitDir, "__pycache__", "mod.pyc"), []byte("pyc"), 0o600); err != nil {
+		t.Fatalf("write mod.pyc: %v", err)
+	}
+
+	writeTestSkill(t, homeDir, "no-commit-ref", "Git ref without commit", "body")
+	writeTestSkill(t, homeDir, "no-commit-bare", "Git without ref or commit", "body")
+
+	lf := schema.NewLockFile()
+	lf.Skills["clean-git"] = schema.LockEntry{
+		Kind:        schema.KindGit,
+		Source:      testRepoURL,
+		Ref:         "v2.0.0",
+		Pinned:      true,
+		Commit:      "abcdef0123456789abcdef0123456789abcdef01",
+		ContentHash: cleanHash,
+		InstalledAt: testTS1,
+	}
+	lf.Skills["no-commit-ref"] = schema.LockEntry{
+		Kind:        schema.KindGit,
+		Source:      testRepoURL,
+		Ref:         "v1.0.0",
+		Pinned:      true,
+		InstalledAt: testTS1,
+	}
+	lf.Skills["no-commit-bare"] = schema.LockEntry{
+		Kind:        schema.KindGit,
+		Source:      testRepoURL,
+		InstalledAt: testTS1,
+	}
+	saveTestLock(t, homeDir, lf)
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{
+		testProfileCore: {"clean-git"},
+		testProfileWeb:  {"clean-git"},
+	}
+	saveTestConfig(t, homeDir, cfg)
+
+	m := schema.NewManifest()
+	m.Targets = []string{testTargetDir}
+	m.Profiles = []string{testProfileWeb, testProfileCore}
+	saveTestManifest(t, homeDir, projRoot, m)
+
+	res, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir, ProjectRoot: projRoot})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+
+	byName := make(map[string]inspect.ListSkill, len(res.Skills))
+	for _, s := range res.Skills {
+		byName[s.Name] = s
+	}
+
+	cg := byName["clean-git"]
+	if cg.LocallyEdited || cg.Version != "v2.0.0 (abcdef0)" {
+		t.Fatalf("clean-git version/edited = %q/%v, want v2.0.0 (abcdef0)/false", cg.Version, cg.LocallyEdited)
+	}
+
+	assertListSkillState(t, cg, testStateOn, "profile:core,profile:web")
+
+	if byName["no-commit-ref"].Version != "v1.0.0" {
+		t.Fatalf("no-commit-ref version = %q, want v1.0.0", byName["no-commit-ref"].Version)
+	}
+
+	if byName["no-commit-bare"].Version != "git" {
+		t.Fatalf("no-commit-bare version = %q, want git", byName["no-commit-bare"].Version)
 	}
 }
 
@@ -263,13 +397,18 @@ func TestListFilters(t *testing.T) {
 			opts: inspect.ListOptions{HomeDir: homeDir, Query: "REACT"},
 			want: []string{testBetaLocal},
 		},
+		{
+			name: "query-name-case-insensitive",
+			opts: inspect.ListOptions{HomeDir: homeDir, Query: "ALPHA"},
+			want: []string{testAlphaGit},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := inspect.List(tt.opts)
+			got, err := inspect.List(t.Context(), tt.opts)
 			if err != nil {
 				t.Fatalf("List(%s): %v", tt.name, err)
 			}
@@ -290,25 +429,28 @@ func TestListSortAndReverseTieBreaker(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	writeTestSkill(t, homeDir, "a-tie", "same len", "body")
-	writeTestSkill(t, homeDir, "b-tie", "same len", "body")
-	writeTestSkill(t, homeDir, "c-heavy", "this description is much longer so it costs more metadata tokens", "body")
+	writeTestSkill(t, homeDir, testTieA, "same len", "body")
+	writeTestSkill(t, homeDir, testTieB, "same len", "body")
+	writeTestSkill(t, homeDir, testHeavyC, "this description is much longer so it costs more metadata tokens", "body")
 
 	lf := schema.NewLockFile()
-	lf.Skills["a-tie"] = schema.LockEntry{Kind: schema.KindLocal, InstalledAt: testTS1}
-	lf.Skills["b-tie"] = schema.LockEntry{Kind: schema.KindLocal, InstalledAt: testTS1}
-	lf.Skills["c-heavy"] = schema.LockEntry{Kind: schema.KindLocal, InstalledAt: testTS2, UpdatedAt: "2026-04-01T00:00:00Z"}
+	lf.Skills[testTieA] = schema.LockEntry{Kind: schema.KindLocal, InstalledAt: testTS1}
+	lf.Skills[testTieB] = schema.LockEntry{Kind: schema.KindLocal, InstalledAt: testTS1, UpdatedAt: "not-a-timestamp"}
+	lf.Skills[testHeavyC] = schema.LockEntry{Kind: schema.KindLocal, InstalledAt: testTS2, UpdatedAt: "2026-04-01T00:00:00Z"}
 	saveTestLock(t, homeDir, lf)
 
-	assertListOrder(t, inspect.ListOptions{HomeDir: homeDir, SortBy: inspect.SortByTokens}, []string{"c-heavy", "a-tie", "b-tie"})
-	assertListOrder(t, inspect.ListOptions{HomeDir: homeDir, SortBy: inspect.SortByTokens, Reverse: true}, []string{"a-tie", "b-tie", "c-heavy"})
-	assertListOrder(t, inspect.ListOptions{HomeDir: homeDir, SortBy: inspect.SortByUpdated}, []string{"c-heavy", "a-tie", "b-tie"})
+	assertListOrder(t, inspect.ListOptions{HomeDir: homeDir, SortBy: inspect.SortByName}, []string{testTieA, testTieB, testHeavyC})
+	assertListOrder(t, inspect.ListOptions{HomeDir: homeDir, SortBy: inspect.SortByName, Reverse: true}, []string{testHeavyC, testTieB, testTieA})
+	assertListOrder(t, inspect.ListOptions{HomeDir: homeDir, SortBy: inspect.SortByTokens}, []string{testHeavyC, testTieA, testTieB})
+	assertListOrder(t, inspect.ListOptions{HomeDir: homeDir, SortBy: inspect.SortByTokens, Reverse: true}, []string{testTieA, testTieB, testHeavyC})
+	assertListOrder(t, inspect.ListOptions{HomeDir: homeDir, SortBy: inspect.SortByUpdated}, []string{testHeavyC, testTieA, testTieB})
+	assertListOrder(t, inspect.ListOptions{HomeDir: homeDir, SortBy: inspect.SortByUpdated, Reverse: true}, []string{testTieA, testTieB, testHeavyC})
 }
 
 func assertListOrder(t *testing.T, opts inspect.ListOptions, want []string) {
 	t.Helper()
 
-	res, err := inspect.List(opts)
+	res, err := inspect.List(t.Context(), opts)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -331,17 +473,20 @@ func TestListValidationErrorsAndCorruptEmptyStore(t *testing.T) {
 	for _, opts := range []inspect.ListOptions{
 		{HomeDir: homeDir, ProjectRoot: projRoot, Enabled: true, Disabled: true},
 		{HomeDir: homeDir, ProjectRoot: projRoot, Enabled: true, Muted: true},
+		{HomeDir: homeDir, ProjectRoot: projRoot, Disabled: true, Muted: true},
 		{HomeDir: homeDir, Enabled: true},
+		{HomeDir: homeDir, Disabled: true},
+		{HomeDir: homeDir, Muted: true},
 		{HomeDir: homeDir, Kind: "invalid"},
 		{HomeDir: homeDir, SortBy: "invalid"},
 	} {
-		_, err := inspect.List(opts)
+		_, err := inspect.List(t.Context(), opts)
 		if _, ok := errors.AsType[*inspect.InvalidFilterError](err); !ok {
 			t.Fatalf("List(%+v) err = %v, want *InvalidFilterError", opts, err)
 		}
 	}
 
-	_, err := inspect.List(inspect.ListOptions{HomeDir: homeDir, Profiles: []string{"cor"}})
+	_, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir, Profiles: []string{"cor"}})
 
 	profErr, ok := errors.AsType[*project.UnknownProfileError](err)
 	if !ok || !slices.Contains(profErr.Suggestions, testProfileCore) {
@@ -356,7 +501,7 @@ func TestListValidationErrorsAndCorruptEmptyStore(t *testing.T) {
 		t.Fatalf("write corrupt manifest: %v", err)
 	}
 
-	if _, err := inspect.List(inspect.ListOptions{HomeDir: emptyHome, ProjectRoot: corruptProj}); err == nil {
+	if _, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: emptyHome, ProjectRoot: corruptProj}); err == nil {
 		t.Fatalf("expected error on corrupt ars.json with empty store, got nil")
 	}
 }

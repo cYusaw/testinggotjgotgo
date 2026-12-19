@@ -32,6 +32,29 @@ const (
 	flagCheck     = "check"
 )
 
+// errWriter captures the first write error so human-output formatters can
+// propagate I/O failures without repetitive per-line error checks.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (ew *errWriter) printf(format string, args ...any) {
+	if ew.err != nil {
+		return
+	}
+
+	_, ew.err = fmt.Fprintf(ew.w, format, args...)
+}
+
+func (ew *errWriter) println(args ...any) {
+	if ew.err != nil {
+		return
+	}
+
+	_, ew.err = fmt.Fprintln(ew.w, args...)
+}
+
 // listCommandSpec returns the commandSpec for "ars list".
 func listCommandSpec() commandSpec {
 	return commandSpec{
@@ -95,7 +118,7 @@ func projectsCommandSpec() commandSpec {
 }
 
 // runList executes "ars list" / "ls" / "search".
-func runList(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
+func runList(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	if len(parsed.Positionals) > 1 {
 		return &UsageError{
 			Message: fmt.Sprintf("expected at most 1 query argument, got %d", len(parsed.Positionals)),
@@ -123,10 +146,10 @@ func runList(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 
 	query := ""
 	if len(parsed.Positionals) == 1 {
-		query = parsed.Positionals[0]
+		query = strings.TrimSpace(parsed.Positionals[0])
 	}
 
-	res, err := inspect.List(inspect.ListOptions{
+	res, err := inspect.List(ctx, inspect.ListOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projectRoot,
 		Query:       query,
@@ -169,15 +192,18 @@ func runList(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 func writeListHuman(w io.Writer, res inspect.ListResult, query string) error {
 	if len(res.Skills) == 0 {
 		if query != "" {
-			_, err := fmt.Fprintf(w, "No local skills matched '%s'. Run 'ars find %s' to search skills.sh.\n", query, query)
+			findArg := query
+			if strings.ContainsAny(query, " \t") {
+				findArg = strconv.Quote(query)
+			}
+
+			_, err := fmt.Fprintf(w, "No local skills matched '%s'. Run 'ars find %s' to search skills.sh.\n", query, findArg)
 
 			return err
 		}
 
 		if res.StoreEmpty {
-			writeEmptyStoreQuickStart(w)
-
-			return nil
+			return writeEmptyStoreQuickStart(w)
 		}
 
 		_, err := fmt.Fprintln(w, "No matching skills.")
@@ -186,7 +212,8 @@ func writeListHuman(w io.Writer, res inspect.ListResult, query string) error {
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAME\tSTATE\tKIND\tVERSION\tPROFILES\tTOKENS")
+	ew := &errWriter{w: tw}
+	ew.println("NAME\tSTATE\tKIND\tVERSION\tPROFILES\tTOKENS")
 
 	for _, s := range res.Skills {
 		stateCol := formatListStateColumn(s.State, s.Provenance)
@@ -196,8 +223,7 @@ func writeListHuman(w io.Writer, res inspect.ListResult, query string) error {
 			profilesCol = strings.Join(s.Profiles, ",")
 		}
 
-		_, _ = fmt.Fprintf(
-			tw,
+		ew.printf(
 			"%s\t%s\t%s\t%s\t%s\t%d\n",
 			s.Name,
 			stateCol,
@@ -206,6 +232,10 @@ func writeListHuman(w io.Writer, res inspect.ListResult, query string) error {
 			profilesCol,
 			s.MetadataTokens,
 		)
+	}
+
+	if ew.err != nil {
+		return ew.err
 	}
 
 	return tw.Flush()
@@ -226,11 +256,14 @@ func formatListStateColumn(state *string, provenance string) string {
 
 // writeEmptyStoreQuickStart prints the 3-line quick-start pointer for an empty
 // skill library.
-func writeEmptyStoreQuickStart(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "No skills installed yet. Get started:")
-	_, _ = fmt.Fprintln(w, "  ars add owner/repo --enable")
-	_, _ = fmt.Fprintln(w, "  ars new <name> --edit --enable")
-	_, _ = fmt.Fprintln(w, "  ars init --adopt")
+func writeEmptyStoreQuickStart(w io.Writer) error {
+	ew := &errWriter{w: w}
+	ew.println("No skills installed yet. Get started:")
+	ew.println("  ars add owner/repo --enable")
+	ew.println("  ars new <name> --edit --enable")
+	ew.println("  ars init --adopt")
+
+	return ew.err
 }
 
 // runShow executes "ars show".
@@ -254,17 +287,13 @@ func runShow(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	skillName, emptyStore, err := resolveShowSkillArg(env, homeDir, parsed.Positionals)
+	skillName, emptyStore, err := resolveShowSkillArg(ctx, env, homeDir, parsed.Positionals)
 	if err != nil {
 		return err
 	}
 
 	if emptyStore {
-		if !env.global.Quiet {
-			writeEmptyStoreQuickStart(env.stdout)
-		}
-
-		return nil
+		return handleShowEmptyStore(env, readmeFlag, hasFileFlag)
 	}
 
 	if readmeFlag || hasFileFlag {
@@ -293,7 +322,21 @@ func runShow(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return nil
 	}
 
-	writeShowHuman(env.stdout, res)
+	return writeShowHuman(env.stdout, res)
+}
+
+// handleShowEmptyStore handles "ars show" on an empty library.
+func handleShowEmptyStore(env *runEnv, readmeFlag, hasFileFlag bool) error {
+	if readmeFlag || hasFileFlag {
+		return &UsageError{
+			Message: "no skills installed in library",
+			Hint:    "Install a skill first with 'ars add' or 'ars new'.",
+		}
+	}
+
+	if !env.global.Quiet {
+		return writeEmptyStoreQuickStart(env.stdout)
+	}
 
 	return nil
 }
@@ -326,7 +369,7 @@ func validateShowFlags(readmeFlag, hasFileFlag bool, filePath string, jsonMode b
 
 // resolveShowSkillArg returns the explicit skill name or opens the interactive
 // TTY single-select picker when no skill argument is supplied.
-func resolveShowSkillArg(env *runEnv, homeDir string, positionals []string) (string, bool, error) {
+func resolveShowSkillArg(ctx context.Context, env *runEnv, homeDir string, positionals []string) (string, bool, error) {
 	if len(positionals) == 1 {
 		return positionals[0], false, nil
 	}
@@ -338,7 +381,7 @@ func resolveShowSkillArg(env *runEnv, homeDir string, positionals []string) (str
 		}
 	}
 
-	listRes, err := inspect.List(inspect.ListOptions{HomeDir: homeDir})
+	listRes, err := inspect.List(ctx, inspect.ListOptions{HomeDir: homeDir})
 	if err != nil {
 		return "", false, mapInspectError(err)
 	}
@@ -372,23 +415,25 @@ func resolveShowSkillArg(env *runEnv, homeDir string, positionals []string) (str
 }
 
 // writeShowHuman renders the human-readable single-skill detail view.
-func writeShowHuman(w io.Writer, res inspect.ShowResult) {
+func writeShowHuman(w io.Writer, res inspect.ShowResult) error {
+	ew := &errWriter{w: w}
 	if res.CurrentProject != nil {
-		_, _ = fmt.Fprintf(w, "Project: %s\n", formatShowProjectState(*res.CurrentProject))
+		ew.printf("Project: %s\n", formatShowProjectState(*res.CurrentProject))
 	}
 
-	_, _ = fmt.Fprintf(w, "Name: %s\n", res.Name)
+	ew.printf("Name: %s\n", res.Name)
+
 	if res.Description != "" {
-		_, _ = fmt.Fprintf(w, "Description: %s\n", res.Description)
+		ew.printf("Description: %s\n", res.Description)
 	}
 
-	_, _ = fmt.Fprintf(w, "Kind: %s\n", res.Kind)
-	_, _ = fmt.Fprintf(w, "Version: %s\n", res.Version)
+	ew.printf("Kind: %s\n", res.Kind)
+	ew.printf("Version: %s\n", res.Version)
 
-	writeShowProvenance(w, res)
+	writeShowProvenance(ew, res)
 
 	if res.LocallyEdited {
-		_, _ = fmt.Fprintf(w, "Local edits: modified (run 'ars update %s --diff' to compare against upstream)\n", res.Name)
+		ew.printf("Local edits: modified (run 'ars update %s --diff' to compare against upstream)\n", res.Name)
 	}
 
 	profilesText := "none"
@@ -396,17 +441,15 @@ func writeShowHuman(w io.Writer, res inspect.ShowResult) {
 		profilesText = strings.Join(res.Profiles, ", ")
 	}
 
-	_, _ = fmt.Fprintf(w, "Profiles: %s\n", profilesText)
-	_, _ = fmt.Fprintf(
-		w,
+	ew.printf("Profiles: %s\n", profilesText)
+	ew.printf(
 		"Tokens: metadata=%d, body=%d, references=%d\n",
 		res.Tokens.Metadata,
 		res.Tokens.Body,
 		res.Tokens.References,
 	)
 
-	_, _ = fmt.Fprintf(
-		w,
+	ew.printf(
 		"Lint: %d errors, %d warnings, %d info\n",
 		res.Lint.ErrorCount,
 		res.Lint.WarningCount,
@@ -414,11 +457,11 @@ func writeShowHuman(w io.Writer, res inspect.ShowResult) {
 	)
 
 	for _, f := range res.Lint.Findings {
-		_, _ = fmt.Fprintf(w, "  [%s] %s: %s\n", f.Severity, f.Rule, f.Message)
+		ew.printf("  [%s] %s: %s\n", f.Severity, f.Rule, f.Message)
 	}
 
 	if len(res.Files) > 0 {
-		_, _ = fmt.Fprintln(w, "Files:")
+		ew.println("Files:")
 
 		for _, f := range res.Files {
 			execMark := ""
@@ -426,16 +469,19 @@ func writeShowHuman(w io.Writer, res inspect.ShowResult) {
 				execMark = " (executable)"
 			}
 
-			_, _ = fmt.Fprintf(w, "  %s (%d B)%s\n", f.Path, f.SizeBytes, execMark)
+			ew.printf("  %s (%d B)%s\n", f.Path, f.SizeBytes, execMark)
 		}
 	}
 
 	if len(res.Projects) > 0 {
-		_, _ = fmt.Fprintln(w, "Projects:")
+		ew.println("Projects:")
+
 		for _, p := range res.Projects {
-			_, _ = fmt.Fprintf(w, "  %s\n", p)
+			ew.printf("  %s\n", p)
 		}
 	}
+
+	return ew.err
 }
 
 // formatShowProjectState formats the top-level Project header for "ars show".
@@ -455,33 +501,33 @@ func formatShowProjectState(cp inspect.CurrentProjectState) string {
 }
 
 // writeShowProvenance writes kind-specific provenance fields for "ars show".
-func writeShowProvenance(w io.Writer, res inspect.ShowResult) {
+func writeShowProvenance(ew *errWriter, res inspect.ShowResult) {
 	if res.Source != "" {
-		_, _ = fmt.Fprintf(w, "Source: %s\n", res.Source)
+		ew.printf("Source: %s\n", res.Source)
 	}
 
 	if res.Subpath != "" {
-		_, _ = fmt.Fprintf(w, "Subpath: %s\n", res.Subpath)
+		ew.printf("Subpath: %s\n", res.Subpath)
 	}
 
 	if res.Ref != "" {
-		_, _ = fmt.Fprintf(w, "Ref: %s\n", res.Ref)
+		ew.printf("Ref: %s\n", res.Ref)
 	}
 
 	if res.Commit != "" {
-		_, _ = fmt.Fprintf(w, "Commit: %s\n", res.Commit)
+		ew.printf("Commit: %s\n", res.Commit)
 	}
 
 	if res.SourcePath != "" {
-		_, _ = fmt.Fprintf(w, "Source path: %s\n", res.SourcePath)
+		ew.printf("Source path: %s\n", res.SourcePath)
 	}
 
 	if res.Path != "" {
-		_, _ = fmt.Fprintf(w, "Target path: %s\n", res.Path)
+		ew.printf("Target path: %s\n", res.Path)
 	}
 
 	if res.OriginalName != "" {
-		_, _ = fmt.Fprintf(w, "Original name: %s\n", res.OriginalName)
+		ew.printf("Original name: %s\n", res.OriginalName)
 	}
 }
 
@@ -526,7 +572,9 @@ func runStatus(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 			return err
 		}
 	} else if !env.global.Quiet {
-		writeStatusHuman(env.stdout, res)
+		if err := writeStatusHuman(env.stdout, res); err != nil {
+			return err
+		}
 	}
 
 	if parsed.Bools[flagCheck] && !res.Drift.InSync {
@@ -558,81 +606,84 @@ func outsideProjectStatusError(homeDir string) error {
 }
 
 // writeStatusHuman renders the human-readable project status report.
-func writeStatusHuman(w io.Writer, res inspect.StatusResult) {
-	_, _ = fmt.Fprintf(w, "Project: %s\n", res.ProjectRoot)
-	_, _ = fmt.Fprintf(w, "Manifest: %s\n", res.ManifestPath)
+func writeStatusHuman(w io.Writer, res inspect.StatusResult) error {
+	ew := &errWriter{w: w}
+	ew.printf("Project: %s\n", res.ProjectRoot)
+	ew.printf("Manifest: %s\n", res.ManifestPath)
 
-	_, _ = fmt.Fprintln(w, "Targets:")
+	ew.println("Targets:")
+
 	for _, t := range res.Targets {
-		_, _ = fmt.Fprintf(w, "  %s (%d managed, %d unmanaged)\n", t.Path, t.Managed, t.Unmanaged)
+		ew.printf("  %s (%d managed, %d unmanaged)\n", t.Path, t.Managed, t.Unmanaged)
 	}
 
 	if len(res.Profiles) > 0 {
-		_, _ = fmt.Fprintln(w, "Profiles:")
+		ew.println("Profiles:")
 
 		for _, p := range res.Profiles {
 			if p.Drifted {
-				_, _ = fmt.Fprintf(w, "  %s (drifted: %s)\n", p.Name, formatProfileDriftInline(p.Added, p.Removed))
+				ew.printf("  %s (drifted: %s)\n", p.Name, formatProfileDriftInline(p.Added, p.Removed))
 			} else {
-				_, _ = fmt.Fprintf(w, "  %s\n", p.Name)
+				ew.printf("  %s\n", p.Name)
 			}
 		}
 	} else {
-		_, _ = fmt.Fprintln(w, "Profiles: none")
+		ew.println("Profiles: none")
 	}
 
-	_, _ = fmt.Fprintf(w, "Active skills: %d (%d muted)\n", res.ActiveCount, res.MutedCount)
+	ew.printf("Active skills: %d (%d muted)\n", res.ActiveCount, res.MutedCount)
 
 	pct := 0
 	if res.Budget.MaxMetadataTokens > 0 {
 		pct = (res.Budget.MetadataTokens * 100) / res.Budget.MaxMetadataTokens
 	}
 
-	_, _ = fmt.Fprintf(
-		w,
+	ew.printf(
 		"Token budget: %s / %s tokens (%d%%)\n",
 		formatCommaInt(res.Budget.MetadataTokens),
 		formatCommaInt(res.Budget.MaxMetadataTokens),
 		pct,
 	)
 
-	writeStatusDriftHuman(w, res.Drift)
+	writeStatusDriftHuman(ew, res.Drift)
 
 	if res.NextAction != "" {
-		_, _ = fmt.Fprintf(w, "Next: %s\n", res.NextAction)
+		ew.printf("Next: %s\n", res.NextAction)
 	}
+
+	return ew.err
 }
 
 // writeStatusDriftHuman prints the sync status and any drift details.
-func writeStatusDriftHuman(w io.Writer, d inspect.StatusDrift) {
+func writeStatusDriftHuman(ew *errWriter, d inspect.StatusDrift) {
 	if d.InSync {
-		_, _ = fmt.Fprintln(w, "Status: in sync")
+		ew.println("Status: in sync")
 	} else {
-		_, _ = fmt.Fprintln(w, "Status: out of sync")
+		ew.println("Status: out of sync")
 	}
 
 	if len(d.MissingSymlinks) > 0 {
-		_, _ = fmt.Fprintf(w, "  Missing symlinks: %d (%s)\n", len(d.MissingSymlinks), strings.Join(d.MissingSymlinks, ", "))
+		ew.printf("  Missing symlinks: %d (%s)\n", len(d.MissingSymlinks), strings.Join(d.MissingSymlinks, ", "))
 	}
 
 	if len(d.StaleSymlinks) > 0 {
-		_, _ = fmt.Fprintf(w, "  Stale symlinks: %d (%s)\n", len(d.StaleSymlinks), strings.Join(d.StaleSymlinks, ", "))
+		ew.printf("  Stale symlinks: %d (%s)\n", len(d.StaleSymlinks), strings.Join(d.StaleSymlinks, ", "))
 	}
 
 	if len(d.Conflicts) > 0 {
-		_, _ = fmt.Fprintf(w, "  Target conflicts: %d (%s)\n", len(d.Conflicts), strings.Join(d.Conflicts, ", "))
+		ew.printf("  Target conflicts: %d (%s)\n", len(d.Conflicts), strings.Join(d.Conflicts, ", "))
 	}
 
 	if len(d.MissingStore) > 0 {
-		_, _ = fmt.Fprintf(w, "  Missing from store: %d (%s)\n", len(d.MissingStore), strings.Join(d.MissingStore, ", "))
+		ew.printf("  Missing from store: %d (%s)\n", len(d.MissingStore), strings.Join(d.MissingStore, ", "))
 	}
 
 	if d.GitHygieneStale {
-		_, _ = fmt.Fprintln(w, "  Git hygiene: stale")
+		ew.println("  Git hygiene: stale")
 	}
 
 	if len(d.LocallyEdited) > 0 {
-		_, _ = fmt.Fprintf(w, "  Locally edited: %d (%s)\n", len(d.LocallyEdited), strings.Join(d.LocallyEdited, ", "))
+		ew.printf("  Locally edited: %d (%s)\n", len(d.LocallyEdited), strings.Join(d.LocallyEdited, ", "))
 	}
 }
 
@@ -723,24 +774,32 @@ func writeProjectsHuman(w io.Writer, res inspect.ProjectsResult) error {
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "PATH\tLAST SYNCED\tACTIVE\tSTATUS")
+	ew := &errWriter{w: tw}
+	ew.println("PATH\tLAST SYNCED\tACTIVE\tSTATUS")
 
 	for _, p := range res.Projects {
 		activeCol, statusCol := formatProjectRowStatus(p)
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", p.Path, p.LastSynced, activeCol, statusCol)
+		ew.printf("%s\t%s\t%s\t%s\n", p.Path, p.LastSynced, activeCol, statusCol)
+	}
+
+	if ew.err != nil {
+		return ew.err
 	}
 
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 
+	out := &errWriter{w: w}
 	if res.HasStale {
-		_, err := fmt.Fprintln(w, "Hint: Run 'ars doctor --fix' to prune stale project entries.")
-
-		return err
+		out.println("Hint: Run 'ars doctor --fix' to prune stale project entries.")
 	}
 
-	return nil
+	if res.HasInvalid {
+		out.println("Hint: Run 'ars doctor' to inspect invalid project manifests.")
+	}
+
+	return out.err
 }
 
 // formatProjectRowStatus returns the ACTIVE and STATUS columns for a project.
@@ -808,6 +867,14 @@ func mapInspectError(err error) error {
 			Message: dErr.Error(),
 			Hint:    "Fix the external target or run 'ars doctor' to diagnose.",
 			Err:     dErr,
+		}
+	}
+
+	if mErr, ok := errors.AsType[*inspect.MissingStoreDirError](err); ok {
+		return &RuntimeError{
+			Message: mErr.Error(),
+			Hint:    "Run 'ars doctor' or 'ars sync --fetch' to restore the skill.",
+			Err:     mErr,
 		}
 	}
 

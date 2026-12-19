@@ -5,6 +5,7 @@ package inspect
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -69,7 +70,11 @@ type listRow struct {
 
 // List inspects the local library, applies all requested filters and sorting,
 // and returns the matching skill entries without mutating disk state.
-func List(opts ListOptions) (ListResult, error) {
+func List(ctx context.Context, opts ListOptions) (ListResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ListResult{}, err
+	}
+
 	sortBy, err := validateListOptions(opts)
 	if err != nil {
 		return ListResult{}, err
@@ -109,16 +114,9 @@ func List(opts ListOptions) (ListResult, error) {
 		}
 	}
 
-	queryLower := strings.ToLower(strings.TrimSpace(opts.Query))
-	rows := make([]listRow, 0, len(allSkills))
-
-	for _, name := range allSkills {
-		row, ok := buildListRow(name, storeDir, lockFile, cfg, projCtx, opts, queryLower, profileUnion, referencedSet)
-		if !ok {
-			continue
-		}
-
-		rows = append(rows, row)
+	rows, err := collectListRows(ctx, allSkills, storeDir, lockFile, cfg, projCtx, opts, profileUnion, referencedSet)
+	if err != nil {
+		return ListResult{}, err
 	}
 
 	sortListRows(rows, sortBy, opts.Reverse)
@@ -129,6 +127,41 @@ func List(opts ListOptions) (ListResult, error) {
 	}
 
 	return ListResult{Skills: skills, StoreEmpty: false}, nil
+}
+
+// collectListRows builds all matching listRow values for the discovered skills.
+func collectListRows(
+	ctx context.Context,
+	allSkills []string,
+	storeDir string,
+	lockFile *schema.LockFile,
+	cfg *schema.Config,
+	projCtx listProjectContext,
+	opts ListOptions,
+	profileUnion map[string]struct{},
+	referencedSet map[string]struct{},
+) ([]listRow, error) {
+	queryLower := strings.ToLower(strings.TrimSpace(opts.Query))
+	rows := make([]listRow, 0, len(allSkills))
+
+	for _, name := range allSkills {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		row, ok, err := buildListRow(name, storeDir, lockFile, cfg, projCtx, opts, queryLower, profileUnion, referencedSet)
+		if err != nil {
+			return nil, err
+		}
+
+		if !ok {
+			continue
+		}
+
+		rows = append(rows, row)
+	}
+
+	return rows, nil
 }
 
 // validateListOptions checks mutually exclusive flags, project-only filters,
@@ -195,14 +228,15 @@ func resolveProfileFilterUnion(cfg *schema.Config, profiles []string) (map[strin
 	union := make(map[string]struct{})
 
 	for _, name := range profiles {
-		if cfg == nil || cfg.Profiles == nil {
-			return nil, &project.UnknownProfileError{
-				Profile:     name,
-				Suggestions: naming.Suggest(name, known, 3),
-			}
+		var (
+			members []string
+			ok      bool
+		)
+
+		if cfg != nil && cfg.Profiles != nil {
+			members, ok = cfg.Profiles[name]
 		}
 
-		members, ok := cfg.Profiles[name]
 		if !ok {
 			return nil, &project.UnknownProfileError{
 				Profile:     name,
@@ -300,9 +334,9 @@ func buildListRow(
 	queryLower string,
 	profileUnion map[string]struct{},
 	referencedSet map[string]struct{},
-) (listRow, bool) {
+) (listRow, bool, error) {
 	if !matchesPreFilters(name, opts, profileUnion, referencedSet) {
-		return listRow{}, false
+		return listRow{}, false, nil
 	}
 
 	entry, hasEntry := lockFile.Skills[name]
@@ -313,25 +347,37 @@ func buildListRow(
 	}
 
 	if opts.Kind != "" && kind != opts.Kind {
-		return listRow{}, false
+		return listRow{}, false, nil
 	}
 
 	statePtr, provenance, ok := resolveListRowState(name, projCtx, opts)
 	if !ok {
-		return listRow{}, false
+		return listRow{}, false, nil
 	}
 
 	storePath := filepath.Join(storeDir, name)
-	edited := hasEntry && isLocallyEdited(storePath, entry)
 
-	if opts.Edited && !edited {
-		return listRow{}, false
+	edited, err := checkRowLocallyEdited(storePath, entry, hasEntry)
+	if err != nil {
+		return listRow{}, false, err
 	}
 
-	desc, metaTokens, _ := readSkillMeta(storePath)
+	if opts.Edited && !edited {
+		return listRow{}, false, nil
+	}
+
+	dangling, _, err := isDanglingLinked(storePath, entry)
+	if err != nil {
+		return listRow{}, false, err
+	}
+
+	desc, metaTokens, _, err := readSkillMeta(storePath, dangling)
+	if err != nil {
+		return listRow{}, false, err
+	}
 
 	if queryLower != "" && !matchesQuery(name, desc, queryLower) {
-		return listRow{}, false
+		return listRow{}, false, nil
 	}
 
 	return listRow{
@@ -346,7 +392,16 @@ func buildListRow(
 			MetadataTokens: metaTokens,
 		},
 		sortTime: parseSkillSortTime(entry),
-	}, true
+	}, true, nil
+}
+
+// checkRowLocallyEdited returns whether a locked git skill has local edits.
+func checkRowLocallyEdited(storePath string, entry schema.LockEntry, hasEntry bool) (bool, error) {
+	if !hasEntry {
+		return false, nil
+	}
+
+	return isLocallyEdited(storePath, entry)
 }
 
 // matchesStateFilter applies --enabled, --disabled, or --muted against state.
@@ -370,20 +425,22 @@ func matchesQuery(name, description, queryLower string) bool {
 		strings.Contains(strings.ToLower(description), queryLower)
 }
 
-// parseSkillSortTime parses updatedAt falling back to installedAt for --sort
-// updated ordering.
+// parseSkillSortTime parses updatedAt falling back to installedAt when empty
+// or malformed for --sort updated ordering.
 func parseSkillSortTime(entry schema.LockEntry) time.Time {
-	raw := cmp.Or(entry.UpdatedAt, entry.InstalledAt)
-	if raw == "" {
-		return time.Time{}
+	if entry.UpdatedAt != "" {
+		if t, err := time.Parse(time.RFC3339, entry.UpdatedAt); err == nil {
+			return t
+		}
 	}
 
-	t, err := time.Parse(time.RFC3339, raw)
-	if err != nil {
-		return time.Time{}
+	if entry.InstalledAt != "" {
+		if t, err := time.Parse(time.RFC3339, entry.InstalledAt); err == nil {
+			return t
+		}
 	}
 
-	return t
+	return time.Time{}
 }
 
 // sortListRows orders rows by the requested primary sort key (inverted when

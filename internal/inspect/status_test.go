@@ -1,6 +1,7 @@
 package inspect_test
 
 import (
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -54,6 +55,71 @@ func assertStatusNextAction(t *testing.T, homeDir, projRoot, want string) inspec
 	}
 
 	return res
+}
+
+func TestStatusCleanJSONSchemaAndLibrarySummary(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projRoot := setupSyncedProject(t)
+	writeTestSkill(t, homeDir, "muted-one", "Muted skill", "Body")
+
+	lf, err := schema.LoadLockFile(filepath.Join(homeDir, "lock.json"))
+	if err != nil {
+		t.Fatalf("load lock: %v", err)
+	}
+
+	lf.Skills["muted-one"] = schema.LockEntry{Kind: schema.KindLocal, InstalledAt: testTS1}
+	saveTestLock(t, homeDir, lf)
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{testProfileCore: {testSkillAlpha}}
+	saveTestConfig(t, homeDir, cfg)
+
+	m, err := schema.LoadManifest(filepath.Join(projRoot, project.ManifestFilename))
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+
+	m.Disabled = []string{"muted-one"}
+	saveTestManifest(t, homeDir, projRoot, m)
+
+	skills, profiles, err := inspect.LibrarySummary(homeDir)
+	if err != nil || skills != 2 || profiles != 1 {
+		t.Fatalf("LibrarySummary = (%d, %d, %v), want (2, 1, nil)", skills, profiles, err)
+	}
+
+	res := assertStatusNextAction(t, homeDir, projRoot, "")
+	if !res.Drift.InSync || res.ActiveCount != 1 || res.MutedCount != 1 || res.Budget.MetadataTokens == 0 {
+		t.Fatalf("unexpected clean status: %+v", res)
+	}
+
+	assertCleanStatusJSON(t, res)
+}
+
+func assertCleanStatusJSON(t *testing.T, res inspect.StatusResult) {
+	t.Helper()
+
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal StatusResult: %v", err)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal StatusResult: %v", err)
+	}
+
+	driftMap, ok := decoded["drift"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing drift object: %s", string(raw))
+	}
+
+	for _, arrKey := range []string{"missingSymlinks", "staleSymlinks", "conflicts", "missingStore", "locallyEdited"} {
+		arr, ok := driftMap[arrKey].([]any)
+		if !ok || len(arr) != 0 {
+			t.Fatalf("drift.%s = %#v, want empty []", arrKey, driftMap[arrKey])
+		}
+	}
 }
 
 func TestStatusInSyncBoundaryAndInformationalDrift(t *testing.T) {
@@ -118,18 +184,21 @@ func TestStatusInSyncBoundaryAndInformationalDrift(t *testing.T) {
 func TestStatusNextActionTiers1To4(t *testing.T) {
 	t.Parallel()
 
-	t.Run("tier-1-conflict", func(t *testing.T) {
+	t.Run("tier-1-conflict-lex-smallest", func(t *testing.T) {
 		t.Parallel()
 
 		homeDir, projRoot := setupSyncedProject(t)
 		writeTestSkill(t, homeDir, "beta", "Beta", "Body")
+		writeTestSkill(t, homeDir, "zeta", "Zeta", "Body")
 
 		m, _ := schema.LoadManifest(filepath.Join(projRoot, project.ManifestFilename))
-		m.Enabled = []string{testSkillAlpha, "beta"}
+		m.Enabled = []string{testSkillAlpha, "zeta", "beta"}
 		saveTestManifest(t, homeDir, projRoot, m)
 
-		if err := os.MkdirAll(filepath.Join(projRoot, ".agents", "skills", "beta"), 0o750); err != nil {
-			t.Fatalf("mkdir conflict: %v", err)
+		for _, name := range []string{"zeta", "beta"} {
+			if err := os.MkdirAll(filepath.Join(projRoot, ".agents", "skills", name), 0o750); err != nil {
+				t.Fatalf("mkdir conflict %s: %v", name, err)
+			}
 		}
 
 		assertStatusNextAction(t, homeDir, projRoot, "ars import .agents/skills/beta --move --on-conflict replace")
@@ -185,6 +254,23 @@ func TestStatusNextActionTiers5To8(t *testing.T) {
 		assertStatusNextAction(t, homeDir, projRoot, "ars sync --prune")
 	})
 
+	t.Run("tier-5-dangling-managed-symlink", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir, projRoot := setupSyncedProject(t)
+
+		canonStore, err := project.CanonicalStoreDir(homeDir)
+		if err != nil {
+			t.Fatalf("CanonicalStoreDir: %v", err)
+		}
+
+		if err := os.Symlink(filepath.Join(canonStore, "gone-skill"), filepath.Join(projRoot, ".agents", "skills", "gone-skill")); err != nil {
+			t.Fatalf("symlink gone-skill: %v", err)
+		}
+
+		assertStatusNextAction(t, homeDir, projRoot, "ars sync --prune")
+	})
+
 	t.Run("tier-6-mispointed-symlink", func(t *testing.T) {
 		t.Parallel()
 
@@ -222,7 +308,7 @@ func TestStatusNextActionTiers5To8(t *testing.T) {
 		assertStatusNextAction(t, homeDir, projRoot, "ars sync")
 	})
 
-	t.Run("tier-8-drifted-snapshot", func(t *testing.T) {
+	t.Run("tier-8-drifted-snapshot-added-and-removed", func(t *testing.T) {
 		t.Parallel()
 
 		homeDir, projRoot := setupSyncedProject(t)
@@ -232,12 +318,16 @@ func TestStatusNextActionTiers5To8(t *testing.T) {
 
 		m, _ := schema.LoadManifest(filepath.Join(projRoot, project.ManifestFilename))
 		m.Profiles = []string{testProfileCore}
-		m.ProfileSnapshots = map[string][]string{testProfileCore: {}}
+		m.ProfileSnapshots = map[string][]string{testProfileCore: {"old-removed"}}
 		saveTestManifest(t, homeDir, projRoot, m)
 
 		res := assertStatusNextAction(t, homeDir, projRoot, "ars sync --refresh-snapshots")
 		if !res.Drift.InSync {
 			t.Fatalf("expected InSync=true")
+		}
+
+		if len(res.Profiles) != 1 || !slices.Equal(res.Profiles[0].Added, []string{testSkillAlpha}) || !slices.Equal(res.Profiles[0].Removed, []string{"old-removed"}) {
+			t.Fatalf("Profiles = %+v, want added=[alpha] removed=[old-removed]", res.Profiles)
 		}
 	})
 }

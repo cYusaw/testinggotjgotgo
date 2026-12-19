@@ -147,6 +147,7 @@ func defaultRegistry() map[string]commandSpec {
 		"disable": disableCommandSpec(),
 		"edit":    editCommandSpec(),
 		"enable":  enableCommandSpec(),
+		"import":  importCommandSpec(),
 		"init":    initCommandSpec(),
 		"link":    linkCommandSpec(),
 		"lint":    lintCommandSpec(),
@@ -155,6 +156,7 @@ func defaultRegistry() map[string]commandSpec {
 		"profile": profileCommandSpec(),
 		"remove":  removeCommandSpec(),
 		"restore": restoreCommandSpec(),
+		"sync":    syncCommandSpec(),
 		"targets": targetsCommandSpec(),
 		"update":  updateCommandSpec(),
 		cmdHelpName: {

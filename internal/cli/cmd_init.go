@@ -1,6 +1,7 @@
 // File cmd_init.go implements the "ars init" command for initializing a
-// project manifest, attaching profiles, linking active skills, updating Git
-// hygiene, and registering the project in projects.json.
+// project manifest, optionally adopting existing in-target skills (--adopt or
+// interactive TTY offer), attaching profiles, linking active skills, updating
+// Git hygiene, and registering the project in projects.json.
 
 package cli
 
@@ -13,10 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 const (
@@ -24,6 +26,7 @@ const (
 	flagTarget  = "target"
 	flagDir     = "dir"
 	flagForce   = "force"
+	flagAdopt   = "adopt"
 )
 
 // initCommandSpec returns the commandSpec for "ars init".
@@ -31,7 +34,7 @@ func initCommandSpec() commandSpec {
 	return commandSpec{
 		name:    "init",
 		summary: "Initialize ars.json in the current project",
-		usage:   "ars init [--targets <path>...] [--profile|-p <p>...] [--ignore <mode>] [--dir <path>] [--force|-f]",
+		usage:   "ars init [--targets <path>...] [--profile|-p <p>...] [--ignore <mode>] [--dir <path>] [--adopt] [--on-conflict skip|rename|replace] [--force|-f]",
 		flags: []FlagDef{
 			{Long: flagTargets, Kind: FlagStringSlice, Usage: "Target skill directory (repeatable, comma-separated)"},
 			{Long: flagTarget, Kind: FlagStringSlice, Usage: "Alias for --targets"},
@@ -43,7 +46,9 @@ func initCommandSpec() commandSpec {
 			},
 			{Long: flagIgnore, Kind: FlagString, Usage: "Project ignoreMode override (exclude, gitignore, none)"},
 			{Long: flagDir, Kind: FlagString, Usage: "Initialize ars.json in this exact directory"},
-			{Long: flagForce, Short: "f", Kind: FlagBool, Usage: "Overwrite an existing ars.json"},
+			{Long: flagAdopt, Kind: FlagBool, Usage: "Adopt existing unmanaged in-target skills into ~/.ars"},
+			{Long: flagOnConflict, Kind: FlagString, Usage: "Conflict policy with --adopt (skip, rename, replace)"},
+			{Long: flagForce, Short: "f", Kind: FlagBool, Usage: "Overwrite an existing ars.json (and confirm Git-tracked adoption)"},
 		},
 		run: runInit,
 	}
@@ -65,91 +70,123 @@ func runInit(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return err
 	}
 
-	if err := project.PreflightInitProfiles(homeDir, parsed.StringSlices[flagProfile]); err != nil {
-		return mapProjectError(err)
-	}
-
-	res, err := executeInitWithLock(
-		ctx,
-		env,
-		parsed,
-		homeDir,
-		workDir,
-	)
-	if err != nil {
-		if errors.Is(err, project.ErrManifestExists) {
-			return emitInitManifestExists(env, err)
-		}
-
-		return err
-	}
-
-	emitVerboseSymlinkActions(env, res.Actions)
-
-	emitVerboseExcludeSkippedNoGit(env, res.ExcludeSkippedNoGit)
-
-	return writeInitOutput(env, res)
-}
-
-// executeInitWithLock acquires the library lock (unless --dry-run) and invokes
-// project.Init.
-func executeInitWithLock(
-	ctx context.Context,
-	env *runEnv,
-	parsed *ParsedFlags,
-	homeDir, workDir string,
-) (res project.InitResult, retErr error) {
-	var lock *fsx.Lock
-
-	if !env.global.DryRun {
-		var err error
-
-		lock, err = acquireConfigLock(ctx, homeDir, "init")
-		if err != nil {
-			return project.InitResult{}, err
-		}
-
-		defer func() {
-			if lock != nil {
-				releaseConfigLock(env, lock, &retErr)
-			}
-		}()
-	}
-
 	rawTargets := append(
 		splitCommaFlags(parsed.StringSlices[flagTargets]),
 		splitCommaFlags(parsed.StringSlices[flagTarget])...,
 	)
 
-	res, err := project.Init(ctx, project.InitOptions{
+	opts := syncer.InitAdoptOptions{
 		HomeDir:    homeDir,
 		WorkDir:    workDir,
 		DirFlag:    parsed.Strings[flagDir],
 		Targets:    rawTargets,
 		Profiles:   parsed.StringSlices[flagProfile],
 		IgnoreMode: parsed.Strings[flagIgnore],
+		Adopt:      parsed.Bools[flagAdopt],
+		Yes:        env.global.Yes,
 		Force:      parsed.Bools[flagForce],
 		DryRun:     env.global.DryRun,
-		Now:        time.Now().UTC(),
-	})
+		OnConflict: library.ConflictMode(parsed.Strings[flagOnConflict]),
+		Now:        func() time.Time { return time.Now().UTC() },
+	}
+
+	attachInitInteractiveCallbacks(env, &opts)
+
+	res, err := syncer.InitWithAdopt(ctx, opts)
 	if err != nil {
-		if errors.Is(err, project.ErrManifestExists) {
-			return project.InitResult{}, err
-		}
-
-		return project.InitResult{}, mapProjectError(err)
+		return mapInitAdoptError(env, err)
 	}
 
-	if lock != nil {
-		unlockErr := lock.Unlock()
-		lock = nil
+	emitVerboseLibraryActions(env, res.ImportActions, env.global.DryRun)
+	emitVerboseSymlinkActions(env, res.Init.Actions)
+	emitVerboseExcludeSkippedNoGit(env, res.Init.ExcludeSkippedNoGit)
 
-		if unlockErr != nil {
-			return project.InitResult{}, &RuntimeError{Message: unlockErr.Error(), Err: unlockErr}
+	return writeInitOutput(env, res)
+}
+
+// attachInitInteractiveCallbacks attaches TTY-only offer, Git-tracked, and
+// conflict prompts when stdin is interactive and --json is off.
+func attachInitInteractiveCallbacks(env *runEnv, opts *syncer.InitAdoptOptions) {
+	if !env.stdinIsTTY || env.global.JSON {
+		return
+	}
+
+	if !opts.Adopt && !opts.Yes && !opts.DryRun {
+		opts.OfferAdopt = func(count int, targets []string) (bool, error) {
+			return promptOfferAdopt(env, count, targets)
 		}
 	}
 
-	return res, nil
+	opts.ConfirmGitTracked = func(tracked []string) error {
+		return promptGitTrackedConfirm(env, tracked, "Adopting")
+	}
+	opts.ResolveConflict = func(
+		skill, suggested string,
+		existingKind schema.SkillKind,
+		reserved map[string]struct{},
+	) (library.ConflictMode, string, error) {
+		return promptImportConflict(env, skill, suggested, existingKind, reserved)
+	}
+}
+
+// promptOfferAdopt prompts once in an interactive TTY to adopt discovered
+// unmanaged skills, defaulting to No (Enter or n leaves them untouched and
+// completes init with exit 0).
+func promptOfferAdopt(env *runEnv, count int, targets []string) (bool, error) {
+	_, _ = fmt.Fprintf(
+		env.stderr,
+		"Found %d existing skill(s) in %s — adopt into ~/.ars now? [y/N]: ",
+		count,
+		strings.Join(targets, ", "),
+	)
+
+	scanner := env.scanner()
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return false, &RuntimeError{Message: fmt.Sprintf("read adopt confirmation: %v", err), Err: err}
+		}
+
+		return false, nil
+	}
+
+	ans := strings.ToLower(strings.TrimSpace(scanner.Text()))
+
+	return ans == "y" || ans == "yes", nil
+}
+
+// mapInitAdoptError maps syncer.InitWithAdopt errors to CLI exit codes.
+func mapInitAdoptError(env *runEnv, err error) error {
+	if errors.Is(err, project.ErrManifestExists) {
+		return emitInitManifestExists(env, err)
+	}
+
+	if _, ok := errors.AsType[*AbortError](err); ok {
+		return err
+	}
+
+	if _, ok := errors.AsType[*syncer.OnConflictWithoutAdoptError](err); ok {
+		return &UsageError{
+			Message: err.Error(),
+			Hint:    "Pass --adopt alongside --on-conflict.",
+		}
+	}
+
+	if gtErr, ok := errors.AsType[*library.GitTrackedConfirmError](err); ok {
+		return &UsageError{
+			Message: fmt.Sprintf("Non-interactive terminal: re-run '%s'", gtErr.CommandHint),
+			Hint:    fmt.Sprintf("Tracked path(s): %s (or pass --force).", strings.Join(gtErr.TrackedPaths, ", ")),
+		}
+	}
+
+	if _, ok := errors.AsType[*library.InvalidConflictModeError](err); ok {
+		return &UsageError{Message: err.Error(), Hint: hintConflictVals}
+	}
+
+	if _, ok := errors.AsType[*library.LockDriftError](err); ok {
+		return handleLibraryMutationError(env, "init", env.global.DryRun, err)
+	}
+
+	return mapProjectError(err)
 }
 
 // validateInitFlags checks init-specific flag combinations, value validity,
@@ -172,6 +209,22 @@ func validateInitFlags(env *runEnv, parsed *ParsedFlags) error {
 		return &UsageError{
 			Message: fmt.Sprintf("invalid --ignore value %q", mode),
 			Hint:    "Valid values: exclude, gitignore, none.",
+		}
+	}
+
+	if mode, hasConflict := parsed.Strings[flagOnConflict]; hasConflict {
+		if !parsed.Bools[flagAdopt] {
+			return &UsageError{
+				Message: "--on-conflict requires --adopt",
+				Hint:    "Pass --adopt alongside --on-conflict.",
+			}
+		}
+
+		if !library.IsValidConflictMode(mode) {
+			return &UsageError{
+				Message: fmt.Sprintf("invalid --on-conflict value %q", mode),
+				Hint:    hintConflictVals,
+			}
 		}
 	}
 
@@ -243,13 +296,16 @@ func emitInitManifestExists(env *runEnv, err error) error {
 }
 
 // writeInitOutput writes JSON or human-readable output for "ars init" and
-// returns *FindingsError (exit 3) when conflicts or missing store skills occur.
-func writeInitOutput(env *runEnv, res project.InitResult) error {
+// returns *FindingsError (exit 3) when conflicts, skipped adoptions, or missing
+// store skills occur.
+func writeInitOutput(env *runEnv, res syncer.InitAdoptResult) error {
 	warnings, errMsgs := collectInitDiagnostics(res)
+	hasFindings := res.SkippedCount > 0 || len(errMsgs) > 0
 
 	if env.global.JSON {
 		envelope := NewMutatingEnvelope("init", env.global.DryRun)
-		envelope.Actions = toActionItems(res.Actions)
+
+		envelope.Actions = append(toLibraryActionItems(res.ImportActions), toActionItems(res.Init.Actions)...)
 		envelope.Warnings = warnings
 		envelope.Errors = errMsgs
 
@@ -257,14 +313,14 @@ func writeInitOutput(env *runEnv, res project.InitResult) error {
 			return err
 		}
 
-		if len(errMsgs) > 0 {
+		if hasFindings {
 			return &FindingsError{}
 		}
 
 		return nil
 	}
 
-	emitWorktreeWarning(env, res.WorktreeWarning)
+	emitWorktreeWarning(env, res.Init.WorktreeWarning)
 
 	if !env.global.Quiet {
 		if err := writeInitHumanSummary(env, res, warnings); err != nil {
@@ -276,7 +332,7 @@ func writeInitOutput(env *runEnv, res project.InitResult) error {
 		_, _ = fmt.Fprintf(env.stderr, "error: %s\n", msg)
 	}
 
-	if len(errMsgs) > 0 {
+	if hasFindings {
 		return &FindingsError{}
 	}
 
@@ -284,33 +340,36 @@ func writeInitOutput(env *runEnv, res project.InitResult) error {
 }
 
 // collectInitDiagnostics builds the warnings and conflict/missing-skill error
-// lists for an InitResult.
-func collectInitDiagnostics(res project.InitResult) ([]string, []string) {
-	warnings := make([]string, 0)
-	errMsgs := make([]string, 0)
+// lists for an InitAdoptResult.
+func collectInitDiagnostics(res syncer.InitAdoptResult) ([]string, []string) {
+	warnings := make([]string, 0, len(res.Warnings)+2)
+	warnings = append(warnings, res.Warnings...)
 
-	if res.UnmanagedCount > 0 {
-		targetList := strings.Join(res.UnmanagedTargets, ", ")
-		firstTarget := res.UnmanagedTargets[0]
+	errMsgs := make([]string, 0, len(res.Errors)+len(res.Init.MissingStore)+len(res.Init.Conflicts))
+	errMsgs = append(errMsgs, res.Errors...)
+
+	if res.Init.UnmanagedCount > 0 && !res.DeclinedOffer {
+		targetList := strings.Join(res.Init.UnmanagedTargets, ", ")
+		firstTarget := res.Init.UnmanagedTargets[0]
 		warnings = append(
 			warnings,
 			fmt.Sprintf(
 				"Found %d existing skill(s) in %s — run 'ars import %s --move' to adopt them",
-				res.UnmanagedCount,
+				res.Init.UnmanagedCount,
 				targetList,
 				firstTarget,
 			),
 		)
 	}
 
-	if res.StaleSymlinksHint {
+	if res.Init.StaleSymlinksHint {
 		warnings = append(
 			warnings,
 			"Previously managed symlinks outside the new active set remain; run 'ars sync --prune' to remove them",
 		)
 	}
 
-	for _, skill := range res.MissingStore {
+	for _, skill := range res.Init.MissingStore {
 		errMsgs = append(
 			errMsgs,
 			fmt.Sprintf(
@@ -320,7 +379,7 @@ func collectInitDiagnostics(res project.InitResult) ([]string, []string) {
 		)
 	}
 
-	for _, c := range res.Conflicts {
+	for _, c := range res.Init.Conflicts {
 		errMsgs = append(
 			errMsgs,
 			fmt.Sprintf(
@@ -337,17 +396,23 @@ func collectInitDiagnostics(res project.InitResult) ([]string, []string) {
 }
 
 // writeInitHumanSummary writes human-readable output and hints for "ars init".
-func writeInitHumanSummary(env *runEnv, res project.InitResult, warnings []string) error {
+func writeInitHumanSummary(env *runEnv, res syncer.InitAdoptResult, warnings []string) error {
 	prefix := ""
 	if env.global.DryRun {
 		prefix = dryRunPrefix
+	}
+
+	for _, s := range res.ImportResults {
+		if _, err := fmt.Fprintln(env.stdout, formatImportSkillLine(prefix, s)); err != nil {
+			return fmt.Errorf("write init output: %w", err)
+		}
 	}
 
 	if _, err := fmt.Fprintf(
 		env.stdout,
 		"%sInitialized %s\n",
 		prefix,
-		res.ManifestPath,
+		res.Init.ManifestPath,
 	); err != nil {
 		return fmt.Errorf("write init output: %w", err)
 	}

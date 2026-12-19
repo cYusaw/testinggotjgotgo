@@ -245,7 +245,18 @@ func buildInitManifest(
 	m.Profiles = profiles
 
 	if len(opts.ExtraEnabled) > 0 {
-		m.Enabled = sortedUniqueStrings(opts.ExtraEnabled)
+		prov := SkillProfileProvenance(m, cfg)
+		filtered := make([]string, 0, len(opts.ExtraEnabled))
+
+		for _, name := range sortedUniqueStrings(opts.ExtraEnabled) {
+			if len(prov[name]) > 0 {
+				continue
+			}
+
+			filtered = append(filtered, name)
+		}
+
+		m.Enabled = filtered
 	}
 
 	if opts.IgnoreMode != "" {
@@ -457,4 +468,16 @@ func PreflightInitManifest(manifestPath string, force bool) error {
 // precedence: explicit --targets -> config.json defaultTargets -> [".agents/skills"].
 func ResolveInitTargets(explicit []string, cfg *schema.Config) ([]string, error) {
 	return resolveInitTargets(explicit, cfg)
+}
+
+// PreflightInitState validates target containment, symlink capability,
+// ignore-file health, and projects.json readability before any init mutations.
+func PreflightInitState(
+	ctx context.Context,
+	opts InitOptions,
+	projectRoot string,
+	targets, active []string,
+	effectiveMode string,
+) error {
+	return preflightInitState(ctx, opts, projectRoot, targets, active, effectiveMode)
 }

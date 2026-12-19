@@ -86,14 +86,15 @@ type SyncOptions struct {
 
 // SyncResult summarizes the outcome of Sync across one or all projects.
 type SyncResult struct {
-	DryRun        bool
-	AllProjects   bool
-	EmptyRegistry bool
-	Projects      []ProjectSyncResult
-	Actions       []SyncAction
-	Warnings      []string
-	Errors        []string
-	HasFindings   bool
+	DryRun          bool
+	AllProjects     bool
+	EmptyRegistry   bool
+	Projects        []ProjectSyncResult
+	Actions         []SyncAction
+	Warnings        []string
+	Errors          []string
+	HasFindings     bool
+	HasRuntimeError bool
 }
 
 // syncProjectTarget holds a loaded project ready for reconciliation.
@@ -367,6 +368,12 @@ func collectDesiredFetches(
 	conflicted := make(map[string]bool)
 
 	for _, t := range targets {
+		for _, srcSkill := range slices.Sorted(maps.Keys(t.manifest.Sources)) {
+			if _, err := validateAndParseManifestSource(srcSkill, t.manifest.Sources[srcSkill]); err != nil {
+				return nil, err
+			}
+		}
+
 		resolved := project.ResolveActive(t.manifest, cfg)
 		for _, skillName := range resolved.Active {
 			if isSkillInstalledInStore(homeDir, skillName, lf) {
@@ -397,7 +404,7 @@ func collectDesiredFetches(
 					canonicalURL: gitx.CanonicalRepoURL(parsed.RepoURL),
 					subpath:      parsed.Subpath,
 					ref:          parsed.Ref,
-					pinned:       srcEntry.Ref != "",
+					pinned:       parsed.Ref != "",
 					projects:     []string{t.root},
 				}
 
@@ -684,19 +691,7 @@ func stageFetchedSkill(
 // d.subpath when set, or multi-skill discovery matching d.skill otherwise.
 func locateFetchedSkillDir(checkoutDir string, d desiredFetch) (string, string, error) {
 	if d.subpath != "" {
-		cleanSub := filepath.Clean(filepath.FromSlash(d.subpath))
-		if filepath.IsAbs(cleanSub) || strings.HasPrefix(cleanSub, "..") {
-			return "", "", fmt.Errorf("subpath %q escapes checkout directory", d.subpath)
-		}
-
-		candDir := filepath.Join(checkoutDir, cleanSub)
-
-		info, err := os.Stat(filepath.Join(candDir, "SKILL.md"))
-		if err != nil || info.IsDir() {
-			return "", "", fmt.Errorf("skill %q not found at subpath %q in %s", d.skill, d.subpath, d.canonicalURL)
-		}
-
-		return candDir, filepath.Base(candDir), nil
+		return locateSubpathSkillDir(checkoutDir, d)
 	}
 
 	discovered, err := library.DiscoverSkills(checkoutDir, library.DiscoverSourceInfo{
@@ -721,6 +716,39 @@ func locateFetchedSkillDir(checkoutDir string, d desiredFetch) (string, string, 
 	}
 
 	return matched[0].AbsDir, matched[0].DirName, nil
+}
+
+// locateSubpathSkillDir resolves d.subpath inside checkoutDir while enforcing
+// symlink containment strictly within checkoutDir.
+func locateSubpathSkillDir(checkoutDir string, d desiredFetch) (string, string, error) {
+	cleanSub := filepath.Clean(filepath.FromSlash(d.subpath))
+	if filepath.IsAbs(cleanSub) || strings.HasPrefix(cleanSub, "..") {
+		return "", "", fmt.Errorf("%w: subpath %q escapes checkout directory", fsx.ErrPathEscape, d.subpath)
+	}
+
+	candDir := filepath.Join(checkoutDir, cleanSub)
+
+	resolvedCheckout, err := filepath.EvalSymlinks(checkoutDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve checkout directory: %w", err)
+	}
+
+	resolvedCand, err := filepath.EvalSymlinks(candDir)
+	if err != nil {
+		return "", "", fmt.Errorf("skill %q not found at subpath %q in %s", d.skill, d.subpath, d.canonicalURL)
+	}
+
+	relCheck, err := filepath.Rel(resolvedCheckout, resolvedCand)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("%w: subpath %q escapes checkout directory", fsx.ErrPathEscape, d.subpath)
+	}
+
+	info, err := os.Stat(filepath.Join(resolvedCand, "SKILL.md"))
+	if err != nil || info.IsDir() {
+		return "", "", fmt.Errorf("skill %q not found at subpath %q in %s", d.skill, d.subpath, d.canonicalURL)
+	}
+
+	return resolvedCand, filepath.Base(candDir), nil
 }
 
 // inspectFetchedSkill collects file count, total bytes, executable file paths,
@@ -861,7 +889,23 @@ func commitSync(
 			now,
 		)
 		if err != nil {
-			return SyncResult{}, err
+			if !opts.AllProjects {
+				return SyncResult{}, err
+			}
+
+			errMsg := fmt.Sprintf("%s: %v", t.root, err)
+			res.Projects = append(res.Projects, ProjectSyncResult{
+				Path:     t.root,
+				Status:   ProjectStatusError,
+				Detail:   err.Error(),
+				Actions:  make([]SyncAction, 0),
+				Warnings: make([]string, 0),
+				Errors:   []string{errMsg},
+			})
+			res.Errors = append(res.Errors, errMsg)
+			res.HasRuntimeError = true
+
+			continue
 		}
 
 		res.Projects = append(res.Projects, projRes)

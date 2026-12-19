@@ -108,6 +108,15 @@ func validateImportFlags(parsed *ParsedFlags) error {
 		}
 	}
 
+	for _, sk := range parsed.StringSlices[flagSkill] {
+		if strings.TrimSpace(sk) == "" {
+			return &UsageError{
+				Message: "--skill cannot be empty",
+				Hint:    "Pass a non-empty skill name, relative subpath, or directory name.",
+			}
+		}
+	}
+
 	if mode, ok := parsed.Strings[flagOnConflict]; ok {
 		if !library.IsValidConflictMode(mode) {
 			return &UsageError{
@@ -276,7 +285,46 @@ func mapImportError(env *runEnv, err error) error {
 		return &UsageError{Message: err.Error(), Hint: hintConflictVals}
 	}
 
+	if mapped := mapImportUsageError(err); mapped != nil {
+		return mapped
+	}
+
 	return mapLibraryError(err)
+}
+
+// mapImportUsageError maps library discovery, selector, and naming errors to
+// *UsageError (exit 2), returning nil for non-usage errors.
+func mapImportUsageError(err error) error {
+	if _, ok := errors.AsType[*library.NoSkillsFoundError](err); ok {
+		return &UsageError{
+			Message: err.Error(),
+			Hint:    "Pass a skill directory containing SKILL.md or a parent directory of skills.",
+		}
+	}
+
+	if _, ok := errors.AsType[*library.NameOverrideMultipleError](err); ok {
+		return &UsageError{
+			Message: err.Error(),
+			Hint:    "Use --skill <name> to select a single skill when passing --name.",
+		}
+	}
+
+	if _, ok := errors.AsType[*library.DuplicateStoreNameError](err); ok {
+		return &UsageError{
+			Message: err.Error(),
+			Hint:    "Import colliding skills individually using --skill <relpath> --name <alt>.",
+		}
+	}
+
+	if _, ok := errors.AsType[*library.SkillSelectorError](err); ok {
+		return &UsageError{Message: err.Error()}
+	}
+
+	if _, ok := errors.AsType[*library.SelectorFlagConflictError](err); ok {
+		return &UsageError{Message: err.Error()}
+	}
+
+	return nil
 }
 
 // writeImportOutput renders JSON or human-readable output for "ars import".
@@ -292,6 +340,24 @@ func writeImportOutput(env *runEnv, res library.ImportResult) error {
 		envelope := NewMutatingEnvelope("import", res.DryRun)
 		envelope.Actions = append(toLibraryActionItems(res.Actions), toActionItems(res.SymlinkActions)...)
 		envelope.Warnings = append(envelope.Warnings, res.Warnings...)
+
+		if res.OutsideProjectHint != "" {
+			envelope.Warnings = append(envelope.Warnings, res.OutsideProjectHint)
+		}
+
+		if res.EnableResult != nil {
+			for _, note := range res.EnableResult.PortabilityNotes {
+				envelope.Warnings = append(
+					envelope.Warnings,
+					fmt.Sprintf(
+						"Note: '%s' is %s (no remote source); teammates cannot install it via 'ars sync --fetch'.",
+						note.Skill,
+						note.Kind,
+					),
+				)
+			}
+		}
+
 		envelope.Errors = errMsgs
 
 		if err := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); err != nil {

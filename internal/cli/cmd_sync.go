@@ -207,6 +207,10 @@ func writeSyncOutput(env *runEnv, res syncer.SyncResult) error {
 		_, _ = fmt.Fprintf(env.stderr, "error: %s\n", msg)
 	}
 
+	if res.HasRuntimeError {
+		return &reportedExitError{code: ExitRuntime}
+	}
+
 	if res.HasFindings {
 		return &FindingsError{}
 	}
@@ -255,6 +259,10 @@ func writeSyncJSON(env *runEnv, res syncer.SyncResult) error {
 
 	if err := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); err != nil {
 		return err
+	}
+
+	if res.HasRuntimeError {
+		return &reportedExitError{code: ExitRuntime}
 	}
 
 	if res.HasFindings {

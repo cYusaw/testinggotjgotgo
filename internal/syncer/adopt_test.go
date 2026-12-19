@@ -234,3 +234,55 @@ func TestInitOfferAdoptAndYesNeverImpliesAdopt(t *testing.T) {
 		}
 	})
 }
+
+func TestInitWithAdoptMultiTargetRenameDeduplicatesIdenticalCopies(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	// Pre-populate store with alpha v1 so adoption triggers --on-conflict rename.
+	existing := filepath.Join(t.TempDir(), "alpha")
+	writeSkill(t, existing, "alpha", "Store v1")
+
+	if _, err := library.Import(t.Context(), library.ImportOptions{
+		HomeDir: homeDir,
+		Path:    existing,
+	}); err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+
+	// Place identical v2 copies of alpha in two configured targets.
+	writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "alpha"), "alpha", "Project v2")
+	writeSkill(t, filepath.Join(projDir, ".codex/skills", "alpha"), "alpha", "Project v2")
+
+	res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		HomeDir:    homeDir,
+		WorkDir:    projDir,
+		DirFlag:    projDir,
+		Targets:    []string{schema.DefaultTarget, ".codex/skills"},
+		Adopt:      true,
+		OnConflict: library.ConflictRename,
+		Yes:        true,
+	})
+	if err != nil {
+		t.Fatalf("InitWithAdopt failed: %v", err)
+	}
+
+	if !res.Adopted {
+		t.Fatal("expected Adopted=true")
+	}
+
+	lf, err := schema.LoadLockFile(library.LockFilePath(homeDir))
+	if err != nil {
+		t.Fatalf("load lockfile: %v", err)
+	}
+
+	if _, ok := lf.Skills["alpha-2"]; !ok {
+		t.Fatalf("expected alpha-2 in store, got %v", lf.Skills)
+	}
+
+	if _, dup := lf.Skills["alpha-3"]; dup {
+		t.Fatal("expected identical copies across targets to deduplicate to alpha-2 without creating alpha-3")
+	}
+}

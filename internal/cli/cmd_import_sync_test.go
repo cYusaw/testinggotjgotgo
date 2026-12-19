@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	testCmdImport = "import"
-	testCmdSync   = "sync"
+	testCmdImport      = "import"
+	testCmdSync        = "sync"
+	testFlagAllProj    = "--all-projects"
+	testFlagSkillShort = "-s"
 )
 
 func writeCLITestSkill(t *testing.T, dir, name, body string) {
@@ -228,7 +230,7 @@ func TestCLISyncAllProjectsJSONEmptyAndFlagConflicts(t *testing.T) {
 
 		code := runWithOptions(
 			t.Context(),
-			[]string{testCmdSync, "--all-projects", "-C", t.TempDir(), testFlagHome, t.TempDir()},
+			[]string{testCmdSync, testFlagAllProj, "-C", t.TempDir(), testFlagHome, t.TempDir()},
 			runOptions{
 				stdin:       strings.NewReader(""),
 				stdout:      &stdout,
@@ -249,7 +251,7 @@ func TestCLISyncAllProjectsJSONEmptyAndFlagConflicts(t *testing.T) {
 
 		code := runWithOptions(
 			t.Context(),
-			[]string{testCmdSync, "--all-projects", testFlagHome, t.TempDir()},
+			[]string{testCmdSync, testFlagAllProj, testFlagHome, t.TempDir()},
 			runOptions{
 				stdin:       strings.NewReader(""),
 				stdout:      &stdout,
@@ -305,7 +307,7 @@ func TestCLISyncAllProjectsPruneJSON(t *testing.T) {
 
 	code := runWithOptions(
 		t.Context(),
-		[]string{testCmdSync, "--all-projects", "--prune", testJSONArg, testFlagHome, homeDir},
+		[]string{testCmdSync, testFlagAllProj, "--prune", testJSONArg, testFlagHome, homeDir},
 		runOptions{
 			stdin:       strings.NewReader(""),
 			stdout:      &stdout,
@@ -329,5 +331,71 @@ func TestCLISyncAllProjectsPruneJSON(t *testing.T) {
 
 	if len(env.Actions) == 0 || env.Actions[0].Project == "" {
 		t.Fatalf("expected per-action project attribution, got %+v", env.Actions)
+	}
+}
+
+func TestCLIImportUsageExitCodes(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	emptyDir := t.TempDir()
+	multiDir := t.TempDir()
+	writeCLITestSkill(t, filepath.Join(multiDir, "one"), "one", "Skill one")
+	writeCLITestSkill(t, filepath.Join(multiDir, "two"), "two", "Skill two")
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "empty dir", args: []string{testCmdImport, emptyDir, testFlagHome, homeDir}},
+		{name: "name override with multiple skills", args: []string{testCmdImport, multiDir, "--name", "alt", testFlagHome, homeDir}},
+		{name: "empty skill selector", args: []string{testCmdImport, multiDir, testFlagSkillShort, "", testFlagHome, homeDir}},
+		{name: "unknown skill selector", args: []string{testCmdImport, multiDir, testFlagSkillShort, "missing", testFlagHome, homeDir}},
+		{name: "skill and all mutually exclusive", args: []string{testCmdImport, multiDir, testFlagSkillShort, "one", "--all", testFlagHome, homeDir}},
+		{name: "move outside project", args: []string{testCmdImport, multiDir, "--move", testFlagHome, homeDir, "-C", emptyDir}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var stdout, stderr bytes.Buffer
+
+			code := runWithOptions(t.Context(), tc.args, runOptions{
+				stdin:       strings.NewReader(""),
+				stdout:      &stdout,
+				stderr:      &stderr,
+				stdinIsTTY:  new(false),
+				stdoutIsTTY: new(false),
+			})
+			if code != ExitUsage {
+				t.Fatalf("expected exit 2 for %s, got %d (stderr=%s)", tc.name, code, stderr.String())
+			}
+		})
+	}
+}
+
+func TestCLISyncEmptyRegistryJSONIncludesProjectsKey(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+
+	code := runWithOptions(
+		t.Context(),
+		[]string{testCmdSync, testFlagAllProj, testJSONArg, testFlagHome, t.TempDir()},
+		runOptions{
+			stdin:       strings.NewReader(""),
+			stdout:      &stdout,
+			stderr:      &stderr,
+			stdinIsTTY:  new(false),
+			stdoutIsTTY: new(false),
+		},
+	)
+	if code != ExitOK {
+		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
+	}
+
+	if !strings.Contains(stdout.String(), `"projects":[]`) {
+		t.Fatalf("expected projects:[] key in JSON output, got %s", stdout.String())
 	}
 }

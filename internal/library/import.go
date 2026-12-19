@@ -1001,25 +1001,7 @@ func resolveImportConflictItem(
 		return item, nil
 
 	case ConflictRename:
-		if chosenName == "" {
-			chosenName = nextAvailableRename(item.finalName, reserved)
-		}
-
-		if err := naming.ValidateSkillName(chosenName); err != nil {
-			return importPlanItem{}, &InvalidSkillNameError{Name: chosenName, Err: err}
-		}
-
-		item.finalName = chosenName
-		item.originalName = item.candidate.DirName
-		item.status = ImportStatusRenamed
-		reserved[chosenName] = struct{}{}
-		liveByName[chosenName] = item.contentHash
-
-		if _, exists := liveByHash[item.contentHash]; !exists {
-			liveByHash[item.contentHash] = chosenName
-		}
-
-		return item, nil
+		return applyImportRename(item, chosenName, liveByName, liveByHash, reserved)
 
 	case ConflictReplace:
 		item.status = ImportStatusReplaced
@@ -1039,6 +1021,42 @@ func resolveImportConflictItem(
 	default:
 		return importPlanItem{}, &InvalidConflictModeError{Mode: string(mode)}
 	}
+}
+
+// applyImportRename validates chosenName against reserved names and configures
+// item as a renamed import.
+func applyImportRename(
+	item importPlanItem,
+	chosenName string,
+	liveByName, liveByHash map[string]string,
+	reserved map[string]struct{},
+) (importPlanItem, error) {
+	if chosenName == "" {
+		chosenName = nextAvailableRename(item.finalName, reserved)
+	}
+
+	if err := naming.ValidateSkillName(chosenName); err != nil {
+		return importPlanItem{}, &InvalidSkillNameError{Name: chosenName, Err: err}
+	}
+
+	if _, used := reserved[chosenName]; used {
+		return importPlanItem{}, &DuplicateStoreNameError{
+			StoreName: chosenName,
+			RelPaths:  []string{cmp.Or(item.candidate.RelSubpath, item.candidate.DirName)},
+		}
+	}
+
+	item.finalName = chosenName
+	item.originalName = item.candidate.DirName
+	item.status = ImportStatusRenamed
+	reserved[chosenName] = struct{}{}
+	liveByName[chosenName] = item.contentHash
+
+	if _, exists := liveByHash[item.contentHash]; !exists {
+		liveByHash[item.contentHash] = chosenName
+	}
+
+	return item, nil
 }
 
 // computeLiveStoreHashes computes live content hashes for all existing skills
@@ -1545,6 +1563,11 @@ func applyImportMoveUpdates(
 		return nil
 	}
 
+	cfg, lf, manifest, err := preflightMoveUpdateState(opts.HomeDir, moveCtx)
+	if err != nil {
+		return err
+	}
+
 	for _, item := range plan {
 		if item.status == ImportStatusSkipped {
 			continue
@@ -1553,21 +1576,6 @@ func applyImportMoveUpdates(
 		if err := removeMovedOriginal(item.candidate.AbsDir, item.sourceIsLink); err != nil {
 			return err
 		}
-	}
-
-	cfg, err := schema.LoadConfig(ConfigFilePath(opts.HomeDir))
-	if err != nil {
-		return fmt.Errorf("load config: %w", err)
-	}
-
-	lf, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
-	if err != nil {
-		return fmt.Errorf("load lockfile: %w", err)
-	}
-
-	manifest, err := schema.LoadManifest(moveCtx.manifestPath)
-	if err != nil {
-		return fmt.Errorf("reload manifest: %w", err)
 	}
 
 	addSkillsToManifest(manifest, cfg, importedNames)
@@ -1619,6 +1627,38 @@ func applyImportMoveUpdates(
 	}
 
 	return nil
+}
+
+// preflightMoveUpdateState checks manifest writability and symlink capability
+// and reloads config, lockfile, and manifest before removing moved originals.
+func preflightMoveUpdateState(
+	homeDir string,
+	moveCtx *moveProjectContext,
+) (*schema.Config, *schema.LockFile, *schema.Manifest, error) {
+	if err := schema.CheckManifestWritable(moveCtx.manifestPath); err != nil {
+		return nil, nil, nil, fmt.Errorf("check manifest writable: %w", err)
+	}
+
+	if err := fsx.CheckSymlinkCapability(moveCtx.projectRoot); err != nil {
+		return nil, nil, nil, err
+	}
+
+	cfg, err := schema.LoadConfig(ConfigFilePath(homeDir))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("load config: %w", err)
+	}
+
+	lf, err := schema.LoadLockFile(LockFilePath(homeDir))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("load lockfile: %w", err)
+	}
+
+	manifest, err := schema.LoadManifest(moveCtx.manifestPath)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("reload manifest: %w", err)
+	}
+
+	return cfg, lf, manifest, nil
 }
 
 // removeMovedOriginal removes a moved skill directory or unlinks an unmanaged

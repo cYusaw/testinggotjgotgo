@@ -32,7 +32,7 @@ type MutatingEnvelope struct {
 	Command  string          `json:"command"`
 	DryRun   bool            `json:"dryRun"`
 	Actions  []ActionItem    `json:"actions"`
-	Projects []ProjectResult `json:"projects,omitempty"`
+	Projects []ProjectResult `json:"projects,omitzero"`
 	Warnings []string        `json:"warnings"`
 	Errors   []string        `json:"errors"`
 }

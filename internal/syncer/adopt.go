@@ -128,7 +128,42 @@ func InitWithAdopt(ctx context.Context, opts InitAdoptOptions) (InitAdoptResult,
 		}, nil
 	}
 
+	if err := preflightAdoptProjectState(ctx, opts, cfg, projectRoot, targets); err != nil {
+		return InitAdoptResult{}, err
+	}
+
 	return executeInitWithAdoption(ctx, opts, projectRoot, unmanaged, nowFn)
+}
+
+// preflightAdoptProjectState verifies target containment, symlink capability,
+// Git hygiene, and registry health before adoption mutates the store or targets.
+func preflightAdoptProjectState(
+	ctx context.Context,
+	opts InitAdoptOptions,
+	cfg *schema.Config,
+	projectRoot string,
+	targets []string,
+) error {
+	m := schema.NewManifest()
+	m.Targets = targets
+
+	if opts.IgnoreMode != "" {
+		m.IgnoreMode = new(opts.IgnoreMode)
+	}
+
+	effectiveMode, _ := project.ResolveIgnoreMode(m, cfg)
+	initOpts := project.InitOptions{
+		HomeDir:    opts.HomeDir,
+		WorkDir:    opts.WorkDir,
+		DirFlag:    opts.DirFlag,
+		Targets:    targets,
+		Profiles:   opts.Profiles,
+		IgnoreMode: opts.IgnoreMode,
+		Force:      opts.Force,
+		DryRun:     opts.DryRun,
+	}
+
+	return project.PreflightInitState(ctx, initOpts, projectRoot, targets, []string{"preflight"}, effectiveMode)
 }
 
 // validateInitAdoptOptions checks upfront flag rules for InitWithAdopt.
@@ -141,6 +176,10 @@ func validateInitAdoptOptions(opts InitAdoptOptions) error {
 		if !library.IsValidConflictMode(string(opts.OnConflict)) {
 			return &library.InvalidConflictModeError{Mode: string(opts.OnConflict)}
 		}
+	}
+
+	if opts.IgnoreMode != "" && !schema.IsValidIgnoreMode(opts.IgnoreMode) {
+		return fmt.Errorf("invalid ignoreMode %q (must be exclude, gitignore, or none)", opts.IgnoreMode)
 	}
 
 	return nil
@@ -207,46 +246,9 @@ func executeInitWithAdoption(
 		Errors:        make([]string, 0),
 	}
 
-	adoptedNames := make([]string, 0, len(unmanaged))
-	adoptedPaths := make(map[string]struct{}, len(unmanaged))
-
-	for _, u := range unmanaged {
-		impRes, err := library.Import(ctx, library.ImportOptions{
-			HomeDir:           opts.HomeDir,
-			Path:              u.AbsPath,
-			Move:              true,
-			Yes:               true,
-			DryRun:            opts.DryRun,
-			OnConflict:        opts.OnConflict,
-			OmitSourcePath:    true,
-			SkipProjectUpdate: true,
-			Now:               nowFn,
-			ResolveConflict:   opts.ResolveConflict,
-		})
-		if err != nil {
-			return InitAdoptResult{}, err
-		}
-
-		res.ImportResults = append(res.ImportResults, impRes.Skills...)
-		res.SkippedCount += impRes.SkippedCount
-		res.ImportActions = append(res.ImportActions, impRes.Actions...)
-		res.Warnings = append(res.Warnings, impRes.Warnings...)
-		res.Errors = append(res.Errors, impRes.Errors...)
-
-		for _, s := range impRes.Skills {
-			if s.Status == library.ImportStatusSkipped {
-				continue
-			}
-
-			adoptedNames = append(adoptedNames, s.Skill)
-			adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
-
-			if !opts.DryRun {
-				if err := removeAdoptedOriginal(u); err != nil {
-					return InitAdoptResult{}, err
-				}
-			}
-		}
+	adoptedNames, adoptedPaths, err := importAdoptedSkills(ctx, opts, unmanaged, nowFn, &res)
+	if err != nil {
+		return InitAdoptResult{}, err
 	}
 
 	initRes, err := runLockedProjectInit(ctx, opts, adoptedNames, nowFn())
@@ -263,6 +265,112 @@ func executeInitWithAdoption(
 	res.Init = initRes
 
 	return res, nil
+}
+
+// adoptDedupKey groups identical unmanaged skill copies discovered across
+// multiple targets so --on-conflict rename creates a single store entry.
+type adoptDedupKey struct {
+	name        string
+	contentHash string
+}
+
+// importAdoptedSkills imports all discovered unmanaged skills into the store,
+// deduplicating identical (name, contentHash) copies across targets.
+func importAdoptedSkills(
+	ctx context.Context,
+	opts InitAdoptOptions,
+	unmanaged []project.UnmanagedSkill,
+	nowFn func() time.Time,
+	res *InitAdoptResult,
+) ([]string, map[string]struct{}, error) {
+	adoptedNames := make([]string, 0, len(unmanaged))
+	adoptedPaths := make(map[string]struct{}, len(unmanaged))
+	seenInBatch := make(map[adoptDedupKey]string, len(unmanaged))
+
+	for _, u := range unmanaged {
+		hash := hashUnmanagedSkillBestEffort(u.AbsPath)
+		key := adoptDedupKey{name: u.Name, contentHash: hash}
+
+		if existingName, dup := seenInBatch[key]; hash != "" && dup {
+			adoptedNames = append(adoptedNames, existingName)
+			adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
+			res.ImportResults = append(res.ImportResults, library.ImportSkillResult{
+				Skill:       existingName,
+				SourceDir:   u.AbsPath,
+				Target:      u.Target,
+				Kind:        schema.KindLocal,
+				Status:      library.ImportStatusDeduplicated,
+				ContentHash: hash,
+			})
+
+			if !opts.DryRun {
+				if err := removeAdoptedOriginal(u); err != nil {
+					return nil, nil, err
+				}
+			}
+
+			continue
+		}
+
+		impRes, err := library.Import(ctx, library.ImportOptions{
+			HomeDir:           opts.HomeDir,
+			Path:              u.AbsPath,
+			Move:              true,
+			Yes:               true,
+			DryRun:            opts.DryRun,
+			OnConflict:        opts.OnConflict,
+			OmitSourcePath:    true,
+			SkipProjectUpdate: true,
+			Now:               nowFn,
+			ResolveConflict:   opts.ResolveConflict,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+
+		res.ImportResults = append(res.ImportResults, impRes.Skills...)
+		res.SkippedCount += impRes.SkippedCount
+		res.ImportActions = append(res.ImportActions, impRes.Actions...)
+		res.Warnings = append(res.Warnings, impRes.Warnings...)
+		res.Errors = append(res.Errors, impRes.Errors...)
+
+		for _, s := range impRes.Skills {
+			if s.Status == library.ImportStatusSkipped {
+				continue
+			}
+
+			if hash != "" {
+				seenInBatch[key] = s.Skill
+			}
+
+			adoptedNames = append(adoptedNames, s.Skill)
+			adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
+
+			if !opts.DryRun {
+				if err := removeAdoptedOriginal(u); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+	}
+
+	return adoptedNames, adoptedPaths, nil
+}
+
+// hashUnmanagedSkillBestEffort returns the content hash of absPath, or empty
+// string if hashing fails (which will be surfaced by library.Import validation).
+func hashUnmanagedSkillBestEffort(absPath string) string {
+	realDir, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return ""
+	}
+
+	h, err := fsx.HashSkillDir(realDir)
+	if err != nil {
+		return ""
+	}
+
+	return h
 }
 
 // confirmAdoptGitTracked performs a single combined Git-tracking check across

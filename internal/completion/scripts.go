@@ -126,7 +126,7 @@ _ars_dynamic() {
           continue
         fi
         ;;
-      --home=*|--cwd=*)
+      --home=*|--cwd=*|-C=*)
         ctx_args+=("${COMP_WORDS[i]}")
         ;;
     esac
@@ -299,9 +299,9 @@ _ars() {
     config)
       if [[ -z "$subcmd" ]]; then
         COMPREPLY=( $(compgen -W "list get set add rm remove unset path" -- "$cur") )
-      elif [[ "$prev" == "lint.ignoreRules" ]]; then
+      elif [[ "$prev" == "lint.ignoreRules" && ( "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" ) ]]; then
         COMPREPLY=( $(compgen -W "{{LINT_RULES}}" -- "$cur") )
-      elif [[ "$prev" == "ignoreMode" ]]; then
+      elif [[ "$prev" == "ignoreMode" && ( "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" ) ]]; then
         COMPREPLY=( $(compgen -W "{{IGNORE_MODES}}" -- "$cur") )
       elif [[ $pos_after_sub -eq 0 && ( "$subcmd" == "get" || "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" || "$subcmd" == "unset" ) ]]; then
         COMPREPLY=( $(compgen -W "{{CONFIG_KEYS}}" -- "$cur") )
@@ -328,7 +328,7 @@ _ars_dynamic() {
           continue
         fi
         ;;
-      --home=*|--cwd=*)
+      --home=*|--cwd=*|-C=*)
         ctx_args+=("${words[i]}")
         ;;
     esac
@@ -466,9 +466,9 @@ _ars() {
     config)
       if [[ -z "$subcmd" ]]; then
         compadd -- list get set add rm remove unset path
-      elif [[ "$prev" == "lint.ignoreRules" ]]; then
+      elif [[ "$prev" == "lint.ignoreRules" && ( "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" ) ]]; then
         compadd -a lint_rules
-      elif [[ "$prev" == "ignoreMode" ]]; then
+      elif [[ "$prev" == "ignoreMode" && ( "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" ) ]]; then
         compadd -a ignore_modes
       elif (( pos_after_sub == 0 )) && [[ "$subcmd" == "get" || "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" || "$subcmd" == "unset" ]]; then
         compadd -a config_keys
@@ -497,7 +497,7 @@ function __ars_dynamic --argument-names topic
           continue
         end
       # end flag value check
-      case '--home=*' '--cwd=*'
+      case '--home=*' '--cwd=*' '-C=*'
         set -a ctx_args $tok
     end
     set i (math $i + 1)
@@ -576,8 +576,8 @@ complete -c ars -n '__ars_no_subcmd targets target' -a 'list add rm remove'
 complete -c ars -n '__ars_no_subcmd profile profiles' -a 'list show create add rm remove delete'
 complete -c ars -n '__ars_no_subcmd config' -a 'list get set add rm remove unset path'
 complete -c ars -n '__ars_is_subcmd config get set add rm remove unset; and test (__ars_pos_count) -eq 2' -a '{{CONFIG_KEYS}}'
-complete -c ars -n '__ars_is_cmd config; and __ars_prev_is lint.ignoreRules' -a '{{LINT_RULES}}'
-complete -c ars -n '__ars_is_cmd config; and __ars_prev_is ignoreMode' -a '{{IGNORE_MODES}}'
+complete -c ars -n '__ars_is_subcmd config set add rm remove; and __ars_prev_is lint.ignoreRules' -a '{{LINT_RULES}}'
+complete -c ars -n '__ars_is_subcmd config set add rm remove; and __ars_prev_is ignoreMode' -a '{{IGNORE_MODES}}'
 
 # add
 complete -c ars -n '__ars_is_cmd add' -F
@@ -732,7 +732,7 @@ Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
             $i++
             continue
         }
-        if ($tok.StartsWith('--home=') -or $tok.StartsWith('--cwd=')) {
+        if ($tok.StartsWith('--home=') -or $tok.StartsWith('--cwd=') -or $tok.StartsWith('-C=')) {
             $ctxArgs += $tok
         }
     }
@@ -831,8 +831,8 @@ Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
                 }
                 'config' {
                     if (-not $subcmd) { $candidates = @('list','get','set','add','rm','remove','unset','path') }
-                    elseif ($prev -eq 'lint.ignoreRules') { $candidates = $lintRules }
-                    elseif ($prev -eq 'ignoreMode') { $candidates = $ignoreModes }
+                    elseif ($prev -eq 'lint.ignoreRules' -and $subcmd -in @('set','add','rm','remove')) { $candidates = $lintRules }
+                    elseif ($prev -eq 'ignoreMode' -and $subcmd -in @('set','add','rm','remove')) { $candidates = $ignoreModes }
                     elseif ($posAfterSub -eq 0 -and $subcmd -in @('get','set','add','rm','remove','unset')) { $candidates = $configKeys }
                 }
             }

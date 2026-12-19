@@ -41,6 +41,8 @@ func TestCompletionCommand_AllShellsAndErrors(t *testing.T) {
 	}{
 		{name: "missing shell", args: []string{cmdCompletionName}},
 		{name: "unknown shell", args: []string{cmdCompletionName, "csh"}},
+		{name: "uppercase shell", args: []string{cmdCompletionName, "BASH"}},
+		{name: "extra args", args: []string{cmdCompletionName, "bash", "zsh"}},
 		{name: "incompatible with json", args: []string{cmdCompletionName, "bash", testJSONArg}},
 	}
 

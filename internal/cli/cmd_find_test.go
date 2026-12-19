@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	testFlagLimit = "--limit"
-	testFlagAdd   = "--add"
+	testFlagLimit       = "--limit"
+	testFlagOwner       = "--owner"
+	testFlagUninstalled = "--uninstalled"
+	testFlagAdd         = "--add"
 )
 
 func TestFindCommand_HumanAndJSON(t *testing.T) {
@@ -125,7 +127,7 @@ func TestFindCommand_TruncationNoteAndSuppression(t *testing.T) {
 	// Normal mode emits stderr truncation note.
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{cmdFindName, "test", "--owner", "target-org", testFlagLimit, "5"}, strings.NewReader(""), &stdout, &stderr)
+	code := Run(t.Context(), []string{cmdFindName, "test", testFlagOwner, "target-org", testFlagLimit, "5"}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitOK {
 		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr.String())
 	}
@@ -138,7 +140,7 @@ func TestFindCommand_TruncationNoteAndSuppression(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdFindName, "test", "--owner", "target-org", testFlagLimit, "5", testFlagQuiet}, strings.NewReader(""), &stdout, &stderr)
+	code = Run(t.Context(), []string{cmdFindName, "test", testFlagOwner, "target-org", testFlagLimit, "5", testFlagQuiet}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitOK {
 		t.Fatalf("--quiet exit = %d, want 0", code)
 	}
@@ -151,7 +153,7 @@ func TestFindCommand_TruncationNoteAndSuppression(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdFindName, "test", "--owner", "target-org", testFlagLimit, "5", testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code = Run(t.Context(), []string{cmdFindName, "test", testFlagOwner, "target-org", testFlagLimit, "5", testJSONArg}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitOK {
 		t.Fatalf("--json exit = %d, want 0", code)
 	}
@@ -311,7 +313,7 @@ func TestFindCommand_AddZeroUninstalledAndPickerAbort(t *testing.T) {
 	// --add --uninstalled with 0 surviving results exits 0 without opening picker.
 	var stdout, stderr bytes.Buffer
 
-	code := runWithOptions(t.Context(), []string{cmdFindName, "already", "--uninstalled", testFlagAdd}, runOptions{
+	code := runWithOptions(t.Context(), []string{cmdFindName, "already", testFlagUninstalled, testFlagAdd}, runOptions{
 		stdin:      strings.NewReader(""),
 		stdout:     &stdout,
 		stderr:     &stderr,
@@ -383,7 +385,7 @@ func TestFindCommand_JSONErrorEnvelopes(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdFindName, "react", testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code = Run(t.Context(), []string{cmdFindName, testQueryReact, testJSONArg}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitRuntime {
 		t.Fatalf("runtime --json exit = %d, want %d", code, ExitRuntime)
 	}
@@ -419,7 +421,7 @@ func TestFindCommand_UninstalledFlagHumanAndJSON(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{cmdFindName, "skill", "--uninstalled"}, strings.NewReader(""), &stdout, &stderr)
+	code := Run(t.Context(), []string{cmdFindName, "skill", testFlagUninstalled}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitOK {
 		t.Fatalf("human --uninstalled exit = %d, want 0 (stderr: %s)", code, stderr.String())
 	}
@@ -431,7 +433,7 @@ func TestFindCommand_UninstalledFlagHumanAndJSON(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdFindName, "skill", "--uninstalled", testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code = Run(t.Context(), []string{cmdFindName, "skill", testFlagUninstalled, testJSONArg}, strings.NewReader(""), &stdout, &stderr)
 	if code != ExitOK {
 		t.Fatalf("json --uninstalled exit = %d, want 0", code)
 	}
@@ -494,5 +496,62 @@ func TestFindCommand_AddPostPickerSelectionAndMergeExitCode(t *testing.T) {
 
 	if got := mergeFindAddExitCode(ExitUsage, ExitRuntime); got != ExitRuntime {
 		t.Errorf("mergeFindAddExitCode(Usage, Runtime) = %d, want %d", got, ExitRuntime)
+	}
+}
+
+func TestFindCommand_AdditionalFlagAndFormattingEdgeCases(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("q") {
+		case "-react":
+			_, _ = w.Write([]byte(`{"skills":[{"name":"solo-skill","source":"org/repo","installs":1}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"skills":[]}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	homeDir := t.TempDir()
+	t.Setenv(skillssh.EnvBaseURL, srv.URL)
+	t.Setenv("ARS_HOME", homeDir)
+
+	usageCases := [][]string{
+		{cmdFindName, testQueryReact, testFlagLimit, "-1"},
+		{cmdFindName, testQueryReact, testFlagLimit, "abc"},
+		{cmdFindName, testQueryReact, testFlagOwner, ""},
+		{cmdFindName, testQueryReact, "hooks"},
+	}
+
+	for _, args := range usageCases {
+		var stdout, stderr bytes.Buffer
+
+		code := Run(t.Context(), args, strings.NewReader(""), &stdout, &stderr)
+		if code != ExitUsage {
+			t.Errorf("Run(%v) exit = %d, want %d (stderr: %s)", args, code, ExitUsage, stderr.String())
+		}
+	}
+
+	// Double-dash before leading-dash query and singular "1 install" grammar.
+	var stdout, stderr bytes.Buffer
+
+	code := Run(t.Context(), []string{cmdFindName, "--", "-react"}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("find -- -react exit = %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+
+	if !strings.Contains(stdout.String(), "(1 install)") {
+		t.Errorf("stdout = %q, want singular (1 install)", stdout.String())
+	}
+
+	// Non-add --uninstalled with 0 results prints uninstalled-specific message.
+	stdout.Reset()
+	stderr.Reset()
+
+	code = Run(t.Context(), []string{cmdFindName, "nothing", testFlagUninstalled}, strings.NewReader(""), &stdout, &stderr)
+	if code != ExitOK {
+		t.Fatalf("find --uninstalled empty exit = %d, want 0", code)
+	}
+
+	if !strings.Contains(stdout.String(), "No uninstalled skills found") {
+		t.Errorf("stdout = %q, want No uninstalled skills found", stdout.String())
 	}
 }

@@ -123,7 +123,7 @@ func runFind(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return runFindInteractiveAdd(ctx, env, homeDir, res, parsed.Bools[flagUninstalled], enable)
 	}
 
-	return writeFindHuman(env, res)
+	return writeFindHuman(env, res, parsed.Bools[flagUninstalled])
 }
 
 // parseFindArgs validates positional arguments, flags, and mode combinations.
@@ -203,15 +203,13 @@ func mapFindError(err error) error {
 }
 
 // writeFindHuman renders search results in human-readable form.
-func writeFindHuman(env *runEnv, res *skillssh.SearchResult) error {
+func writeFindHuman(env *runEnv, res *skillssh.SearchResult, uninstalledOnly bool) error {
 	if env.global.Quiet {
 		return nil
 	}
 
 	if len(res.Results) == 0 {
-		_, err := fmt.Fprintf(env.stdout, "No skills found matching %q.\n", res.Query)
-
-		return err
+		return writeFindEmpty(env, res.Query, uninstalledOnly)
 	}
 
 	for _, item := range res.Results {
@@ -222,10 +220,10 @@ func writeFindHuman(env *runEnv, res *skillssh.SearchResult) error {
 
 		if _, err := fmt.Fprintf(
 			env.stdout,
-			"%s  %s  (%d installs)%s\n  %s\n  ars add %s\n",
+			"%s  %s  (%s)%s\n  %s\n  ars add %s\n",
 			item.Name,
 			item.Source,
-			item.Installs,
+			formatInstallCount(item.Installs),
 			badge,
 			item.URL,
 			item.URL,
@@ -248,7 +246,7 @@ func runFindInteractiveAdd(
 	enable bool,
 ) error {
 	if len(res.Results) == 0 {
-		return writeFindAddEmpty(env, res.Query, uninstalledOnly)
+		return writeFindEmpty(env, res.Query, uninstalledOnly)
 	}
 
 	items := buildFindPickerItems(res)
@@ -379,8 +377,8 @@ func mergeFindAddExitCode(current, next int) int {
 	return next
 }
 
-// writeFindAddEmpty prints the empty-result message for find --add unless quiet.
-func writeFindAddEmpty(env *runEnv, query string, uninstalledOnly bool) error {
+// writeFindEmpty prints the empty-result message for find unless quiet.
+func writeFindEmpty(env *runEnv, query string, uninstalledOnly bool) error {
 	if env.global.Quiet {
 		return nil
 	}
@@ -408,9 +406,18 @@ func buildFindPickerItems(res *skillssh.SearchResult) []PickerItem {
 		items = append(items, PickerItem{
 			Name:  r.Name,
 			Badge: badge,
-			Meta:  fmt.Sprintf("%s (%d installs)", r.Source, r.Installs),
+			Meta:  fmt.Sprintf("%s (%s)", r.Source, formatInstallCount(r.Installs)),
 		})
 	}
 
 	return items
+}
+
+// formatInstallCount formats an install count with singular/plural grammar.
+func formatInstallCount(n int) string {
+	if n == 1 {
+		return "1 install"
+	}
+
+	return fmt.Sprintf("%d installs", n)
 }

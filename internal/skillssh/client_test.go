@@ -707,3 +707,43 @@ func TestIsSkillInstalled_SubpathAndNonGitHubEdgeCases(t *testing.T) {
 		t.Error("expected dot subpath not to match unrelated skill")
 	}
 }
+
+func TestClient_Search_ExactMaxResponseBytesAndPathPrefix(t *testing.T) {
+	t.Parallel()
+
+	var gotPath string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		prefix := `{"skills":[{"name":"exact-skill","source":"org/repo","installs":1}]}`
+		padLen := MaxResponseBytes - len(prefix)
+
+		buf := make([]byte, MaxResponseBytes)
+		copy(buf, prefix)
+
+		for i := len(prefix); i < len(prefix)+padLen; i++ {
+			buf[i] = ' '
+		}
+
+		_, _ = w.Write(buf)
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := NewClient(ClientOptions{BaseURL: srv.URL + "/v1/prefix/"})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	res, err := client.Search(t.Context(), SearchOptions{Query: "exact"})
+	if err != nil {
+		t.Fatalf("Search at exact MaxResponseBytes: %v", err)
+	}
+
+	if gotPath != "/v1/prefix/api/search" {
+		t.Errorf("request path = %q, want /v1/prefix/api/search", gotPath)
+	}
+
+	if len(res.Results) != 1 || res.Results[0].Name != "exact-skill" {
+		t.Errorf("Results = %+v, want [exact-skill]", res.Results)
+	}
+}

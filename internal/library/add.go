@@ -705,7 +705,7 @@ func runRemoteReviewIfNeeded(opts AddOptions, src resolvedAddSource, plans []pla
 
 	if opts.ReviewRemote == nil {
 		return &RemoteReviewRequiredError{
-			Hint: fmt.Sprintf("re-run with '--yes': ars add %s --yes", opts.RawSource),
+			Hint: fmt.Sprintf("re-run with '--yes': ars add %s --yes", ShellQuoteArg(opts.RawSource)),
 		}
 	}
 
@@ -838,7 +838,7 @@ func executeAdd(
 	}
 
 	if err := applyAddEnableOutcome(ctx, opts, skillNames, skillKinds, now, &res); err != nil {
-		return AddResult{}, err
+		return res, err
 	}
 
 	return res, nil

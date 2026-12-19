@@ -386,7 +386,7 @@ func writeRemoveJSON(env *runEnv, res library.RemoveResult) error {
 		for _, p := range item.AffectedProjects {
 			envelope.Projects = append(envelope.Projects, ProjectResult{
 				Path:   p,
-				Status: projectStatusSynced,
+				Status: "stale",
 				Detail: fmt.Sprintf("references removed store skill %q", item.Skill),
 			})
 		}

@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"ars/internal/library"
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -291,5 +293,60 @@ func TestCLI_AddRemoteDryRunAndVerboseAndRerunFlags(t *testing.T) {
 	)
 	if code != ExitUsage || !strings.Contains(stderr, "--home") || !strings.Contains(stderr, "--json") || !strings.Contains(stderr, "--yes") {
 		t.Fatalf("non-TTY rerun hint missing flags: code=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestCLI_EmitPartialAddResult(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	res := library.AddResult{
+		Skills: []library.AddSkillResult{
+			{Skill: "first-skill", Kind: "local", Status: "installed"},
+		},
+		Actions: []library.Action{
+			{Kind: "add", Target: "first-skill", Detail: "installed first-skill"},
+		},
+		Warnings: []string{"partial warning"},
+	}
+	cause := errors.New("second skill failed")
+
+	if !hasPartialAddResult(res) {
+		t.Fatal("expected hasPartialAddResult to return true")
+	}
+
+	var jsonOut, jsonErr bytes.Buffer
+
+	jsonEnv := &runEnv{
+		stdout: &jsonOut,
+		stderr: &jsonErr,
+		global: GlobalOptions{JSON: true},
+	}
+	emitPartialAddResult(jsonEnv, homeDir, res, cause)
+
+	var env MutatingEnvelope
+	if err := json.Unmarshal(jsonOut.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal partial add json: %v\n%s", err, jsonOut.String())
+	}
+
+	if len(env.Actions) != 1 || len(env.Warnings) != 1 || len(env.Errors) != 1 || !strings.Contains(env.Errors[0], "second skill failed") {
+		t.Fatalf("unexpected partial envelope: %+v", env)
+	}
+
+	var textOut, textErr bytes.Buffer
+
+	textEnv := &runEnv{
+		stdout: &textOut,
+		stderr: &textErr,
+		global: GlobalOptions{Verbose: true},
+	}
+	emitPartialAddResult(textEnv, homeDir, res, cause)
+
+	if !strings.Contains(textOut.String(), `Installed "first-skill"`) {
+		t.Fatalf("expected installed skill line on stdout, got:\n%s", textOut.String())
+	}
+
+	if !strings.Contains(textErr.String(), "warning: partial warning") || !strings.Contains(textErr.String(), "verbose:") {
+		t.Fatalf("expected warning and verbose action on stderr, got:\n%s", textErr.String())
 	}
 }

@@ -134,6 +134,10 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 
 	res, err := library.Add(ctx, opts)
 	if err != nil {
+		if hasPartialAddResult(res) {
+			emitPartialAddResult(env, homeDir, res, err)
+		}
+
 		return handleAddError(env, parsed, err)
 	}
 
@@ -453,8 +457,41 @@ func writeOneAddSkillLine(w io.Writer, homeDir, prefix string, dryRun bool, s li
 	return nil
 }
 
-// writeAddJSON writes the standard MutatingEnvelope for "ars add --json".
-func writeAddJSON(env *runEnv, res library.AddResult) error {
+// hasPartialAddResult reports whether library.Add returned any committed or
+// recorded result state alongside an error.
+func hasPartialAddResult(res library.AddResult) bool {
+	return len(res.Skills) > 0 || len(res.Actions) > 0 || len(res.Warnings) > 0
+}
+
+// emitPartialAddResult reports already-committed skills, actions, and warnings
+// when a multi-skill add or post-commit enable fails mid-way.
+func emitPartialAddResult(env *runEnv, homeDir string, res library.AddResult, cause error) {
+	emitVerboseLibraryActions(env, res.Actions, res.DryRun)
+
+	if env.global.JSON {
+		envelope, _ := buildAddEnvelope(res)
+		envelope.Errors = append(envelope.Errors, cause.Error())
+		_ = WriteJSON(env.stdout, envelope, env.stdoutIsTTY)
+
+		return
+	}
+
+	if !env.global.Quiet {
+		for _, note := range res.Notes {
+			_, _ = fmt.Fprintf(env.stderr, "%s\n", note)
+		}
+
+		_ = writeAddHumanLines(env, homeDir, res)
+	}
+
+	for _, w := range res.Warnings {
+		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
+	}
+}
+
+// buildAddEnvelope constructs the MutatingEnvelope for an AddResult and
+// reports whether project enablement encountered conflicts.
+func buildAddEnvelope(res library.AddResult) (MutatingEnvelope, bool) {
 	envelope := NewMutatingEnvelope(cmdAddName, res.DryRun)
 	envelope.Actions = append(envelope.Actions, toLibraryActionItems(res.Actions)...)
 	envelope.Warnings = append(envelope.Warnings, res.Notes...)
@@ -481,6 +518,13 @@ func writeAddJSON(env *runEnv, res library.AddResult) error {
 	}
 
 	hasConflicts := appendEnableToEnvelope(&envelope, res.EnableResult)
+
+	return envelope, hasConflicts
+}
+
+// writeAddJSON writes the standard MutatingEnvelope for "ars add --json".
+func writeAddJSON(env *runEnv, res library.AddResult) error {
+	envelope, hasConflicts := buildAddEnvelope(res)
 
 	if err := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); err != nil {
 		return fmt.Errorf("write add json: %w", err)

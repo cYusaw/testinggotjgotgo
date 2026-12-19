@@ -146,7 +146,7 @@ _ars() {
   local global_flags="{{GLOBAL_FLAGS}}"
   local commands="{{COMMANDS_ALL}}"
 
-  local i=1
+  local i=1 pos_after_sub=0
   while [[ $i -lt $COMP_CWORD ]]; do
     local w="${COMP_WORDS[i]}"
     case "$w" in
@@ -157,7 +157,8 @@ _ars() {
       cmd="$w"
     elif [[ -z "$subcmd" ]]; then
       subcmd="$w"
-      break
+    else
+      ((pos_after_sub++))
     fi
     ((i++))
   done
@@ -277,7 +278,7 @@ _ars() {
       elif [[ "$subcmd" == "show" || "$subcmd" == "delete" ]]; then
         COMPREPLY=( $(compgen -W "$(_ars_dynamic profiles)" -- "$cur") )
       elif [[ "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" ]]; then
-        if [[ "$prev" == "$subcmd" ]]; then
+        if [[ $pos_after_sub -eq 0 ]]; then
           COMPREPLY=( $(compgen -W "$(_ars_dynamic profiles)" -- "$cur") )
         else
           COMPREPLY=( $(compgen -W "$(_ars_dynamic skills)" -- "$cur") )
@@ -332,7 +333,7 @@ _ars() {
   local cur="${words[CURRENT]}"
   local prev="${words[CURRENT-1]}"
   local cmd="" subcmd=""
-  local i=2
+  local i=2 pos_after_sub=0
   while (( i < CURRENT )); do
     local w="${words[i]}"
     case "$w" in
@@ -343,7 +344,8 @@ _ars() {
       cmd="$w"
     elif [[ -z "$subcmd" ]]; then
       subcmd="$w"
-      break
+    else
+      (( pos_after_sub++ ))
     fi
     (( i++ ))
   done
@@ -443,7 +445,7 @@ _ars() {
       elif [[ "$subcmd" == "show" || "$subcmd" == "delete" ]]; then
         _ars_dynamic profiles
       elif [[ "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" ]]; then
-        if [[ "$prev" == "$subcmd" ]]; then
+        if (( pos_after_sub == 0 )); then
           _ars_dynamic profiles
         else
           _ars_dynamic skills
@@ -458,7 +460,7 @@ _ars() {
         compadd -a lint_rules
       elif [[ "$prev" == "ignoreMode" ]]; then
         compadd -a ignore_modes
-      else
+      elif [[ "$subcmd" == "get" || "$subcmd" == "set" || "$subcmd" == "add" || "$subcmd" == "rm" || "$subcmd" == "remove" || "$subcmd" == "unset" ]]; then
         compadd -a config_keys
       fi
       ;;
@@ -471,11 +473,77 @@ compdef _ars ars
 const fishTemplate = `# fish completion for ars
 
 function __ars_dynamic --argument-names topic
-  ars __complete $topic 2>/dev/null
+  set -l tokens (commandline -opc)
+  set -l ctx_args
+  set -l i 2
+  while test $i -le (count $tokens)
+    set -l tok $tokens[$i]
+    switch $tok
+      case --home --cwd -C
+        set -l next_i (math $i + 1)
+        if test $next_i -le (count $tokens)
+          set -a ctx_args $tok $tokens[$next_i]
+          set i (math $i + 2)
+          continue
+        end
+      # end flag value check
+      case '--home=*' '--cwd=*'
+        set -a ctx_args $tok
+    end
+    set i (math $i + 1)
+  end
+  ars $ctx_args __complete $topic 2>/dev/null
+end
+
+function __ars_positionals
+  set -l tokens (commandline -opc)
+  set -l i 2
+  while test $i -le (count $tokens)
+    set -l tok $tokens[$i]
+    switch $tok
+      case --home --cwd -C
+        set i (math $i + 2)
+        continue
+      case '-*'
+        set i (math $i + 1)
+        continue
+    end
+    echo $tok
+    set i (math $i + 1)
+  end
+# done
+  end
+
+function __ars_no_cmd
+  test (count (__ars_positionals)) -eq 0
+end
+
+function __ars_is_cmd
+  set -l pos (__ars_positionals)
+  test (count $pos) -ge 1; and contains -- $pos[1] $argv
+end
+
+function __ars_no_subcmd
+  set -l pos (__ars_positionals)
+  test (count $pos) -eq 1; and contains -- $pos[1] $argv
+end
+
+function __ars_is_subcmd --argument-names cmd
+  set -l pos (__ars_positionals)
+  test (count $pos) -ge 2; and test "$pos[1]" = "$cmd"; and contains -- $pos[2] $argv[2..-1]
+end
+
+function __ars_pos_count
+  count (__ars_positionals)
+end
+
+function __ars_prev_is --argument-names want
+  set -l tokens (commandline -opc)
+  test (count $tokens) -ge 2; and test "$tokens[-1]" = "$want"
 end
 
 complete -c ars -f
-complete -c ars -n '__fish_use_subcommand' -a '{{COMMANDS_ALL}}'
+complete -c ars -n '__ars_no_cmd' -a '{{COMMANDS_ALL}}'
 
 # Global flags
 complete -c ars -s n -l dry-run -d 'Preview changes without writing to disk'
@@ -489,56 +557,134 @@ complete -c ars -s C -l cwd -r -F -d 'Run as if started in directory'
 complete -c ars -s h -l help -d 'Show help'
 complete -c ars -s V -l version -d 'Print version'
 
-# Static enums and subcommands
-complete -c ars -n '__fish_seen_subcommand_from completion' -a '{{SHELLS}}'
-complete -c ars -n '__fish_seen_subcommand_from help' -a '{{COMMANDS}}'
-complete -c ars -n '__fish_seen_subcommand_from backups backup' -a 'list prune'
-complete -c ars -n '__fish_seen_subcommand_from projects project' -a 'list'
-complete -c ars -n '__fish_seen_subcommand_from targets target' -a 'list add rm remove'
-complete -c ars -n '__fish_seen_subcommand_from profile profiles' -a 'list show create add rm remove delete'
-complete -c ars -n '__fish_seen_subcommand_from config' -a 'list get set add rm remove unset path'
-complete -c ars -n '__fish_seen_subcommand_from config' -a '{{CONFIG_KEYS}}'
+# Static subcommands and enums
+complete -c ars -n '__ars_no_subcmd completion' -a '{{SHELLS}}'
+complete -c ars -n '__ars_no_subcmd help' -a '{{COMMANDS}}'
+complete -c ars -n '__ars_no_subcmd backups backup' -a 'list prune'
+complete -c ars -n '__ars_no_subcmd projects project' -a 'list'
+complete -c ars -n '__ars_no_subcmd targets target' -a 'list add rm remove'
+complete -c ars -n '__ars_no_subcmd profile profiles' -a 'list show create add rm remove delete'
+complete -c ars -n '__ars_no_subcmd config' -a 'list get set add rm remove unset path'
+complete -c ars -n '__ars_is_subcmd config get set add rm remove unset; and test (__ars_pos_count) -eq 2' -a '{{CONFIG_KEYS}}'
+complete -c ars -n '__ars_is_cmd config; and __ars_prev_is lint.ignoreRules' -a '{{LINT_RULES}}'
+complete -c ars -n '__ars_is_cmd config; and __ars_prev_is ignoreMode' -a '{{IGNORE_MODES}}'
 
-# Command flags and enum values
-complete -c ars -n '__fish_seen_subcommand_from add' -l name -l skill -s s -l all -s a -l ref -l subpath -l enable -s e -l force -s f -F
-complete -c ars -n '__fish_seen_subcommand_from import' -l move -l enable -s e -l name -l skill -s s -l all -s a -l force -s f -F
-complete -c ars -n '__fish_seen_subcommand_from import init' -l on-conflict -r -a '{{ON_CONFLICT}}'
-complete -c ars -n '__fish_seen_subcommand_from init' -l targets -r -F
-complete -c ars -n '__fish_seen_subcommand_from init' -l target -r -F
-complete -c ars -n '__fish_seen_subcommand_from init' -l dir -r -F
-complete -c ars -n '__fish_seen_subcommand_from init' -l ignore -r -a '{{IGNORE_MODES}}'
-complete -c ars -n '__fish_seen_subcommand_from init' -l adopt -l force -s f
-complete -c ars -n '__fish_seen_subcommand_from link' -l name -l enable -s e -l force -s f -F
-complete -c ars -n '__fish_seen_subcommand_from list ls search' -l kind -r -a '{{KINDS}}'
-complete -c ars -n '__fish_seen_subcommand_from list ls search' -l sort -r -a '{{SORTS}}'
-complete -c ars -n '__fish_seen_subcommand_from list ls search' -l enabled -l disabled -l muted -l edited -l unused -l names-only -l reverse -s r
-complete -c ars -n '__fish_seen_subcommand_from find' -l owner -l limit -l uninstalled -l add -l enable -s e
-complete -c ars -n '__fish_seen_subcommand_from lint' -l rule -r -a '{{LINT_RULES}}'
-complete -c ars -n '__fish_seen_subcommand_from lint' -l ignore -r -a '{{LINT_RULES}}'
-complete -c ars -n '__fish_seen_subcommand_from lint' -l all -s a -l fix -l strict
-complete -c ars -n '__fish_seen_subcommand_from doctor' -l ignore -r -a '{{DOCTOR_CHECKS}}'
-complete -c ars -n '__fish_seen_subcommand_from doctor' -l fix -l strict
-complete -c ars -n '__fish_seen_subcommand_from budget' -l all -s a -l include-references -l max -l strict
-complete -c ars -n '__fish_seen_subcommand_from sync' -l fetch -l prune -l apply -l refresh-snapshots -l all-projects
-complete -c ars -n '__fish_seen_subcommand_from status st' -l check
-complete -c ars -n '__fish_seen_subcommand_from show' -l readme -l file
-complete -c ars -n '__fish_seen_subcommand_from edit' -l create
-complete -c ars -n '__fish_seen_subcommand_from new' -l description -l edit -l enable -s e
-complete -c ars -n '__fish_seen_subcommand_from remove rm' -l force -s f -l no-backup
-complete -c ars -n '__fish_seen_subcommand_from update up' -l diff -l force -s f -l ref -l unpin
-complete -c ars -n '__fish_seen_subcommand_from restore' -l backup -l diff -l force -s f
-complete -c ars -n '__fish_seen_subcommand_from backups backup' -l keep -l all -s a -l force -s f
-complete -c ars -n '__fish_seen_subcommand_from config' -l project
-complete -c ars -n '__fish_seen_subcommand_from profile profiles' -l from-project -l force -s f
-complete -c ars -n '__fish_seen_subcommand_from targets target; and __fish_seen_subcommand_from add' -F
+# add
+complete -c ars -n '__ars_is_cmd add' -F
+complete -c ars -n '__ars_is_cmd add' -l name -r
+complete -c ars -n '__ars_is_cmd add' -s s -l skill -r
+complete -c ars -n '__ars_is_cmd add' -s a -l all
+complete -c ars -n '__ars_is_cmd add' -l ref -r
+complete -c ars -n '__ars_is_cmd add' -l subpath -r
+complete -c ars -n '__ars_is_cmd add' -s e -l enable
+complete -c ars -n '__ars_is_cmd add' -s f -l force
 
-# Dynamic completions via ars __complete
-complete -c ars -n '__fish_seen_subcommand_from enable disable remove rm update up show edit path lint budget' -a '(__ars_dynamic skills)'
-complete -c ars -n '__fish_seen_subcommand_from restore backups backup' -a '(__ars_dynamic backup-skills)'
-complete -c ars -n '__fish_seen_subcommand_from init list ls search enable disable budget' -s p -l profile -r -a '(__ars_dynamic profiles)'
-complete -c ars -n '__fish_seen_subcommand_from profile profiles; and __fish_seen_subcommand_from show add rm remove delete' -a '(__ars_dynamic profiles)'
-complete -c ars -n '__fish_seen_subcommand_from profile profiles; and __fish_seen_subcommand_from add rm remove' -a '(__ars_dynamic skills)'
-complete -c ars -n '__fish_seen_subcommand_from targets target; and __fish_seen_subcommand_from rm remove' -a '(__ars_dynamic targets)'
+# import
+complete -c ars -n '__ars_is_cmd import' -F
+complete -c ars -n '__ars_is_cmd import' -l move
+complete -c ars -n '__ars_is_cmd import' -s e -l enable
+complete -c ars -n '__ars_is_cmd import' -l name -r
+complete -c ars -n '__ars_is_cmd import' -s s -l skill -r
+complete -c ars -n '__ars_is_cmd import' -s a -l all
+complete -c ars -n '__ars_is_cmd import' -l on-conflict -r -a '{{ON_CONFLICT}}'
+complete -c ars -n '__ars_is_cmd import' -s f -l force
+
+# init
+complete -c ars -n '__ars_is_cmd init' -l targets -r -F
+complete -c ars -n '__ars_is_cmd init' -l target -r -F
+complete -c ars -n '__ars_is_cmd init' -s p -l profile -r -a '(__ars_dynamic profiles)'
+complete -c ars -n '__ars_is_cmd init' -l ignore -r -a '{{IGNORE_MODES}}'
+complete -c ars -n '__ars_is_cmd init' -l dir -r -F
+complete -c ars -n '__ars_is_cmd init' -l adopt
+complete -c ars -n '__ars_is_cmd init' -l on-conflict -r -a '{{ON_CONFLICT}}'
+complete -c ars -n '__ars_is_cmd init' -s f -l force
+
+# link
+complete -c ars -n '__ars_is_cmd link' -F
+complete -c ars -n '__ars_is_cmd link' -l name -r
+complete -c ars -n '__ars_is_cmd link' -s e -l enable
+complete -c ars -n '__ars_is_cmd link' -s f -l force
+
+# list / ls / search
+complete -c ars -n '__ars_is_cmd list ls search' -l enabled
+complete -c ars -n '__ars_is_cmd list ls search' -l disabled
+complete -c ars -n '__ars_is_cmd list ls search' -l muted
+complete -c ars -n '__ars_is_cmd list ls search' -s p -l profile -r -a '(__ars_dynamic profiles)'
+complete -c ars -n '__ars_is_cmd list ls search' -l kind -r -a '{{KINDS}}'
+complete -c ars -n '__ars_is_cmd list ls search' -l edited
+complete -c ars -n '__ars_is_cmd list ls search' -l unused
+complete -c ars -n '__ars_is_cmd list ls search' -l names-only
+complete -c ars -n '__ars_is_cmd list ls search' -l sort -r -a '{{SORTS}}'
+complete -c ars -n '__ars_is_cmd list ls search' -s r -l reverse
+
+# find
+complete -c ars -n '__ars_is_cmd find' -l owner -r
+complete -c ars -n '__ars_is_cmd find' -l limit -r
+complete -c ars -n '__ars_is_cmd find' -l uninstalled
+complete -c ars -n '__ars_is_cmd find' -l add
+complete -c ars -n '__ars_is_cmd find' -s e -l enable
+
+# lint
+complete -c ars -n '__ars_is_cmd lint' -s a -l all
+complete -c ars -n '__ars_is_cmd lint' -l rule -r -a '{{LINT_RULES}}'
+complete -c ars -n '__ars_is_cmd lint' -l ignore -r -a '{{LINT_RULES}}'
+complete -c ars -n '__ars_is_cmd lint' -l fix
+complete -c ars -n '__ars_is_cmd lint' -l strict
+
+# doctor
+complete -c ars -n '__ars_is_cmd doctor' -l fix
+complete -c ars -n '__ars_is_cmd doctor' -l strict
+complete -c ars -n '__ars_is_cmd doctor' -l ignore -r -a '{{DOCTOR_CHECKS}}'
+
+# budget
+complete -c ars -n '__ars_is_cmd budget' -s p -l profile -r -a '(__ars_dynamic profiles)'
+complete -c ars -n '__ars_is_cmd budget' -s a -l all
+complete -c ars -n '__ars_is_cmd budget' -l include-references
+complete -c ars -n '__ars_is_cmd budget' -l max -r
+complete -c ars -n '__ars_is_cmd budget' -l strict
+
+# enable / disable
+complete -c ars -n '__ars_is_cmd enable disable' -s p -l profile -r -a '(__ars_dynamic profiles)'
+
+# sync / status / show / edit / new
+complete -c ars -n '__ars_is_cmd sync' -l fetch
+complete -c ars -n '__ars_is_cmd sync' -l prune
+complete -c ars -n '__ars_is_cmd sync' -l apply
+complete -c ars -n '__ars_is_cmd sync' -l refresh-snapshots
+complete -c ars -n '__ars_is_cmd sync' -l all-projects
+complete -c ars -n '__ars_is_cmd status st' -l check
+complete -c ars -n '__ars_is_cmd show' -l readme
+complete -c ars -n '__ars_is_cmd show' -l file -r
+complete -c ars -n '__ars_is_cmd edit' -l create
+complete -c ars -n '__ars_is_cmd new' -l description -r
+complete -c ars -n '__ars_is_cmd new' -l edit
+complete -c ars -n '__ars_is_cmd new' -s e -l enable
+
+# remove / update / restore / backups / config / profile / targets
+complete -c ars -n '__ars_is_cmd remove rm' -s f -l force
+complete -c ars -n '__ars_is_cmd remove rm' -l no-backup
+complete -c ars -n '__ars_is_cmd update up' -l diff
+complete -c ars -n '__ars_is_cmd update up' -s f -l force
+complete -c ars -n '__ars_is_cmd update up' -l ref -r
+complete -c ars -n '__ars_is_cmd update up' -l unpin
+complete -c ars -n '__ars_is_cmd restore' -l backup -r
+complete -c ars -n '__ars_is_cmd restore' -l diff
+complete -c ars -n '__ars_is_cmd restore' -s f -l force
+complete -c ars -n '__ars_is_cmd backups backup' -l keep -r
+complete -c ars -n '__ars_is_cmd backups backup' -s a -l all
+complete -c ars -n '__ars_is_cmd backups backup' -s f -l force
+complete -c ars -n '__ars_is_cmd config' -l project
+complete -c ars -n '__ars_is_cmd profile profiles' -l from-project
+complete -c ars -n '__ars_is_cmd profile profiles' -s f -l force
+complete -c ars -n '__ars_is_subcmd targets add; or __ars_is_subcmd target add' -F
+
+# Dynamic positional completions via ars __complete
+complete -c ars -n '__ars_is_cmd enable disable remove rm update up show edit path lint budget' -a '(__ars_dynamic skills)'
+complete -c ars -n '__ars_is_cmd restore backups backup' -a '(__ars_dynamic backup-skills)'
+complete -c ars -n '__ars_is_subcmd profile show delete; or __ars_is_subcmd profiles show delete' -a '(__ars_dynamic profiles)'
+complete -c ars -n '(__ars_is_subcmd profile add rm remove; or __ars_is_subcmd profiles add rm remove); and test (__ars_pos_count) -eq 2' -a '(__ars_dynamic profiles)'
+complete -c ars -n '(__ars_is_subcmd profile add rm remove; or __ars_is_subcmd profiles add rm remove); and test (__ars_pos_count) -ge 3' -a '(__ars_dynamic skills)'
+complete -c ars -n '__ars_is_subcmd targets rm remove; or __ars_is_subcmd target rm remove' -a '(__ars_dynamic targets)'
 `
 
 const powerShellTemplate = `# PowerShell completion for ars
@@ -559,9 +705,23 @@ Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
     $lintRules = @({{LINT_RULES}})
     $doctorChecks = @({{DOCTOR_CHECKS}})
 
+    $ctxArgs = @()
+    for ($i = 1; $i -lt $tokens.Count; $i++) {
+        $tok = $tokens[$i]
+        if ($tok -in @('--home','--cwd','-C') -and ($i + 1) -lt $tokens.Count) {
+            $ctxArgs += $tok
+            $ctxArgs += $tokens[$i + 1]
+            $i++
+            continue
+        }
+        if ($tok.StartsWith('--home=') -or $tok.StartsWith('--cwd=')) {
+            $ctxArgs += $tok
+        }
+    }
+
     function Get-ArsDynamic([string]$Topic) {
         try {
-            & ars __complete $Topic 2>$null
+            & ars @ctxArgs __complete $Topic 2>$null
         } catch {
             @()
         }
@@ -569,13 +729,15 @@ Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
 
     $cmd = $null
     $subcmd = $null
+    $posAfterSub = 0
     for ($i = 1; $i -lt $tokens.Count; $i++) {
         $t = $tokens[$i]
         if ($t -eq $wordToComplete -and $i -eq ($tokens.Count - 1)) { break }
         if ($t -in @('--home','--cwd','-C')) { $i++; continue }
         if ($t.StartsWith('-')) { continue }
         if (-not $cmd) { $cmd = $t }
-        elseif (-not $subcmd) { $subcmd = $t; break }
+        elseif (-not $subcmd) { $subcmd = $t }
+        else { $posAfterSub++ }
     }
 
     $prev = ''
@@ -648,20 +810,20 @@ Register-ArgumentCompleter -Native -CommandName ars -ScriptBlock {
                     if (-not $subcmd) { $candidates = @('list','show','create','add','rm','remove','delete') }
                     elseif ($subcmd -in @('show','delete')) { $candidates = Get-ArsDynamic 'profiles' }
                     elseif ($subcmd -in @('add','rm','remove')) {
-                        $candidates = if ($prev -eq $subcmd) { Get-ArsDynamic 'profiles' } else { Get-ArsDynamic 'skills' }
+                        $candidates = if ($posAfterSub -eq 0) { Get-ArsDynamic 'profiles' } else { Get-ArsDynamic 'skills' }
                     }
                 }
                 'config' {
                     if (-not $subcmd) { $candidates = @('list','get','set','add','rm','remove','unset','path') }
                     elseif ($prev -eq 'lint.ignoreRules') { $candidates = $lintRules }
                     elseif ($prev -eq 'ignoreMode') { $candidates = $ignoreModes }
-                    else { $candidates = $configKeys }
+                    elseif ($subcmd -in @('get','set','add','rm','remove','unset')) { $candidates = $configKeys }
                 }
             }
         }
     }
 
-    $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+    $candidates | Where-Object { $_.StartsWith($wordToComplete, [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
 }

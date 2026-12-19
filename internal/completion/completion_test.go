@@ -19,7 +19,7 @@ func TestScript_AllShells(t *testing.T) {
 	requiredTokens := []string{
 		"add", "find", "completion", "doctor", "lint", "sync",
 		"ls", "search", "rm", "up", "st", "target", "profiles", "backup", "project", "remove",
-		"target", "on-conflict", "kind", "sort", "ignore",
+		"on-conflict", "kind", "sort", "ignore", "lint.ignoreRules", "ignoreMode",
 		"__complete", "skills", "profiles", "targets", "backup-skills",
 	}
 

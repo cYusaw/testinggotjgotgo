@@ -86,7 +86,7 @@ func completeProfiles(homeDir string) []string {
 
 	out := make([]string, 0, len(cfg.Profiles))
 	for name := range cfg.Profiles {
-		if naming.ValidateSkillName(name) == nil {
+		if naming.ValidateProfileName(name) == nil {
 			out = append(out, name)
 		}
 	}

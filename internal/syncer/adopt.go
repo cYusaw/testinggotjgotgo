@@ -354,7 +354,7 @@ func importAdoptedSkills(
 			continue
 		}
 
-		if opts.DryRun && handleDryRunIntraBatchConflict(opts, u, hash, dryRunNames, dryRunReserved, &adoptedNames, adoptedPaths, res) {
+		if opts.DryRun && handleDryRunIntraBatchConflict(opts, u, key, seenInBatch, dryRunNames, dryRunReserved, &adoptedNames, adoptedPaths, res) {
 			continue
 		}
 
@@ -407,13 +407,16 @@ func importAdoptedSkills(
 func handleDryRunIntraBatchConflict(
 	opts InitAdoptOptions,
 	u project.UnmanagedSkill,
-	hash string,
+	key adoptDedupKey,
+	seenInBatch map[adoptDedupKey]string,
 	dryRunNames map[string]string,
 	dryRunReserved map[string]struct{},
 	adoptedNames *[]string,
 	adoptedPaths map[string]struct{},
 	res *InitAdoptResult,
 ) bool {
+	hash := key.contentHash
+
 	prevHash, occupied := dryRunNames[u.Name]
 	if !occupied || prevHash == hash {
 		return false
@@ -446,6 +449,11 @@ func handleDryRunIntraBatchConflict(
 		renamed := nextDryRunRename(u.Name, dryRunReserved)
 		dryRunReserved[renamed] = struct{}{}
 		dryRunNames[renamed] = hash
+
+		if hash != "" {
+			seenInBatch[key] = renamed
+		}
+
 		*adoptedNames = append(*adoptedNames, renamed)
 		adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
 		res.ImportResults = append(res.ImportResults, library.ImportSkillResult{
@@ -467,6 +475,11 @@ func handleDryRunIntraBatchConflict(
 
 	case library.ConflictReplace:
 		dryRunNames[u.Name] = hash
+
+		if hash != "" {
+			seenInBatch[key] = u.Name
+		}
+
 		*adoptedNames = append(*adoptedNames, u.Name)
 		adoptedPaths[filepath.Clean(u.AbsPath)] = struct{}{}
 		res.ImportResults = append(res.ImportResults, library.ImportSkillResult{

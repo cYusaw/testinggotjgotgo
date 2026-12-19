@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -25,7 +24,7 @@ func TestMain(m *testing.M) {
 	}
 
 	binName := "ars"
-	if runtime.GOOS == "windows" {
+	if os.PathSeparator == '\\' {
 		binName = "ars.exe"
 	}
 

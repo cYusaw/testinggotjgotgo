@@ -16,6 +16,8 @@ import (
 	"github.com/not-lucky/ars/internal/skillssh"
 )
 
+const testCompleteProfiles = "profiles"
+
 func testAC19ConfigAndCompletion(t *testing.T) {
 	t.Parallel()
 
@@ -60,12 +62,12 @@ func testAC20ImportConflictModesAndGitTrackedGuard(t *testing.T) {
 	runE2EGit(t, proj, "add", "-A")
 	runE2EGit(t, proj, "commit", "-m", "track skill")
 
-	env.mustBin(t, proj, ExitUsage, nil, testCmdImport, ".agents/skills", "--move")
-
-	info, err := os.Lstat(trackedDir)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 {
-		t.Fatalf("expected tracked dir to remain a real directory, err=%v mode=%v", err, info.Mode())
+	moveOut, moveErr := env.mustBin(t, proj, ExitUsage, nil, testCmdImport, ".agents/skills", "--move")
+	if strings.TrimSpace(moveOut+moveErr) == "" {
+		t.Errorf("expected warning diagnostic when --move hits git-tracked skill")
 	}
+
+	assertRealDir(t, trackedDir)
 
 	env.mustBin(t, proj, ExitOK, nil, testCmdImport, ".agents/skills", "--move", "--yes")
 	assertSymlinkTarget(t, trackedDir, library.SkillStorePath(env.arsHome, "tracked-skill"))
@@ -82,7 +84,16 @@ func testAC20ImportConflictModesAndGitTrackedGuard(t *testing.T) {
 	conflictSrc := filepath.Join(env.rootDir, "conflict-src", "tracked-skill")
 	writeE2ESkillDir(t, conflictSrc, "tracked-skill", "Conflicting different content.", "# Tracked\n\nDifferent.\n")
 
+	storeBefore := readE2EFile(t, filepath.Join(library.SkillStorePath(env.arsHome, "tracked-skill"), testUpdateSkillMD))
+	lockBefore := readE2EFile(t, library.LockFilePath(env.arsHome))
+
 	env.mustBin(t, "", ExitFindings, nil, testCmdImport, conflictSrc, "--on-conflict", "skip")
+
+	if readE2EFile(t, filepath.Join(library.SkillStorePath(env.arsHome, "tracked-skill"), testUpdateSkillMD)) != storeBefore ||
+		readE2EFile(t, library.LockFilePath(env.arsHome)) != lockBefore {
+		t.Fatalf("--on-conflict skip modified existing store or lock.json")
+	}
+
 	env.mustBin(t, "", ExitOK, nil, testCmdImport, conflictSrc, "--on-conflict", "rename")
 
 	lf, err := schema.LoadLockFile(library.LockFilePath(env.arsHome))
@@ -245,13 +256,19 @@ func testAC23ProfileFromProjectAndListFilters(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
-	env.addLocalSkill(t, "skill-a", "Short A.", "")
-	env.addLocalSkill(t, "skill-b", strings.Repeat("longer description B ", 10), "")
+	remoteURL := "https://example.com/acme/ac23-a.git"
+
+	bareRepo, _ := env.createBareRepoWithFiles(t, "ac23-a", map[string]string{
+		testUpdateSkillMD: "---\nname: ac23-a\ndescription: Short A.\n---\n\n# A\n",
+	})
+	redirectEnv := env.gitRedirectEnv(t, map[string]string{remoteURL: bareRepo})
+	env.mustBin(t, "", ExitOK, []string{redirectEnv}, "add", remoteURL, "--yes")
+	env.addLocalSkill(t, "ac23-b", strings.Repeat("longer description B ", 10), "")
 	env.addLocalSkill(t, "skill-unused", "Unused skill.", "")
 
 	proj := env.createProjectGitRepo(t, "ac23")
 	env.mustBin(t, proj, ExitOK, nil, testCmdInit)
-	env.mustBin(t, proj, ExitOK, nil, "enable", "skill-a", "skill-b")
+	env.mustBin(t, proj, ExitOK, nil, "enable", "ac23-a", "ac23-b")
 
 	env.mustBin(t, proj, ExitOK, nil, "profile", "create", "web", "--from-project")
 
@@ -260,8 +277,8 @@ func testAC23ProfileFromProjectAndListFilters(t *testing.T) {
 		t.Fatalf("load config.json: %v", err)
 	}
 
-	if !slices.Equal(cfg.Profiles["web"], []string{"skill-a", "skill-b"}) {
-		t.Fatalf("profiles.web = %v, want [skill-a skill-b]", cfg.Profiles["web"])
+	if !slices.Equal(cfg.Profiles["web"], []string{"ac23-a", "ac23-b"}) {
+		t.Fatalf("profiles.web = %v, want [ac23-a ac23-b]", cfg.Profiles["web"])
 	}
 
 	cfgRaw := readE2EFile(t, library.ConfigFilePath(env.arsHome))
@@ -277,8 +294,15 @@ func testAC23ProfileFromProjectAndListFilters(t *testing.T) {
 	sortedOut, _ := env.mustBin(t, proj, ExitOK, nil, testSubList, "--sort", "tokens", testFlagNamesOnly)
 	lines := strings.Fields(sortedOut)
 
-	if len(lines) != 3 || lines[0] != "skill-b" || lines[2] != "skill-a" {
+	if len(lines) != 3 || lines[0] != "ac23-b" || lines[2] != "ac23-a" {
 		t.Errorf("list --sort tokens unexpected order: %v", lines)
+	}
+
+	writeE2ESkillDir(t, library.SkillStorePath(env.arsHome, "ac23-a"), "ac23-a", "Locally modified A.", "# Modified\n")
+
+	editedOut, _ := env.mustBin(t, proj, ExitOK, nil, testSubList, "--edited", testFlagNamesOnly)
+	if strings.TrimSpace(editedOut) != "ac23-a" {
+		t.Errorf("list --edited --names-only = %q, want ac23-a", editedOut)
 	}
 }
 
@@ -343,8 +367,9 @@ func testAC25AtomicityPermissionsAndForwardCompat(t *testing.T) {
 	env.mustBin(t, "", ExitOK, nil, testCmdConfig, testSubSet, "ignoreMode", "gitignore")
 
 	cfgRaw := readE2EFile(t, cfgPath)
-	if !strings.Contains(cfgRaw, `"futureKey"`) || !strings.Contains(cfgRaw, `"futureNested"`) {
-		t.Errorf("unknown keys lost on config update:\n%s", cfgRaw)
+	if !strings.Contains(cfgRaw, `"futureKey"`) || !strings.Contains(cfgRaw, `"futureNested"`) ||
+		strings.Contains(cfgRaw, ": null") || strings.Contains(cfgRaw, ":null") {
+		t.Errorf("unknown keys lost or null serialized on config update:\n%s", cfgRaw)
 	}
 
 	assertUnixFileMode(t, cfgPath, 0o600)
@@ -374,6 +399,8 @@ func testAC25AtomicityPermissionsAndForwardCompat(t *testing.T) {
 	}
 
 	assertUnixFileMode(t, manifestPath, 0o644)
+	assertUnixFileMode(t, library.LockFilePath(env.arsHome), 0o600)
+	assertUnixFileMode(t, filepath.Join(env.arsHome, "projects.json"), 0o600)
 }
 
 func testAC26AutoUndoBackupsAndPruneGuard(t *testing.T) {
@@ -399,6 +426,10 @@ func testAC26AutoUndoBackupsAndPruneGuard(t *testing.T) {
 
 	// Non-TTY backups prune --all without --yes/--force exits 2 and deletes nothing.
 	env.mustBin(t, "", ExitUsage, nil, testCmdBackups, "prune", testAllArg)
+
+	if stillThere, readErr := os.ReadDir(library.SkillBackupsDir(env.arsHome)); readErr != nil || len(stillThere) != len(entries) {
+		t.Fatalf("non-TTY prune --all modified backups/skills/: err=%v got=%d want=%d", readErr, len(stillThere), len(entries))
+	}
 
 	// Restore brings back the deleted authored skill.
 	env.mustBin(t, "", ExitOK, nil, testCmdRestore, "authored-demo", "--force")
@@ -438,53 +469,8 @@ func testAC27DailyQOLErgonomics(t *testing.T) {
 		t.Fatalf("web tree URL entry = %+v, want subpath=pr-review pinned=false", lf.Skills["pr-review"])
 	}
 
-	// lint --fix skips git skills with a hint rather than modifying them.
-	gitLintOut, gitLintErr := env.mustBin(t, "", ExitFindings, nil, testCmdLint, "pr-review", "--fix", testStrictArg)
-	if !strings.Contains(strings.ToLower(gitLintOut+gitLintErr), "git") && !strings.Contains(strings.ToLower(gitLintOut+gitLintErr), "skip") {
-		t.Errorf("expected lint --fix skip hint for git skill:\n%s\n%s", gitLintOut, gitLintErr)
-	}
-
-	// ars new + edit --create (creates new file, never truncates existing file) + lint --fix on authored skill.
-	env.mustBin(t, "", ExitOK, nil, "new", "demo", "--description", "Demo skill.")
-	env.mustBin(t, "", ExitOK, nil, testCmdConfig, testSubSet, "editor", "true")
-
-	runTTYEdit := func(args ...string) {
-		t.Helper()
-
-		var stdout, stderr bytes.Buffer
-
-		code := runWithOptions(t.Context(), append([]string{testFlagHome, env.arsHome}, args...), runOptions{
-			stdin:       strings.NewReader(""),
-			stdout:      &stdout,
-			stderr:      &stderr,
-			stdinIsTTY:  new(true),
-			stdoutIsTTY: new(true),
-		})
-		if code != ExitOK {
-			t.Fatalf("tty %v: exit %d\nout=%s\nerr=%s", args, code, stdout.String(), stderr.String())
-		}
-	}
-
-	runTTYEdit("edit", "demo", testInspectRefFile, "--create")
-
-	refPath := filepath.Join(library.SkillStorePath(env.arsHome, "demo"), testInspectRefFile)
-	writeE2EFile(t, refPath, "keep existing content\n")
-	runTTYEdit("edit", "demo", testInspectRefFile, "--create")
-
-	if got := readE2EFile(t, refPath); got != "keep existing content\n" {
-		t.Fatalf("edit --create truncated existing file: %q", got)
-	}
-
-	scriptPath := filepath.Join(library.SkillStorePath(env.arsHome, "demo"), "scripts", "check.sh")
-	writeE2EFile(t, scriptPath, "#!/bin/sh\necho ok\n")
-	env.mustBin(t, "", ExitOK, nil, testCmdLint, "demo", "--fix", testStrictArg)
-
-	if os.PathSeparator == '/' {
-		info, statErr := os.Stat(scriptPath)
-		if statErr != nil || info.Mode().Perm()&0o111 == 0 {
-			t.Errorf("lint --fix did not set +x on scripts/check.sh: err=%v mode=%v", statErr, info.Mode())
-		}
-	}
+	assertAC27GitLintFixSkipped(t, env)
+	assertAC27NewEditAndLintFix(t, env)
 
 	assertAC27IgnoreRulesPruning(t, env)
 }
@@ -627,6 +613,10 @@ func testAC30ExecGateRemoveEditedAndInitAdopt(t *testing.T) {
 
 	env.mustBin(t, "", ExitOK, []string{redirectEnv}, "update", "exec-skill", "--yes")
 
+	if _, statErr := os.Stat(filepath.Join(library.SkillStorePath(env.arsHome, "exec-skill"), "scripts", "run.sh")); statErr != nil {
+		t.Fatalf("update --yes did not install scripts/run.sh: %v", statErr)
+	}
+
 	writeE2ESkillDir(t, library.SkillStorePath(env.arsHome, "exec-skill"), "exec-skill", "Edited locally.", "# Edited\n")
 	env.mustBin(t, "", ExitOK, nil, "remove", "exec-skill")
 
@@ -644,7 +634,13 @@ func testAC30ExecGateRemoveEditedAndInitAdopt(t *testing.T) {
 	env.mustBin(t, proj, ExitOK, nil, testCmdInit, "--adopt", "--yes")
 	assertSymlinkTarget(t, tracked, library.SkillStorePath(env.arsHome, "adopt-me"))
 
+	manifestBefore := readE2EFile(t, filepath.Join(proj, "ars.json"))
+
 	env.mustBin(t, proj, ExitFindings, nil, testCmdInit, "--adopt", "--yes")
+
+	if readE2EFile(t, filepath.Join(proj, "ars.json")) != manifestBefore {
+		t.Fatalf("refused init --adopt modified existing ars.json")
+	}
 }
 
 func testAC31MinimalFrictionUXAndStdin(t *testing.T) {
@@ -672,6 +668,11 @@ func testAC31MinimalFrictionUXAndStdin(t *testing.T) {
 		t.Fatalf("project ignoreMode = %q, want gitignore", gotMode)
 	}
 
+	if !strings.Contains(readE2EFile(t, filepath.Join(proj, "ars.json")), `"gitignore"`) ||
+		!strings.Contains(readE2EFile(t, filepath.Join(proj, ".gitignore")), ".agents/skills/") {
+		t.Errorf("config --project set ignoreMode gitignore did not update ars.json and .gitignore")
+	}
+
 	env.mustBin(t, proj, ExitOK, nil, testCmdConfig, testProjectArg, testSubUnset, "ignoreMode")
 
 	enOut, enErr := env.mustBin(t, proj, ExitOK, nil, "enable", "muted-one")
@@ -691,8 +692,7 @@ func testAC31MinimalFrictionUXAndStdin(t *testing.T) {
 		t.Errorf("search review = %q, want pr-review", searchOut)
 	}
 
-	env.mustBin(t, proj, ExitOK, nil, testCmdLint, testRuleArg, "broken-link")
-	env.mustBin(t, proj, ExitOK, nil, testCmdLint, testIgnoreArg, "body-too-long")
+	assertAC31LintRuleFiltering(t, env, proj)
 
 	if readE2EFile(t, library.ConfigFilePath(env.arsHome)) != cfgBefore {
 		t.Fatalf("transient lint --rule/--ignore mutated config.json")
@@ -727,25 +727,7 @@ func testAC32DynamicCompletionAndEditorPrecedence(t *testing.T) {
 	proj := env.createProjectGitRepo(t, "ac32")
 	env.mustBin(t, proj, ExitOK, nil, testCmdInit)
 
-	skillsOut, skillsErr := env.mustBin(t, proj, ExitOK, nil, "__complete", "skills")
-	if strings.TrimSpace(skillsOut) != "e2e-alpha" || skillsErr != "" {
-		t.Fatalf("__complete skills: out=%q err=%q", skillsOut, skillsErr)
-	}
-
-	profOut, profErr := env.mustBin(t, proj, ExitOK, nil, "__complete", "profiles")
-	if strings.TrimSpace(profOut) != testProfileCore || profErr != "" {
-		t.Fatalf("__complete profiles: out=%q err=%q", profOut, profErr)
-	}
-
-	bakOut, bakErr := env.mustBin(t, proj, ExitOK, nil, "__complete", "backup-skills")
-	if strings.TrimSpace(bakOut) != "backed-up" || bakErr != "" {
-		t.Fatalf("__complete backup-skills: out=%q err=%q", bakOut, bakErr)
-	}
-
-	targetsOut, targetsErr := env.mustBin(t, env.rootDir, ExitOK, nil, "__complete", "targets")
-	if targetsOut != "" || targetsErr != "" {
-		t.Fatalf("__complete targets outside project should be silent: out=%q err=%q", targetsOut, targetsErr)
-	}
+	assertAC32Completions(t, env, proj)
 
 	env.mustBin(t, "", ExitOK, nil, testCmdConfig, testSubSet, "editor", "custom-ed")
 
@@ -759,7 +741,7 @@ func testAC32DynamicCompletionAndEditorPrecedence(t *testing.T) {
 	// Corrupt config.json -> __complete profiles silently exits 0 with empty output.
 	writeE2EFile(t, library.ConfigFilePath(env.arsHome), "{corrupt")
 
-	corruptOut, corruptErr := env.mustBin(t, proj, ExitOK, nil, "__complete", "profiles")
+	corruptOut, corruptErr := env.mustBin(t, proj, ExitOK, nil, cmdHiddenCompleteName, testCompleteProfiles)
 	if corruptOut != "" || corruptErr != "" {
 		t.Fatalf("__complete profiles on corrupt config should be silent: out=%q err=%q", corruptOut, corruptErr)
 	}
@@ -786,6 +768,7 @@ func testAC33SkillsShInstallAndFind(t *testing.T) {
 
 	// Conflicting --subpath / --skill / --all with 3-segment skills.sh URL exits 2.
 	env.mustBin(t, "", ExitUsage, []string{redirectEnv}, "add", skillsShURL, "--subpath", "foo", "--yes")
+	env.mustBin(t, "", ExitUsage, []string{redirectEnv}, "add", skillsShURL, "--skill", "other", "--yes")
 	env.mustBin(t, "", ExitUsage, []string{redirectEnv}, "add", skillsShURL, testAllArg, "--yes")
 
 	lf, err := schema.LoadLockFile(library.LockFilePath(env.arsHome))
@@ -823,15 +806,7 @@ func testAC33SkillsShInstallAndFind(t *testing.T) {
 	apiEnv := []string{skillssh.EnvBaseURL + "=" + srv.URL}
 
 	findOut, _ := env.mustBin(t, "", ExitOK, apiEnv, "find", testQueryReact, testFlagOwner, "acme", testFlagUninstalled, testJSONArg)
-	findResp := decodeJSONObject[struct {
-		Results []struct {
-			Name string `json:"name"`
-		} `json:"results"`
-	}](t, findOut)
-
-	if len(findResp.Results) != 1 || findResp.Results[0].Name != "react-hooks" {
-		t.Fatalf("unexpected find --uninstalled --json results: %+v", findResp.Results)
-	}
+	assertAC33FindJSON(t, findOut)
 
 	env.mustBin(t, "", ExitUsage, apiEnv, "find", testQueryReact, testFlagLimit, "99")
 	env.mustBin(t, "", ExitUsage, apiEnv, "find", testQueryReact, testFlagAdd)
@@ -871,6 +846,7 @@ func testAC34LinkForceMonorepoUpdateAndSchemelessGuard(t *testing.T) {
 	// Mixed-repo --ref exits 2; same-repo --ref succeeds.
 	env.mustBin(t, "", ExitUsage, []string{redirectEnv}, "update", "skill-a", "other-skill", "--ref", "v1.1.0")
 	env.mustBin(t, "", ExitOK, []string{redirectEnv}, "update", "skill-a", "skill-b", "--ref", "v1.1.0")
+	assertAC34MonorepoUpdated(t, env.arsHome)
 
 	// Local skill update from sourcePath refreshes with automatic backup.
 	localSrc := env.addLocalSkill(t, "local-up", "Local v1.", "# Local V1\n")
@@ -879,6 +855,11 @@ func testAC34LinkForceMonorepoUpdateAndSchemelessGuard(t *testing.T) {
 
 	if !strings.Contains(readE2EFile(t, filepath.Join(library.SkillStorePath(env.arsHome, "local-up"), testUpdateSkillMD)), "# Local V2") {
 		t.Fatalf("local skill was not refreshed from sourcePath")
+	}
+
+	localBakOut, _ := env.mustBin(t, "", ExitOK, nil, testCmdBackups, "local-up", testJSONArg)
+	if !strings.Contains(localBakOut, "local-up") {
+		t.Errorf("expected automatic backup for local-up update:\n%s", localBakOut)
 	}
 
 	// link --force over git skill backs up with link-replace, reports affected project count, and restores cleanly.
@@ -893,6 +874,8 @@ func testAC34LinkForceMonorepoUpdateAndSchemelessGuard(t *testing.T) {
 	if !strings.Contains(strings.ToLower(linkOut+linkErr), "1 project") && !strings.Contains(strings.ToLower(linkOut+linkErr), "affected") {
 		t.Errorf("link --force should report affected project count:\n%s\n%s", linkOut, linkErr)
 	}
+
+	assertSymlinkTarget(t, filepath.Join(proj, ".agents", "skills", "skill-a"), extDir)
 
 	backupsOut, _ := env.mustBin(t, "", ExitOK, nil, testCmdBackups, "skill-a", testJSONArg)
 	if !strings.Contains(backupsOut, "link-replace") {
@@ -989,10 +972,7 @@ func testAC35SyncApplyAllProjectsAndWarnings(t *testing.T) {
 
 	env.mustBin(t, proj2, ExitOK, nil, testCmdInit, "--yes")
 
-	info, err := os.Lstat(unmanagedDir)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 {
-		t.Fatalf("init --yes without --adopt touched unmanaged dir: err=%v mode=%v", err, info.Mode())
-	}
+	assertRealDir(t, unmanagedDir)
 
 	// Non-portable note appears on stderr and is suppressed under --quiet and --json.
 	_, noteErr := env.mustBin(t, proj2, ExitOK, nil, "enable", "stale-skill")
@@ -1060,6 +1040,7 @@ func testAC36InspectionAndCIErgonomics(t *testing.T) {
 
 	env.mustBin(t, "", ExitUsage, nil, "show", "small-skill", testFlagFile, "../escape.md")
 	env.mustBin(t, "", ExitUsage, nil, "show", "small-skill", testFlagFile, testInspectRefFile, testFlagReadme)
+	env.mustBin(t, "", ExitUsage, nil, "show", "small-skill", testFlagFile, testInspectRefFile, testJSONArg)
 
 	revOut, _ := env.mustBin(t, proj, ExitOK, []string{"NO_COLOR=1"}, testSubList, "--sort", "tokens", "--reverse", testFlagNamesOnly)
 	assertNoANSI(t, revOut)
@@ -1210,5 +1191,181 @@ func assertAC35ProjectAttribution(t *testing.T, projects []ProjectResult, proj, 
 
 	if delPr.Status != "skipped" {
 		t.Errorf("expected deleted project %s status=skipped, got %+v", projDeleted, delPr)
+	}
+}
+
+// assertRealDir verifies path exists and is a real directory rather than a symlink.
+func assertRealDir(t *testing.T, path string) {
+	t.Helper()
+
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", path, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		t.Fatalf("expected %s to remain a real directory, got mode %v", path, info.Mode())
+	}
+}
+
+// assertAC27GitLintFixSkipped verifies lint --fix refuses to mutate a git skill.
+func assertAC27GitLintFixSkipped(t *testing.T, env *e2eEnv) {
+	t.Helper()
+
+	gitLintOut, gitLintErr := env.mustBin(t, "", ExitFindings, nil, testCmdLint, "pr-review", "--fix", testStrictArg)
+	combined := strings.ToLower(gitLintOut + gitLintErr)
+
+	if !strings.Contains(combined, "skip") {
+		t.Errorf("expected lint --fix skip hint for git skill:\n%s\n%s", gitLintOut, gitLintErr)
+	}
+
+	if os.PathSeparator == '/' {
+		gitScript := filepath.Join(library.SkillStorePath(env.arsHome, "pr-review"), "scripts", "check.sh")
+
+		info, err := os.Stat(gitScript)
+		if err != nil {
+			t.Fatalf("stat git skill script: %v", err)
+		}
+
+		if info.Mode().Perm()&0o111 != 0 {
+			t.Errorf("lint --fix should not chmod git skill script: mode=%v", info.Mode())
+		}
+	}
+}
+
+// assertAC27NewEditAndLintFix exercises ars new --edit, lint --strict, edit --create, and lint --fix.
+func assertAC27NewEditAndLintFix(t *testing.T, env *e2eEnv) {
+	t.Helper()
+
+	env.mustBin(t, "", ExitOK, nil, testCmdConfig, testSubSet, "editor", "true")
+
+	runTTY := func(args ...string) {
+		t.Helper()
+
+		var stdout, stderr bytes.Buffer
+
+		code := runWithOptions(t.Context(), append([]string{testFlagHome, env.arsHome}, args...), runOptions{
+			stdin:       strings.NewReader(""),
+			stdout:      &stdout,
+			stderr:      &stderr,
+			stdinIsTTY:  new(true),
+			stdoutIsTTY: new(true),
+		})
+		if code != ExitOK {
+			t.Fatalf("tty %v: exit %d\nout=%s\nerr=%s", args, code, stdout.String(), stderr.String())
+		}
+	}
+
+	runTTY("new", "demo", "--description", "Demo skill.", "--edit")
+	env.mustBin(t, "", ExitOK, nil, testCmdLint, "demo", testStrictArg)
+
+	refPath := filepath.Join(library.SkillStorePath(env.arsHome, "demo"), testInspectRefFile)
+	runTTY("edit", "demo", testInspectRefFile, "--create")
+
+	if _, err := os.Stat(refPath); err != nil {
+		t.Fatalf("edit --create did not create %s: %v", refPath, err)
+	}
+
+	writeE2EFile(t, refPath, "keep existing content\n")
+	runTTY("edit", "demo", testInspectRefFile, "--create")
+
+	if got := readE2EFile(t, refPath); got != "keep existing content\n" {
+		t.Fatalf("edit --create truncated existing file: %q", got)
+	}
+
+	scriptPath := filepath.Join(library.SkillStorePath(env.arsHome, "demo"), "scripts", "check.sh")
+	writeE2EFile(t, scriptPath, "#!/bin/sh\necho ok\n")
+	env.mustBin(t, "", ExitOK, nil, testCmdLint, "demo", "--fix", testStrictArg)
+
+	if os.PathSeparator == '/' {
+		info, statErr := os.Stat(scriptPath)
+		if statErr != nil {
+			t.Fatalf("stat scripts/check.sh: %v", statErr)
+		}
+
+		if info.Mode().Perm()&0o111 == 0 {
+			t.Errorf("lint --fix did not set +x on scripts/check.sh: mode=%v", info.Mode())
+		}
+	}
+}
+
+// assertAC31LintRuleFiltering verifies transient --rule and --ignore filter active findings.
+func assertAC31LintRuleFiltering(t *testing.T, env *e2eEnv, proj string) {
+	t.Helper()
+
+	env.addLocalSkill(t, "warn-skill", "Skill with non-exec script.", "# Warn\n")
+	writeE2EFile(t, filepath.Join(library.SkillStorePath(env.arsHome, "warn-skill"), "scripts", "run.sh"), "#!/bin/sh\necho hi\n")
+
+	env.mustBin(t, proj, ExitFindings, nil, testCmdLint, "warn-skill", testStrictArg)
+	env.mustBin(t, proj, ExitOK, nil, testCmdLint, "warn-skill", testStrictArg, testRuleArg, "broken-link")
+	env.mustBin(t, proj, ExitOK, nil, testCmdLint, "warn-skill", testStrictArg, testIgnoreArg, "script-not-executable")
+}
+
+// assertAC33FindJSON validates the full find --json response schema.
+func assertAC33FindJSON(t *testing.T, rawJSON string) {
+	t.Helper()
+
+	findResp := decodeJSONObject[struct {
+		Query   string `json:"query"`
+		Results []struct {
+			Name      string `json:"name"`
+			Source    string `json:"source"`
+			Installs  int    `json:"installs"`
+			URL       string `json:"url"`
+			Installed bool   `json:"installed"`
+		} `json:"results"`
+	}](t, rawJSON)
+
+	if findResp.Query != testQueryReact || len(findResp.Results) != 1 {
+		t.Fatalf("unexpected find --json header/count: %+v", findResp)
+	}
+
+	got := findResp.Results[0]
+	if got.Name != "react-hooks" || got.Source != "acme/web-skills" || got.Installs != 50 || got.URL == "" || got.Installed {
+		t.Fatalf("unexpected find --json result entry: %+v", got)
+	}
+}
+
+// assertAC34MonorepoUpdated verifies both monorepo skills advanced to v1.1.0.
+func assertAC34MonorepoUpdated(t *testing.T, arsHome string) {
+	t.Helper()
+
+	lf, err := schema.LoadLockFile(library.LockFilePath(arsHome))
+	if err != nil {
+		t.Fatalf("load lock.json after monorepo update: %v", err)
+	}
+
+	for name, marker := range map[string]string{"skill-a": "# A V2", "skill-b": "# B V2"} {
+		if lf.Skills[name].Ref != "v1.1.0" {
+			t.Errorf("%s ref = %q, want v1.1.0", name, lf.Skills[name].Ref)
+		}
+
+		if !strings.Contains(readE2EFile(t, filepath.Join(library.SkillStorePath(arsHome, name), testUpdateSkillMD)), marker) {
+			t.Errorf("%s store content missing %q after update --ref v1.1.0", name, marker)
+		}
+	}
+}
+
+// assertAC32Completions verifies dynamic __complete subcommands inside and outside a project.
+func assertAC32Completions(t *testing.T, env *e2eEnv, proj string) {
+	t.Helper()
+
+	cases := []struct {
+		dir  string
+		kind string
+		want string
+	}{
+		{dir: proj, kind: "skills", want: "e2e-alpha"},
+		{dir: proj, kind: testCompleteProfiles, want: testProfileCore},
+		{dir: proj, kind: "backup-skills", want: "backed-up"},
+		{dir: proj, kind: flagTargets, want: testTargetAgents},
+		{dir: env.rootDir, kind: flagTargets, want: ""},
+	}
+
+	for _, tc := range cases {
+		out, errOut := env.mustBin(t, tc.dir, ExitOK, nil, cmdHiddenCompleteName, tc.kind)
+		if strings.TrimSpace(out) != tc.want || errOut != "" {
+			t.Fatalf("__complete %s in %s: out=%q err=%q want=%q", tc.kind, tc.dir, out, errOut, tc.want)
+		}
 	}
 }

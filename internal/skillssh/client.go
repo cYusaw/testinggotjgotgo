@@ -251,11 +251,12 @@ func NewClient(opts ClientOptions) (*Client, error) {
 
 // buildTransport extracts or clones a hardened HTTP transport enforcing TLS 1.2+.
 func buildTransport(base *http.Client) http.RoundTripper {
+	raw := http.DefaultTransport
 	if base != nil && base.Transport != nil {
-		return base.Transport
+		raw = base.Transport
 	}
 
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+	if dt, ok := raw.(*http.Transport); ok {
 		cloned := dt.Clone()
 		if cloned.TLSClientConfig == nil {
 			cloned.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
@@ -266,7 +267,7 @@ func buildTransport(base *http.Client) http.RoundTripper {
 		return cloned
 	}
 
-	return http.DefaultTransport
+	return raw
 }
 
 // checkRedirect enforces HTTPS-only redirects (allowing loopback HTTP only when
@@ -274,6 +275,10 @@ func buildTransport(base *http.Client) http.RoundTripper {
 func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
 		return errors.New("stopped after too many redirects")
+	}
+
+	if req.URL.User != nil {
+		return errors.New("redirect with embedded credentials is not allowed")
 	}
 
 	scheme := strings.ToLower(req.URL.Scheme)
@@ -309,7 +314,16 @@ func (c *Client) Search(ctx context.Context, opts SearchOptions) (*SearchResult,
 		}
 	}
 
-	clientFiltered := opts.Owner != "" || opts.Uninstalled
+	owner := strings.TrimSpace(opts.Owner)
+	if opts.Owner != "" && owner == "" {
+		return nil, &ConfigError{
+			Message: "--owner cannot be empty",
+			Hint:    "pass a non-empty GitHub owner name",
+		}
+	}
+
+	opts.Owner = owner
+	clientFiltered := owner != "" || opts.Uninstalled
 	reqLimit := limit
 
 	if clientFiltered {

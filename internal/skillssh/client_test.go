@@ -335,6 +335,8 @@ func TestClient_Search_SkipsMaliciousEntries(t *testing.T) {
 				{"name": "ok", "source": "onlyowner", "installs": 10},
 				{"name": "neg", "source": "good/repo", "installs": -1},
 				{"name": "missing-installs", "source": "good/repo"},
+				{"name": "null-installs", "source": "good/repo", "installs": null},
+				{"name": "float-installs", "source": "good/repo", "installs": 12.5},
 				{"source": "good/repo", "installs": 5},
 				"not-an-object",
 				{"name": "safe.skill_1", "source": "good-org/good.repo", "installs": 3}
@@ -465,4 +467,67 @@ func TestClient_Search_ErrorModes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClient_Search_RejectsUnsafeRedirects(t *testing.T) {
+	t.Parallel()
+
+	t.Run("redirect with embedded userinfo rejected", func(t *testing.T) {
+		t.Parallel()
+
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://alice@example.com/api/search", http.StatusFound)
+		}))
+		t.Cleanup(tlsSrv.Close)
+
+		client, err := NewClient(ClientOptions{BaseURL: tlsSrv.URL, HTTPClient: tlsSrv.Client()})
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		_, err = client.Search(t.Context(), SearchOptions{Query: testQueryReact, Limit: 5})
+		if err == nil || !strings.Contains(err.Error(), "embedded credentials") {
+			t.Fatalf("err = %v, want embedded credentials redirect error", err)
+		}
+	})
+
+	t.Run("loopback base rejecting non-loopback http redirect", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://example.com/downgraded", http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientOptions{BaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		_, err = client.Search(t.Context(), SearchOptions{Query: testQueryReact, Limit: 5})
+		if err == nil || !strings.Contains(err.Error(), "non-HTTPS") {
+			t.Fatalf("err = %v, want non-HTTPS redirect error", err)
+		}
+	})
+
+	t.Run("too many redirects rejected", func(t *testing.T) {
+		t.Parallel()
+
+		var srv *httptest.Server
+
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, srv.URL+"/api/search?loop=1", http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+
+		client, err := NewClient(ClientOptions{BaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewClient failed: %v", err)
+		}
+
+		_, err = client.Search(t.Context(), SearchOptions{Query: testQueryReact, Limit: 5})
+		if err == nil || !strings.Contains(err.Error(), "too many redirects") {
+			t.Fatalf("err = %v, want too many redirects error", err)
+		}
+	})
 }

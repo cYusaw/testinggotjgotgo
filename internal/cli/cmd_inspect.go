@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 
+	"github.com/not-lucky/ars/internal/budget"
 	"github.com/not-lucky/ars/internal/inspect"
 	"github.com/not-lucky/ars/internal/project"
 )
@@ -633,10 +635,7 @@ func writeStatusHuman(w io.Writer, res inspect.StatusResult) error {
 
 	ew.printf("Active skills: %d (%d muted)\n", res.ActiveCount, res.MutedCount)
 
-	pct := 0
-	if res.Budget.MaxMetadataTokens > 0 {
-		pct = (res.Budget.MetadataTokens * 100) / res.Budget.MaxMetadataTokens
-	}
+	pct := max(0, int(math.Round(budget.SharePercent(res.Budget.MetadataTokens, res.Budget.MaxMetadataTokens))))
 
 	ew.printf(
 		"Token budget: %s / %s tokens (%d%%)\n",

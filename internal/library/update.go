@@ -162,7 +162,6 @@ type UpdatedSkillItem struct {
 	Diff             string
 	BackupTimestamp  string
 	AffectedProjects []string
-	LintWarning      string
 	Reason           string
 	Hint             string
 	Outcome          UpdateOutcome
@@ -251,7 +250,7 @@ func Update(ctx context.Context, opts UpdateOptions) (UpdateResult, error) {
 		return UpdateResult{}, err
 	}
 
-	committedIndices, _, err := commitUpdatePlans(ctx, opts, plans)
+	committedIndices, err := commitUpdatePlans(ctx, opts, plans)
 	if err != nil {
 		return UpdateResult{}, err
 	}
@@ -1016,7 +1015,7 @@ func commitUpdatePlans(
 	ctx context.Context,
 	opts UpdateOptions,
 	plans []updatePlan,
-) ([]int, *schema.LockFile, error) {
+) ([]int, error) {
 	hasWork := false
 
 	for i := range plans {
@@ -1028,18 +1027,18 @@ func commitUpdatePlans(
 	}
 
 	if !hasWork {
-		return nil, nil, nil
+		return nil, nil
 	}
 
 	if opts.BeforeLockHook != nil {
 		if err := opts.BeforeLockHook(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
 
 	lock, err := storelock.Acquire(ctx, opts.HomeDir, "update")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	defer func() {
@@ -1048,7 +1047,7 @@ func commitUpdatePlans(
 
 	lockedLF, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
 	if err != nil {
-		return nil, nil, fmt.Errorf("reload lock.json under lock: %w", err)
+		return nil, fmt.Errorf("reload lock.json under lock: %w", err)
 	}
 
 	now := resolveNow(opts.Now)
@@ -1071,7 +1070,7 @@ func commitUpdatePlans(
 		}
 	}
 
-	return committed, lockedLF, nil
+	return committed, nil
 }
 
 // commitSingleUpdatePlan verifies concurrent drift for one skill and executes
@@ -1194,7 +1193,7 @@ func finalizeUpdateResult(plans []updatePlan, opts UpdateOptions, staleProjects,
 		Diff:          opts.Diff,
 		Items:         make([]UpdatedSkillItem, 0, len(plans)),
 		Actions:       make([]Action, 0, len(plans)),
-		Warnings:      make([]string, 0),
+		Warnings:      append(make([]string, 0, len(extraWarnings)), extraWarnings...),
 		Errors:        make([]string, 0),
 		StaleProjects: staleProjects,
 		Outcome:       UpdateOutcomeOK,
@@ -1223,10 +1222,6 @@ func appendPlanDiagnostics(res *UpdateResult, item UpdatedSkillItem, readOnly bo
 		Diff:   item.Diff,
 	}
 	res.Actions = append(res.Actions, action)
-
-	if item.LintWarning != "" {
-		res.Warnings = append(res.Warnings, item.LintWarning)
-	}
 
 	switch item.Status {
 	case UpdateStatusSkippedEdited, UpdateStatusSkippedExec, UpdateStatusSkippedDrift:
@@ -1310,6 +1305,8 @@ func updateOutcomeRank(outcome UpdateOutcome) int {
 		return 2
 	case UpdateOutcomeFindings:
 		return 1
+	case UpdateOutcomeOK:
+		return 0
 	default:
 		return 0
 	}

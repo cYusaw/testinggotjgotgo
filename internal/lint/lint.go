@@ -66,7 +66,6 @@ type Finding struct {
 	Fixed    bool     `json:"fixed"`
 }
 
-// Result holds the complete output of a lint run.
 // ScriptFixTarget identifies a non-executable script eligible for execute-bit
 // repair by the caller (such as internal/library.FixScriptPermissions).
 type ScriptFixTarget struct {
@@ -74,6 +73,7 @@ type ScriptFixTarget struct {
 	File  string
 }
 
+// Result holds the complete output of a lint run.
 type Result struct {
 	DryRun       bool              `json:"dryRun"`
 	Findings     []Finding         `json:"findings"`
@@ -121,7 +121,6 @@ type Options struct {
 	Sources         map[string]schema.SourceEntry
 	Rules           []string
 	Ignore          []string
-	Fix             bool
 	DryRun          bool
 	SingleSkillMode bool
 	Now             func() time.Time
@@ -166,8 +165,8 @@ func ValidateRuleFilters(rules, ignore []string) error {
 	return nil
 }
 
-// Run executes all active lint rules over opts.Skills and optionally applies
-// safe local fixes when opts.Fix is true and opts.DryRun is false.
+// Run executes all active lint rules over opts.Skills in read-only mode,
+// returning findings and any eligible ScriptFixTarget items for callers.
 func Run(ctx context.Context, opts Options) (Result, error) {
 	if err := ValidateRuleFilters(opts.Rules, opts.Ignore); err != nil {
 		return Result{}, err

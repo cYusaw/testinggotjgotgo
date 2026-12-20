@@ -714,7 +714,7 @@ func TestEditInvalidLintMetricsAndConcurrentTypeReplacement(t *testing.T) {
 		t.Fatalf("New() error = %v", err)
 	}
 
-	// Editor corrupts frontmatter -> post-edit LintErrors must be > 0.
+	// Editor corrupts frontmatter -> save succeeds and content hash updates.
 	corruptScript := writeEditorScript(t, "#!/bin/sh\nprintf 'no frontmatter\\n' > \"$1\"\n")
 
 	res, err := library.Edit(t.Context(), library.EditOptions{

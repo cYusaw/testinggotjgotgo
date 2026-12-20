@@ -251,7 +251,6 @@ func TestLintScriptFixAndDryRun(t *testing.T) {
 	dryRes, err := Run(t.Context(), Options{
 		HomeDir:         homeDir,
 		Skills:          allSkills,
-		Fix:             true,
 		DryRun:          true,
 		SingleSkillMode: true,
 	})
@@ -272,7 +271,6 @@ func TestLintScriptFixAndDryRun(t *testing.T) {
 	res, err := Run(t.Context(), Options{
 		HomeDir:         homeDir,
 		Skills:          allSkills,
-		Fix:             true,
 		SingleSkillMode: true,
 		Now:             func() time.Time { return fixedNow },
 	})
@@ -301,38 +299,6 @@ func TestLintScriptFixAndDryRun(t *testing.T) {
 	_ = hashLocalWithSrc
 	_ = dirGit
 	_ = dirLinked
-}
-
-func assertScriptFixResults(t *testing.T, lockPath, hashAuthored, hashLocalNoSrc, hashLocalWithSrc, dirGit, dirLinked string) {
-	t.Helper()
-
-	reloaded, err := schema.LoadLockFile(lockPath)
-	if err != nil {
-		t.Fatalf("reload lockfile: %v", err)
-	}
-
-	if reloaded.Skills["s-authored"].ContentHash == hashAuthored {
-		t.Error("authored contentHash was not refreshed after --fix")
-	}
-
-	if reloaded.Skills["s-local-nosrc"].ContentHash == hashLocalNoSrc {
-		t.Error("sourcePath-less local contentHash was not refreshed after --fix")
-	}
-
-	if reloaded.Skills["s-local-src"].ContentHash != hashLocalWithSrc {
-		t.Error("local skill with sourcePath must keep original contentHash untouched")
-	}
-
-	for _, dir := range []string{dirGit, dirLinked} {
-		info, statErr := os.Stat(filepath.Join(dir, "scripts", "check.sh"))
-		if statErr != nil {
-			t.Fatalf("stat script: %v", statErr)
-		}
-
-		if info.Mode().Perm()&0o111 != 0 {
-			t.Errorf("script in %s should not have been chmod +x", dir)
-		}
-	}
 }
 
 func TestLintRuleFiltersAndPrecedence(t *testing.T) {
@@ -549,7 +515,6 @@ func TestLintRejectsPathTraversalSkillName(t *testing.T) {
 	_, err := Run(t.Context(), Options{
 		HomeDir: homeDir,
 		Skills:  []string{relEscape},
-		Fix:     true,
 	})
 	if !errors.Is(err, fsx.ErrPathEscape) {
 		t.Fatalf("Run(traversal) err = %v, want fsx.ErrPathEscape", err)

@@ -65,8 +65,6 @@ type EditResult struct {
 	DryRun           bool
 	Changed          bool
 	HashUpdated      bool
-	LintErrors       int
-	LintWarnings     int
 	MetadataTokens   int
 	AffectedProjects []string
 	Warnings         []string

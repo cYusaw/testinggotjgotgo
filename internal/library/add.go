@@ -1087,6 +1087,7 @@ func previewEnableSkillBatch(
 		combined.EnabledSkills = append(combined.EnabledSkills, one.EnabledSkills...)
 		combined.Actions = append(combined.Actions, one.Actions...)
 		combined.Conflicts = append(combined.Conflicts, one.Conflicts...)
+
 		combined.PortabilityNotes = append(combined.PortabilityNotes, one.PortabilityNotes...)
 		if len(combined.BeforeActive) == 0 && len(one.BeforeActive) > 0 {
 			combined.BeforeActive = one.BeforeActive

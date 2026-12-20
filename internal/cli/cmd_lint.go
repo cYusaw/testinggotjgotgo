@@ -99,7 +99,6 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		Sources:  sources,
 		Rules:    rules,
 		Ignore:   ignore,
-		Fix:      fixFlag,
 		DryRun:   env.global.DryRun,
 	})
 	if err != nil {

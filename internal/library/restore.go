@@ -1,6 +1,6 @@
 // File restore.go implements skill backup diffing and restoration, including
 // stage-then-lock verification, pre-restore backup creation, linked-skill
-// safety, affected project reporting, and non-blocking post-restore lint checks.
+// safety, affected project reporting, and non-blocking post-restore verification.
 
 package library
 

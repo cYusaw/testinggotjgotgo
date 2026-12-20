@@ -124,12 +124,12 @@ func runUpdate(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 				Skills:          []string{skillName},
 				SingleSkillMode: true,
 			}); lintErr == nil && lintRes.ErrorCount > 0 {
-				res.Items[i].LintWarning = fmt.Sprintf(
+				res.Warnings = append(res.Warnings, fmt.Sprintf(
 					"updated skill %q has %d lint error(s); run 'ars lint %s' for details",
 					skillName,
 					lintRes.ErrorCount,
 					skillName,
-				)
+				))
 			}
 		}
 	}

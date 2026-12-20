@@ -626,14 +626,15 @@ func runEditOnSkill(
 		return handleAuthorMutationError(env, cmdEditName, env.global.DryRun, err)
 	}
 
+	var lintErrors, lintWarnings int
 	if !res.DryRun && res.Changed {
 		if lintRes, lintErr := lint.Run(ctx, lint.Options{
 			HomeDir:         homeDir,
 			Skills:          []string{res.Skill},
 			SingleSkillMode: true,
 		}); lintErr == nil {
-			res.LintErrors = lintRes.ErrorCount
-			res.LintWarnings = lintRes.WarningCount
+			lintErrors = lintRes.ErrorCount
+			lintWarnings = lintRes.WarningCount
 		}
 	}
 
@@ -663,8 +664,8 @@ func runEditOnSkill(
 		env.stdout,
 		"Saved %q: lint %d error(s), %d warning(s) | metadata ~%d tokens | %d affected project(s)\n",
 		res.Skill,
-		res.LintErrors,
-		res.LintWarnings,
+		lintErrors,
+		lintWarnings,
 		res.MetadataTokens,
 		len(res.AffectedProjects),
 	)

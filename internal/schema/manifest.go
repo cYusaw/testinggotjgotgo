@@ -529,7 +529,7 @@ func validateParsedURL(raw string) error {
 		return fmt.Errorf("%w: URL must not include query or fragment in %q", ErrInvalidSource, raw)
 	}
 
-	if isSkillsShHost(u.Hostname()) {
+	if naming.IsSkillsShHost(u.Hostname()) {
 		return fmt.Errorf("%w: skills.sh URL is not allowed in ars.json: %q", ErrInvalidSource, raw)
 	}
 
@@ -631,7 +631,7 @@ func validateSCPURL(raw string) error {
 		return fmt.Errorf("%w: invalid git@host:path source %q", ErrInvalidSource, raw)
 	}
 
-	if isSkillsShHost(host) {
+	if naming.IsSkillsShHost(host) {
 		return fmt.Errorf("%w: skills.sh host is not allowed in ars.json: %q", ErrInvalidSource, raw)
 	}
 
@@ -906,10 +906,4 @@ func encodeSourceEntry(entry SourceEntry) (map[string]jsontext.Value, error) {
 	}
 
 	return obj, nil
-}
-
-// isSkillsShHost reports whether host is skills.sh or www.skills.sh
-// (case-insensitively), which must never be stored in ars.json sources.
-func isSkillsShHost(host string) bool {
-	return strings.EqualFold(host, "skills.sh") || strings.EqualFold(host, "www.skills.sh")
 }

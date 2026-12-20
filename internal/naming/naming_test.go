@@ -296,3 +296,28 @@ func TestSuggest(t *testing.T) {
 		t.Errorf("Suggest empty input = %v, want nil", gotEmpty)
 	}
 }
+
+func TestIsSkillsShHost(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{host: "skills.sh", want: true},
+		{host: "www.skills.sh", want: true},
+		{host: "SKILLS.SH", want: true},
+		{host: "WWW.SKILLS.SH", want: true},
+		{host: "skills.sh.", want: true},
+		{host: "www.skills.sh.", want: true},
+		{host: "skills.sh..", want: false},
+		{host: "github.com", want: false},
+		{host: "not-skills.sh", want: false},
+	}
+
+	for _, tc := range cases {
+		if got := naming.IsSkillsShHost(tc.host); got != tc.want {
+			t.Errorf("IsSkillsShHost(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}

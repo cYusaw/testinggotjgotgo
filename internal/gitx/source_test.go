@@ -268,6 +268,18 @@ func TestParseSource_SkillsShValid(t *testing.T) {
 			wantSkill: "pr-review",
 		},
 		{
+			name:      "3-segment trailing-dot DNS skills.sh",
+			raw:       "https://skills.sh./acme/skills/code-review",
+			wantRepo:  testAcmeSkillsURL,
+			wantSkill: "code-review",
+		},
+		{
+			name:      "3-segment trailing-dot DNS www.skills.sh",
+			raw:       "https://www.skills.sh./acme/skills/sql-tuning",
+			wantRepo:  testAcmeSkillsURL,
+			wantSkill: "sql-tuning",
+		},
+		{
 			name:       "3-segment with ref and trailing .git on repo",
 			raw:        "https://skills.sh/acme/skills.git/pr-review/?ref=ignored#frag",
 			flagRef:    testMainBranch,

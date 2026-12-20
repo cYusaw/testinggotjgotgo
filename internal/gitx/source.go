@@ -461,11 +461,9 @@ func parseSchemeURLSource(raw, flagRef, normFlagSubpath string) (ParsedSource, e
 }
 
 // isSkillsShHost reports whether host is skills.sh or www.skills.sh
-// (case-insensitive).
+// (case-insensitive, ignoring a trailing DNS root dot).
 func isSkillsShHost(host string) bool {
-	lower := strings.ToLower(host)
-
-	return lower == skillsHost || lower == "www."+skillsHost
+	return naming.IsSkillsShHost(host)
 }
 
 // isGitWebHost reports whether host is GitHub or GitLab (including www.).

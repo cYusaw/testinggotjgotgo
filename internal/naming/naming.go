@@ -318,3 +318,11 @@ func extractBackupTimestamp(name string) (time.Time, int, bool) {
 
 	return t, s, true
 }
+
+// IsSkillsShHost reports whether host is skills.sh or www.skills.sh
+// (case-insensitively, ignoring a trailing DNS root dot).
+func IsSkillsShHost(host string) bool {
+	trimmed := strings.TrimSuffix(strings.ToLower(host), ".")
+
+	return trimmed == "skills.sh" || trimmed == "www.skills.sh"
+}

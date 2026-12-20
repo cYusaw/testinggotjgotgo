@@ -272,12 +272,12 @@ func prepareLocalAddSource(homeDir string, parsed gitx.ParsedSource) (resolvedAd
 		}
 	}
 
-	canonical, err := project.CanonicalRoot(parsed.LocalPath)
+	canonical, err := schema.CanonicalRoot(parsed.LocalPath)
 	if err != nil {
 		return resolvedAddSource{}, fmt.Errorf("canonicalize local source %q: %w", parsed.LocalPath, err)
 	}
 
-	canonicalStore, err := project.CanonicalStoreDir(homeDir)
+	canonicalStore, err := schema.CanonicalStoreDir(homeDir)
 	if err != nil {
 		return resolvedAddSource{}, fmt.Errorf("canonicalize store dir: %w", err)
 	}

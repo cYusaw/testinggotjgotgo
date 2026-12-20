@@ -697,12 +697,12 @@ func validateLocalSourcePath(homeDir, sourcePath string) (string, error) {
 		return "", fmt.Errorf("sourcePath %q is not a directory", sourcePath)
 	}
 
-	canonicalSource, err := project.CanonicalRoot(sourcePath)
+	canonicalSource, err := schema.CanonicalRoot(sourcePath)
 	if err != nil {
 		return "", fmt.Errorf("resolve sourcePath %q: %w", sourcePath, err)
 	}
 
-	canonicalStore, err := project.CanonicalStoreDir(homeDir)
+	canonicalStore, err := schema.CanonicalStoreDir(homeDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve library store: %w", err)
 	}

@@ -422,12 +422,12 @@ func validateLinkSource(homeDir, sourcePath string) (string, error) {
 		}
 	}
 
-	canonicalTarget, err := project.CanonicalRoot(sourcePath)
+	canonicalTarget, err := schema.CanonicalRoot(sourcePath)
 	if err != nil {
 		return "", fmt.Errorf("canonicalize link target %q: %w", sourcePath, err)
 	}
 
-	canonicalStore, err := project.CanonicalStoreDir(homeDir)
+	canonicalStore, err := schema.CanonicalStoreDir(homeDir)
 	if err != nil {
 		return "", fmt.Errorf("canonicalize store dir: %w", err)
 	}
@@ -485,7 +485,7 @@ func isSameLinkedTarget(homeDir string, snap StoreSnapshot, canonicalTarget stri
 		target = filepath.Join(StoreDir(homeDir), target)
 	}
 
-	resolved, err := project.CanonicalRoot(target)
+	resolved, err := schema.CanonicalRoot(target)
 	if err != nil {
 		return target == canonicalTarget
 	}
@@ -814,7 +814,7 @@ func Path(homeDir string, skills []string) ([]string, error) {
 	}
 
 	if len(skills) == 0 {
-		canonicalHome, err := project.CanonicalRoot(homeDir)
+		canonicalHome, err := schema.CanonicalRoot(homeDir)
 		if err != nil {
 			return nil, fmt.Errorf("canonicalize library home %q: %w", homeDir, err)
 		}
@@ -871,7 +871,7 @@ func resolveSkillPath(homeDir, name string, knownNames []string) (string, error)
 		return "", fmt.Errorf("store entry %q is not a directory; run 'ars doctor' to inspect", storePath)
 	}
 
-	canonical, err := project.CanonicalRoot(storePath)
+	canonical, err := schema.CanonicalRoot(storePath)
 	if err != nil {
 		return "", fmt.Errorf("canonicalize store path %q: %w", storePath, err)
 	}
@@ -1006,12 +1006,12 @@ func synthesizeUninstalledEnablePreview(
 	homeDir, projectRoot, skillName string,
 	kind schema.SkillKind,
 ) (project.ActivateResult, error) {
-	m, err := schema.LoadManifest(filepath.Join(projectRoot, project.ManifestFilename))
+	m, err := schema.LoadManifest(filepath.Join(projectRoot, schema.ManifestFilename))
 	if err != nil {
-		return project.ActivateResult{}, fmt.Errorf("load %s: %w", project.ManifestFilename, err)
+		return project.ActivateResult{}, fmt.Errorf("load %s: %w", schema.ManifestFilename, err)
 	}
 
-	storeDir, err := project.CanonicalStoreDir(homeDir)
+	storeDir, err := schema.CanonicalStoreDir(homeDir)
 	if err != nil {
 		return project.ActivateResult{}, err
 	}

@@ -394,7 +394,7 @@ func prepareMoveContext(opts ImportOptions, absPath string) (*moveProjectContext
 		return nil, err
 	}
 
-	manifestPath := filepath.Join(root, project.ManifestFilename)
+	manifestPath := filepath.Join(root, schema.ManifestFilename)
 
 	manifest, err := schema.LoadManifest(manifestPath)
 	if err != nil {

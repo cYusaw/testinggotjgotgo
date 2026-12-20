@@ -873,3 +873,68 @@ func TestRun_ActiveBrokenLinkedSkillPreservesTargetSymlinkOnFix(t *testing.T) {
 		t.Errorf("project target symlink for active broken linked skill must stay intact: %v", err)
 	}
 }
+
+func TestRun_CorruptIgnoreBlockReportedAsGitHygieneStale(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	createStoreSkill(t, homeDir, "alpha", "body")
+
+	lf := schema.NewLockFile()
+	lf.Skills["alpha"] = schema.LockEntry{Kind: schema.KindAuthored}
+	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
+		t.Fatalf("save lockfile: %v", err)
+	}
+
+	ignoreMode := schema.IgnoreModeGitignore
+	m := schema.NewManifest()
+	m.IgnoreMode = &ignoreMode
+	m.Targets = []string{testDefaultTarget}
+	m.Enabled = []string{"alpha"}
+	initCleanProject(t, homeDir, projDir, m)
+
+	mustSymlink(
+		t,
+		filepath.Join(homeDir, "store", "alpha"),
+		filepath.Join(projDir, ".agents", "skills", "alpha"),
+	)
+
+	corruptContent := "node_modules/\n# >>> ars managed (root: .) >>>\n.agents/skills/alpha\n"
+	gitignorePath := filepath.Join(projDir, ".gitignore")
+
+	if err := os.WriteFile(gitignorePath, []byte(corruptContent), 0o644); err != nil {
+		t.Fatalf("write corrupt .gitignore: %v", err)
+	}
+
+	res, err := doctor.Run(t.Context(), doctor.Options{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Fix:         true,
+	})
+	if err != nil {
+		t.Fatalf("doctor.Run should report corrupt ignore block as finding, got error: %v", err)
+	}
+
+	hygieneFindings := findChecks(res.Checks, doctor.CheckGitHygieneStale)
+	if len(hygieneFindings) != 1 {
+		t.Fatalf("expected 1 git-hygiene-stale finding, got %+v", hygieneFindings)
+	}
+
+	if hygieneFindings[0].Severity != doctor.SeverityWarning {
+		t.Errorf("severity = %q, want %q", hygieneFindings[0].Severity, doctor.SeverityWarning)
+	}
+
+	if hygieneFindings[0].Fixed {
+		t.Errorf("corrupt ignore block must not be auto-fixed: %+v", hygieneFindings[0])
+	}
+
+	after, err := os.ReadFile(gitignorePath)
+	if err != nil {
+		t.Fatalf("read .gitignore after fix: %v", err)
+	}
+
+	if string(after) != corruptContent {
+		t.Errorf(".gitignore was mutated despite corrupt markers: got %q", string(after))
+	}
+}

@@ -6,6 +6,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -309,6 +310,17 @@ func checkProjectGitHygiene(ctx context.Context, st *runState, activeSkills []st
 
 	stale, reason, err := project.IsGitHygieneStale(ctx, st.projectRoot, st.manifest, activeSkills, effectiveMode)
 	if err != nil {
+		if errors.Is(err, project.ErrCorruptIgnoreBlock) {
+			st.addFinding(CheckFinding{
+				Check:    CheckGitHygieneStale,
+				Severity: SeverityWarning,
+				Message:  fmt.Sprintf("git-hygiene block is corrupt (%v)", err),
+				Hint:     "Repair or remove the mismatched '# >>> ars managed' / '# <<< ars managed' markers in the ignore file, then run 'ars doctor --fix' or 'ars sync'.",
+			}, nil)
+
+			return nil
+		}
+
 		return fmt.Errorf("check git hygiene: %w", err)
 	}
 

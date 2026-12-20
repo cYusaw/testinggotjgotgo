@@ -13,6 +13,7 @@ import (
 	"github.com/not-lucky/ars/internal/doctor"
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/project"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 // doctorCommandSpec returns the commandSpec for "ars doctor".
@@ -61,24 +62,19 @@ func runDoctor(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		HomeDir:     homeDir,
 		ProjectRoot: projectRoot,
 		Ignore:      ignore,
-		Fix:         fixFlag,
 		DryRun:      env.global.DryRun,
 	})
 	if err != nil {
 		return mapDoctorError(err)
 	}
 
-	if !env.global.Quiet {
-		for _, warning := range res.Warnings {
-			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", warning)
+	if fixFlag {
+		if err := syncer.ApplyDoctorFixes(ctx, homeDir, projectRoot, &res); err != nil {
+			return mapDoctorError(err)
 		}
 	}
 
-	if env.global.Verbose && !env.global.Quiet {
-		for _, line := range res.VerboseLogs {
-			_, _ = fmt.Fprintf(env.stderr, "verbose: %s\n", line)
-		}
-	}
+	emitDoctorDiagnostics(env, res)
 
 	if err := writeDoctorOutput(env, res); err != nil {
 		return err
@@ -198,4 +194,21 @@ func writeDoctorHumanChecks(w io.Writer, res doctor.Result) error {
 	}
 
 	return nil
+}
+
+// emitDoctorDiagnostics writes non-blocking warnings and verbose logs to stderr.
+func emitDoctorDiagnostics(env *runEnv, res doctor.Result) {
+	if env.global.Quiet {
+		return
+	}
+
+	for _, warning := range res.Warnings {
+		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", warning)
+	}
+
+	if env.global.Verbose {
+		for _, line := range res.VerboseLogs {
+			_, _ = fmt.Fprintf(env.stderr, "verbose: %s\n", line)
+		}
+	}
 }

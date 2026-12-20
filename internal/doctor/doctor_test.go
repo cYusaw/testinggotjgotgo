@@ -14,9 +14,25 @@ import (
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 const testDefaultTarget = ".agents/skills"
+
+func runDoctorWithFix(t *testing.T, opts doctor.Options) (doctor.Result, error) {
+	t.Helper()
+
+	res, err := doctor.Run(t.Context(), opts)
+	if err != nil {
+		return doctor.Result{}, err
+	}
+
+	if err := syncer.ApplyDoctorFixes(t.Context(), opts.HomeDir, opts.ProjectRoot, &res); err != nil {
+		return doctor.Result{}, err
+	}
+
+	return res, nil
+}
 
 func mustMkdirAll(t *testing.T, dir string) {
 	t.Helper()
@@ -384,10 +400,9 @@ func TestRun_FixSafeAndIdempotentAndDryRun(t *testing.T) {
 
 	assertDryRunLeavesDiskUntouched(t, f)
 
-	fixRes, err := doctor.Run(t.Context(), doctor.Options{
+	fixRes, err := runDoctorWithFix(t, doctor.Options{
 		HomeDir:     f.homeDir,
 		ProjectRoot: f.projDir,
-		Fix:         true,
 	})
 	if err != nil {
 		t.Fatalf("doctor --fix: %v", err)
@@ -399,10 +414,9 @@ func TestRun_FixSafeAndIdempotentAndDryRun(t *testing.T) {
 
 	assertFixAppliedCleanly(t, f)
 
-	secondRes, err := doctor.Run(t.Context(), doctor.Options{
+	secondRes, err := runDoctorWithFix(t, doctor.Options{
 		HomeDir:     f.homeDir,
 		ProjectRoot: f.projDir,
-		Fix:         true,
 	})
 	if err != nil {
 		t.Fatalf("second doctor --fix: %v", err)
@@ -416,10 +430,9 @@ func TestRun_FixSafeAndIdempotentAndDryRun(t *testing.T) {
 func assertDryRunLeavesDiskUntouched(t *testing.T, f fixFixturePaths) {
 	t.Helper()
 
-	dryRes, err := doctor.Run(t.Context(), doctor.Options{
+	dryRes, err := runDoctorWithFix(t, doctor.Options{
 		HomeDir:     f.homeDir,
 		ProjectRoot: f.projDir,
-		Fix:         true,
 		DryRun:      true,
 	})
 	if err != nil {
@@ -554,9 +567,8 @@ func TestRun_ActiveStagingLockSkippedAndUnlockedCleaned(t *testing.T) {
 		_ = activeLock.Unlock()
 	}()
 
-	res, err := doctor.Run(t.Context(), doctor.Options{
+	res, err := runDoctorWithFix(t, doctor.Options{
 		HomeDir: homeDir,
-		Fix:     true,
 	})
 	if err != nil {
 		t.Fatalf("doctor.Run: %v", err)
@@ -588,9 +600,8 @@ func TestRun_IgnoreExcludesFromFindingsCountsExitAndFix(t *testing.T) {
 		t.Fatalf("save projects.json: %v", err)
 	}
 
-	res, err := doctor.Run(t.Context(), doctor.Options{
+	res, err := runDoctorWithFix(t, doctor.Options{
 		HomeDir: homeDir,
-		Fix:     true,
 		Ignore:  []string{doctor.CheckStaleProjectEntry},
 	})
 	if err != nil {
@@ -691,10 +702,9 @@ func TestRun_EdgeCases_MispointedMissingStore_NonDirProjectRoot_DualPreflight(t 
 
 		mustSymlink(t, otherDir, filepath.Join(targetDir, "missing-skill"))
 
-		res, err := doctor.Run(t.Context(), doctor.Options{
+		res, err := runDoctorWithFix(t, doctor.Options{
 			HomeDir:     homeDir,
 			ProjectRoot: projDir,
-			Fix:         true,
 		})
 		if err != nil {
 			t.Fatalf("doctor.Run: %v", err)
@@ -852,10 +862,9 @@ func TestRun_ActiveBrokenLinkedSkillPreservesTargetSymlinkOnFix(t *testing.T) {
 	projLink := filepath.Join(targetDir, "linked-skill")
 	mustSymlink(t, storeLink, projLink)
 
-	res, err := doctor.Run(t.Context(), doctor.Options{
+	res, err := runDoctorWithFix(t, doctor.Options{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
-		Fix:         true,
 	})
 	if err != nil {
 		t.Fatalf("doctor.Run: %v", err)
@@ -905,10 +914,9 @@ func TestRun_CorruptIgnoreBlockReportedAsGitHygieneStale(t *testing.T) {
 	gitignorePath := filepath.Join(projDir, ".gitignore")
 	mustWriteFile(t, gitignorePath, corruptContent)
 
-	res, err := doctor.Run(t.Context(), doctor.Options{
+	res, err := runDoctorWithFix(t, doctor.Options{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
-		Fix:         true,
 	})
 	if err != nil {
 		t.Fatalf("doctor.Run should report corrupt ignore block as finding, got error: %v", err)

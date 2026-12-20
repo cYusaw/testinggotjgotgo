@@ -235,3 +235,43 @@ func VerifyStoreSnapshot(homeDir string, lf *schema.LockFile, expected StoreSnap
 
 	return nil
 }
+
+// RemoveOrphanedStaging acquires the per-staging lock non-blockingly, removes
+// the staging directory, and unlinks the lock file while still holding the
+// lock to avoid an unlock-then-unlink race.
+func RemoveOrphanedStaging(stagingPath, lockPath string) (bool, string, error) {
+	lk, acquired, err := fsx.TryLock(lockPath)
+	if err != nil {
+		return false, "", fmt.Errorf("lock staging directory %s: %w", stagingPath, err)
+	}
+
+	if !acquired {
+		return false, fmt.Sprintf("skipped active staging directory %s (lock held)", stagingPath), nil
+	}
+
+	if removeErr := os.RemoveAll(stagingPath); removeErr != nil {
+		_ = lk.Unlock()
+
+		return false, "", fmt.Errorf("remove orphaned staging directory %s: %w", stagingPath, removeErr)
+	}
+
+	// Unlink the lock file while still holding the advisory lock on Unix to
+	// avoid an unlock-then-unlink race; retry after Unlock on Windows where
+	// open handles block deletion.
+	lockRemoveErr := os.Remove(lockPath)
+	unlockErr := lk.Unlock()
+
+	if lockRemoveErr != nil && !errors.Is(lockRemoveErr, os.ErrNotExist) {
+		lockRemoveErr = os.Remove(lockPath)
+	}
+
+	if lockRemoveErr != nil && !errors.Is(lockRemoveErr, os.ErrNotExist) {
+		return false, "", fmt.Errorf("remove staging lock %s: %w", lockPath, lockRemoveErr)
+	}
+
+	if unlockErr != nil {
+		return false, "", fmt.Errorf("unlock staging lock %s: %w", lockPath, unlockErr)
+	}
+
+	return true, "removed orphaned staging directory " + stagingPath, nil
+}

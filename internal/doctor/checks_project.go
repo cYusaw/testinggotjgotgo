@@ -158,10 +158,10 @@ func classifyAndRecordTargetEntry(
 			Severity: SeverityError,
 			Message:  fmt.Sprintf("dangling managed symlink %s/%s -> %s", normTarget, name, resolved),
 			Hint:     "Run 'ars doctor --fix' to remove the dangling managed symlink.",
-		}, &pendingFix{
-			kind:        fixUnlinkManaged,
-			path:        entryPath,
-			description: "remove dangling managed symlink " + entryPath,
+		}, &FixAction{
+			Kind:        FixUnlinkManaged,
+			Path:        entryPath,
+			Description: "remove dangling managed symlink " + entryPath,
 		})
 	case fsx.EntryManagedWrongDest:
 		recordWrongDestEntry(st, normTarget, name, entryPath, resolved, activeSet[name])
@@ -205,16 +205,16 @@ func recordWrongDestEntry(
 
 	wantDest := filepath.Join(st.canonStoreDir, name)
 
-	var fix *pendingFix
+	var fix *FixAction
 
 	hint := fmt.Sprintf("Restore or reinstall %q in the store, then run 'ars doctor --fix' to repair the symlink.", name)
 
 	if isStoreSkillHealthy(filepath.Join(st.storeDir, name)) {
-		fix = &pendingFix{
-			kind:        fixRepairManagedSymlink,
-			path:        entryPath,
-			dest:        wantDest,
-			description: fmt.Sprintf("repair managed symlink %s -> %s", entryPath, wantDest),
+		fix = &FixAction{
+			Kind:        FixRepairManagedSymlink,
+			Path:        entryPath,
+			Dest:        wantDest,
+			Description: fmt.Sprintf("repair managed symlink %s -> %s", entryPath, wantDest),
 		}
 		hint = "Run 'ars doctor --fix' to repair the managed symlink in place."
 	}
@@ -235,10 +235,10 @@ func recordStaleManagedEntry(st *runState, normTarget, name, entryPath string) {
 		Severity: SeverityWarning,
 		Message:  fmt.Sprintf("stale managed symlink %s/%s is outside the active skill set", normTarget, name),
 		Hint:     "Run 'ars doctor --fix' or 'ars sync --prune' to remove it.",
-	}, &pendingFix{
-		kind:        fixUnlinkManaged,
-		path:        entryPath,
-		description: "remove stale managed symlink " + entryPath,
+	}, &FixAction{
+		Kind:        FixUnlinkManaged,
+		Path:        entryPath,
+		Description: "remove stale managed symlink " + entryPath,
 	})
 }
 
@@ -272,12 +272,12 @@ func checkMissingTargetSymlinks(
 			Severity: SeverityWarning,
 			Message:  fmt.Sprintf("active skill %q is missing symlink in target %s", skillName, normTarget),
 			Hint:     "Run 'ars doctor --fix' or 'ars sync' to create the target symlink.",
-		}, &pendingFix{
-			kind:        fixCreateTargetSymlink,
-			path:        linkPath,
-			dest:        wantDest,
-			target:      normTarget,
-			description: fmt.Sprintf("create target symlink %s -> %s", linkPath, wantDest),
+		}, &FixAction{
+			Kind:        FixCreateTargetSymlink,
+			Path:        linkPath,
+			Dest:        wantDest,
+			Target:      normTarget,
+			Description: fmt.Sprintf("create target symlink %s -> %s", linkPath, wantDest),
 		})
 	}
 }
@@ -338,11 +338,12 @@ func checkProjectGitHygiene(ctx context.Context, st *runState, activeSkills []st
 		Severity: SeverityWarning,
 		Message:  msg,
 		Hint:     "Run 'ars doctor --fix' or 'ars sync' to rewrite the managed ignore block.",
-	}, &pendingFix{
-		kind:          fixRefreshGitHygiene,
-		effectiveMode: effectiveMode,
-		activeSkills:  slices.Clone(activeSkills),
-		description:   fmt.Sprintf("rewrite git-hygiene block (%s)", effectiveMode),
+	}, &FixAction{
+		Kind:          FixRefreshGitHygiene,
+		Targets:       slices.Clone(st.manifest.Targets),
+		EffectiveMode: effectiveMode,
+		ActiveSkills:  slices.Clone(activeSkills),
+		Description:   fmt.Sprintf("rewrite git-hygiene block (%s)", effectiveMode),
 	})
 
 	return nil

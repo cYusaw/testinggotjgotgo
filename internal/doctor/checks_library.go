@@ -243,11 +243,11 @@ func checkOrphanedStaging(st *runState) error {
 			Severity: SeverityInfo,
 			Message:  "orphaned staging directory " + dirPath,
 			Hint:     "Run 'ars doctor --fix' to remove unlocked staging directories.",
-		}, &pendingFix{
-			kind:        fixRemoveOrphanedStaging,
-			path:        dirPath,
-			stagingLock: lockPath,
-			description: "remove orphaned staging directory " + dirPath,
+		}, &FixAction{
+			Kind:        FixRemoveOrphanedStaging,
+			Path:        dirPath,
+			StagingLock: lockPath,
+			Description: "remove orphaned staging directory " + dirPath,
 		})
 	}
 
@@ -336,10 +336,10 @@ func recordStaleProjectEntry(st *runState, root string) {
 		Severity: SeverityInfo,
 		Message:  fmt.Sprintf("registered project %s no longer exists or has no ars.json", root),
 		Hint:     "Run 'ars doctor --fix' to prune stale entries from projects.json.",
-	}, &pendingFix{
-		kind:        fixRemoveStaleProject,
-		projectKey:  root,
-		description: fmt.Sprintf("remove stale project %s from projects.json", root),
+	}, &FixAction{
+		Kind:        FixRemoveStaleProject,
+		ProjectKey:  root,
+		Description: fmt.Sprintf("remove stale project %s from projects.json", root),
 	})
 }
 

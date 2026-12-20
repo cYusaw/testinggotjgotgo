@@ -1,5 +1,5 @@
-// Package doctor implements local health diagnostics and safe, reversible fixes
-// for the ars skill library and initialized projects.
+// Package doctor implements read-only local health diagnostics and safe
+// remediation planning for the ars skill library and initialized projects.
 package doctor
 
 import (
@@ -39,13 +39,11 @@ const (
 
 // Library layout filenames under HomeDir.
 const (
-	configFilename   = schema.ConfigFilename
-	lockFilename     = schema.LockFilename
-	libraryLockFile  = schema.LibraryLockName
-	stagingDirName   = schema.StagingDirName
-	stagingLockExt   = schema.LibraryLockName
-	maxSuggestions   = 3
-	doctorFixCmdName = "doctor --fix"
+	configFilename = schema.ConfigFilename
+	lockFilename   = schema.LockFilename
+	stagingDirName = schema.StagingDirName
+	stagingLockExt = schema.LibraryLockName
+	maxSuggestions = 3
 )
 
 // Severity classifies the impact level of a doctor check finding.
@@ -79,13 +77,14 @@ type CheckFinding struct {
 	Hint     string   `json:"hint"`
 }
 
-// Result holds the complete output of a doctor run.
+// Result holds the complete output of a doctor diagnostic run.
 type Result struct {
 	DryRun       bool           `json:"dryRun"`
 	Checks       []CheckFinding `json:"checks"`
 	ErrorCount   int            `json:"errorCount"`
 	WarningCount int            `json:"warningCount"`
 	InfoCount    int            `json:"infoCount"`
+	Fixes        []FixAction    `json:"-"`
 	VerboseLogs  []string       `json:"-"`
 	Warnings     []string       `json:"-"`
 }
@@ -96,12 +95,11 @@ func (r Result) HasBlockingFindings(strict bool) bool {
 	return r.ErrorCount > 0 || (strict && r.WarningCount > 0)
 }
 
-// Options configures a doctor run.
+// Options configures a read-only doctor diagnostic run.
 type Options struct {
 	HomeDir      string
 	ProjectRoot  string
 	Ignore       []string
-	Fix          bool
 	DryRun       bool
 	CheckSymlink func(dir string) error
 }
@@ -109,7 +107,7 @@ type Options struct {
 // trackedFinding pairs a user-visible CheckFinding with an optional local fix.
 type trackedFinding struct {
 	finding CheckFinding
-	fix     *pendingFix
+	fix     *FixAction
 }
 
 // runState holds shared loaded state for a single doctor execution.
@@ -143,9 +141,8 @@ func ValidateIgnoreFilters(ignore []string) error {
 	return nil
 }
 
-// Run performs native symlink preflight, inspects library and optional project
-// health, and applies safe local fixes when opts.Fix is true and opts.DryRun is
-// false.
+// Run performs native symlink preflight and read-only library/project health
+// diagnostics, returning deterministic findings and planned FixActions.
 func Run(ctx context.Context, opts Options) (Result, error) {
 	if err := ValidateIgnoreFilters(opts.Ignore); err != nil {
 		return Result{}, err
@@ -170,26 +167,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	var (
-		verboseLogs []string
-		warnings    []string
-	)
-
-	if opts.Fix {
-		logs, warns, err := applyOrPreviewFixes(ctx, st, opts.DryRun)
-		if err != nil {
-			return Result{}, err
-		}
-
-		verboseLogs = logs
-		warnings = warns
-	}
-
-	return buildResult(opts.DryRun, st.findings, verboseLogs, warnings), nil
+	return buildResult(opts.DryRun, st.findings), nil
 }
 
 // preflightSymlinkCapability verifies native symlink creation on every active
-// filesystem (project root and library home) before running checks or fixes.
+// filesystem (project root and library home) before running checks.
 func preflightSymlinkCapability(opts Options) error {
 	checkFn := opts.CheckSymlink
 	if checkFn == nil {
@@ -308,7 +290,7 @@ func (s *runState) isIgnored(checkID string) bool {
 }
 
 // addFinding appends a finding (and optional fix) unless checkID is ignored.
-func (s *runState) addFinding(f CheckFinding, fix *pendingFix) {
+func (s *runState) addFinding(f CheckFinding, fix *FixAction) {
 	if s.isIgnored(f.Check) {
 		return
 	}
@@ -319,26 +301,36 @@ func (s *runState) addFinding(f CheckFinding, fix *pendingFix) {
 	})
 }
 
-// buildResult sorts findings deterministically and tallies unfixed counts.
-func buildResult(dryRun bool, tracked []trackedFinding, verboseLogs, warnings []string) Result {
-	checks := make([]CheckFinding, 0, len(tracked))
-	for _, item := range tracked {
-		checks = append(checks, item.finding)
-	}
+// buildResult sorts findings deterministically, binds each planned FixAction to
+// its sorted finding index, and tallies unfixed counts.
+func buildResult(dryRun bool, tracked []trackedFinding) Result {
+	sorted := slices.Clone(tracked)
 
-	slices.SortFunc(checks, func(a, b CheckFinding) int {
+	slices.SortFunc(sorted, func(a, b trackedFinding) int {
 		return cmp.Or(
-			cmp.Compare(severityRank(a.Severity), severityRank(b.Severity)),
-			cmp.Compare(a.Check, b.Check),
-			cmp.Compare(a.Message, b.Message),
+			cmp.Compare(severityRank(a.finding.Severity), severityRank(b.finding.Severity)),
+			cmp.Compare(a.finding.Check, b.finding.Check),
+			cmp.Compare(a.finding.Message, b.finding.Message),
 		)
 	})
 
+	checks := make([]CheckFinding, 0, len(sorted))
+	fixes := make([]FixAction, 0)
+
+	for i, item := range sorted {
+		checks = append(checks, item.finding)
+
+		if item.fix != nil {
+			fx := *item.fix
+			fx.FindingIndex = i
+			fixes = append(fixes, fx)
+		}
+	}
+
 	res := Result{
-		DryRun:      dryRun,
-		Checks:      checks,
-		VerboseLogs: verboseLogs,
-		Warnings:    warnings,
+		DryRun: dryRun,
+		Checks: checks,
+		Fixes:  fixes,
 	}
 
 	for _, c := range checks {

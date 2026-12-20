@@ -20,9 +20,8 @@ Local build, tooling, formatting, linting, testing, and verification workflows f
 
 ## 2. Repository Layout & Skills
 
-- `specs/` — v1 functional specification (`specs/README.md` is the index; `01`–`08` cover overview/invariants, library management, project/sync, lint/budget/doctor, CLI reference, data model, NFRs/acceptance criteria, and open questions).
 - `cmd/ars/` — minimal CLI entry point (`main.go` delegates to `internal/cli.Run`).
-- `internal/` — private domain and CLI packages (`budget`, `cli`, `completion`, `doctor`, `fsx`, `gitx`, `inspect`, `library`, `lint`, `naming`, `project`, `schema`, `skill`, `skillssh`, `syncer`).
+- `internal/` — private domain and CLI packages (`budget`, `cli`, `completion`, `doctor`, `fsx`, `gitx`, `inspect`, `library`, `lint`, `naming`, `project`, `schema`, `skill`, `skillssh`, `sourceurl`, `storelock`, `syncer`).
 - `.golangci.yml` — `golangci-lint` v2 configuration (`version: "2"`).
 - `.agents/skills/` — upstream Go and Nix agent skills:
   - Go: `golang-cli`, `golang-project-layout`, `golang-code-style`, `golang-error-handling`, `golang-testing`, `golang-lint`, `golang-safety`, `golang-security`, `use-modern-go`
@@ -72,5 +71,5 @@ nix run . -- --version
 - **Isolation:** Always isolate filesystem and symlink tests using `t.TempDir()` and `t.Setenv("ARS_HOME", ...)` — never read or mutate the developer's real `~/.ars/`.
 - **Parallelism:** Mark unit tests and subtests with `t.Parallel()` (enforced by `paralleltest` in `.golangci.yml`), except where `t.Setenv` is used (which cannot be combined with `t.Parallel()`).
 - **Offline determinism:** Test Git operations against local bare/working repositories created inside `t.TempDir()` — never hit the network in unit or integration tests.
-- **Contract verification:** Test safety invariants (`INV-1`–`INV-6` in `specs/01-overview-and-invariants.md`) and exit codes (`0`, `1`, `2`, `3`, `130`, `143` in `specs/05-cli-reference.md`) through public APIs and CLI entry points.
+- **Contract verification:** Test the safety invariants listed in `AGENTS.PROJECT.md` §10.1 and exit codes (`0`, `1`, `2`, `3`, `130`, `143`) through public APIs and CLI entry points.
 - **Spotless worktree:** Ensure no `./result` symlinks, compiled binaries, or coverage files remain, and inspect `git status` and `git diff` after final edits.

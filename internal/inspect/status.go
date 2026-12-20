@@ -1,5 +1,5 @@
 // File status.go implements read-only project status inspection ("ars status"
-// / "ars st"), drift detection, and deterministic 8-tier next-action selection.
+// / "ars st"), drift detection, and deterministic 9-tier next-action selection.
 
 package inspect
 
@@ -493,7 +493,7 @@ func collectLocallyEditedActive(
 }
 
 // selectNextAction returns the single highest-priority next-action command
-// following the deterministic 8-tier precedence order.
+// following the deterministic 9-tier precedence order.
 func selectNextAction(d driftDetails, hasDriftedProfiles bool) string {
 	switch {
 	case len(d.drift.Conflicts) > 0:

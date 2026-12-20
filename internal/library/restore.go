@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/not-lucky/ars/internal/fsx"
-	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -362,7 +361,7 @@ func executeRestore(
 		return RestoreResult{}, err
 	}
 
-	swapRes, lf, warnings, err := commitRestoreLocked(ctx, opts, selected, preSnap, staged)
+	swapRes, _, warnings, err := commitRestoreLocked(ctx, opts, selected, preSnap, staged)
 	unlockErr := lock.Unlock()
 
 	if err != nil {
@@ -371,13 +370,6 @@ func executeRestore(
 
 	if unlockErr != nil {
 		return RestoreResult{}, fmt.Errorf("release library lock: %w", unlockErr)
-	}
-
-	skipLint := selected.Kind == schema.KindLinked && linkedTargetWarning(selected.Skill, selected.Entry.Path) != ""
-	if !skipLint {
-		if lintWarn := postRestoreLintWarning(ctx, opts.HomeDir, selected.Skill, cfg, lf); lintWarn != "" {
-			warnings = append(warnings, lintWarn)
-		}
 	}
 
 	affected, projErr := affectedProjectsStrict(opts.HomeDir, selected.Skill, cfg)
@@ -665,33 +657,6 @@ func affectedProjectsStrict(homeDir, skill string, cfg *schema.Config) ([]string
 	}
 
 	return roots, nil
-}
-
-// postRestoreLintWarning runs single-skill lint on the restored skill and
-// returns a non-blocking one-line warning when lint errors are found.
-func postRestoreLintWarning(
-	ctx context.Context,
-	homeDir, skill string,
-	cfg *schema.Config,
-	lf *schema.LockFile,
-) string {
-	res, err := lint.Run(ctx, lint.Options{
-		HomeDir:         homeDir,
-		Skills:          []string{skill},
-		Config:          cfg,
-		LockFile:        lf,
-		SingleSkillMode: true,
-	})
-	if err != nil || res.ErrorCount == 0 {
-		return ""
-	}
-
-	return fmt.Sprintf(
-		"restored skill %q has %d lint error(s); run 'ars lint %s' for details",
-		skill,
-		res.ErrorCount,
-		skill,
-	)
 }
 
 // linkedTargetWarning inspects a linked skill's external target path and

@@ -369,11 +369,8 @@ func TestRestore_AffectedProjectsAndLintWarning(t *testing.T) {
 		t.Fatalf("expected 1 affected project, got %v", res.AffectedProjects)
 	}
 
-	hasLintWarn := slices.ContainsFunc(res.Warnings, func(w string) bool {
-		return strings.Contains(w, "lint error")
-	})
-	if !hasLintWarn {
-		t.Fatalf("expected non-blocking lint warning, got %v", res.Warnings)
+	if len(res.AffectedProjects) != 1 {
+		t.Fatalf("expected 1 affected project, got %v", res.AffectedProjects)
 	}
 }
 

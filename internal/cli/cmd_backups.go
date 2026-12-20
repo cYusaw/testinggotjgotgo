@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/naming"
 )
 
@@ -142,6 +143,21 @@ func runRestore(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	})
 	if err != nil {
 		return handleLibraryMutationError(env, "restore", env.global.DryRun || diffOnly, err)
+	}
+
+	if !env.global.DryRun && !diffOnly && res.Skill != "" {
+		if lintRes, lintErr := lint.Run(ctx, lint.Options{
+			HomeDir:         homeDir,
+			Skills:          []string{res.Skill},
+			SingleSkillMode: true,
+		}); lintErr == nil && lintRes.ErrorCount > 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf(
+				"restored skill %q has %d lint error(s); run 'ars lint %s' for details",
+				res.Skill,
+				lintRes.ErrorCount,
+				res.Skill,
+			))
+		}
 	}
 
 	return writeRestoreOutput(env, res)

@@ -15,6 +15,7 @@ import (
 
 	"github.com/not-lucky/ars/internal/gitx"
 	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/schema"
 )
 
@@ -109,6 +110,28 @@ func runUpdate(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	res, err := library.Update(ctx, opts)
 	if err != nil {
 		return handleUpdateError(env, parsed, opts, err)
+	}
+
+	if !env.global.DryRun {
+		for i := range res.Items {
+			if res.Items[i].Status != library.UpdateStatusUpdated {
+				continue
+			}
+
+			skillName := res.Items[i].Skill
+			if lintRes, lintErr := lint.Run(ctx, lint.Options{
+				HomeDir:         homeDir,
+				Skills:          []string{skillName},
+				SingleSkillMode: true,
+			}); lintErr == nil && lintRes.ErrorCount > 0 {
+				res.Items[i].LintWarning = fmt.Sprintf(
+					"updated skill %q has %d lint error(s); run 'ars lint %s' for details",
+					skillName,
+					lintRes.ErrorCount,
+					skillName,
+				)
+			}
+		}
 	}
 
 	return writeUpdateOutput(env, homeDir, res)

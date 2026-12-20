@@ -13,6 +13,7 @@ import (
 
 	"github.com/not-lucky/ars/internal/budget"
 	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -623,6 +624,17 @@ func runEditOnSkill(
 	})
 	if err != nil {
 		return handleAuthorMutationError(env, cmdEditName, env.global.DryRun, err)
+	}
+
+	if !res.DryRun && res.Changed {
+		if lintRes, lintErr := lint.Run(ctx, lint.Options{
+			HomeDir:         homeDir,
+			Skills:          []string{res.Skill},
+			SingleSkillMode: true,
+		}); lintErr == nil {
+			res.LintErrors = lintRes.ErrorCount
+			res.LintWarnings = lintRes.WarningCount
+		}
 	}
 
 	if env.global.Quiet {

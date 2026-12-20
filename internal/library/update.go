@@ -1160,28 +1160,11 @@ func enrichCommittedUpdates(
 			}
 		}
 
-		plans[idx].item.LintWarning = postUpdateLintWarning(ctx, opts.HomeDir, skill, cfg, lockedLF)
 	}
 
 	slices.Sort(staleAll)
 
 	return staleAll
-}
-
-// postUpdateLintWarning runs a non-blocking lint check on an updated skill and
-// returns a one-line warning when lint errors are present.
-func postUpdateLintWarning(
-	ctx context.Context,
-	homeDir, skill string,
-	cfg *schema.Config,
-	lf *schema.LockFile,
-) string {
-	msg := postRestoreLintWarning(ctx, homeDir, skill, cfg, lf)
-	if msg == "" {
-		return ""
-	}
-
-	return strings.Replace(msg, "restored skill ", "updated skill ", 1)
 }
 
 // finalizeUpdateResult assembles UpdateResult with non-nil slices, actions,

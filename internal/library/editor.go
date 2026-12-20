@@ -19,7 +19,6 @@ import (
 	"unicode"
 
 	"github.com/not-lucky/ars/internal/fsx"
-	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/skill"
@@ -431,7 +430,7 @@ func finalizeEdit(
 	}
 
 	if res.Changed || entry.Kind == schema.KindLinked {
-		if err := populatePostEditMetrics(ctx, opts.HomeDir, opts.Skill, cfg, lf, &res); err != nil {
+		if err := populatePostEditMetrics(opts.HomeDir, opts.Skill, cfg, &res); err != nil {
 			return EditResult{}, err
 		}
 	}
@@ -534,26 +533,10 @@ func applyPostEditHashPolicy(
 // populatePostEditMetrics collects single-skill lint counts, SKILL.md metadata
 // token estimate, and affected registered project paths.
 func populatePostEditMetrics(
-	ctx context.Context,
 	homeDir, skillName string,
 	cfg *schema.Config,
-	lf *schema.LockFile,
 	res *EditResult,
 ) error {
-	lintRes, err := lint.Run(ctx, lint.Options{
-		HomeDir:         homeDir,
-		Skills:          []string{skillName},
-		Config:          cfg,
-		LockFile:        lf,
-		SingleSkillMode: true,
-	})
-	if err != nil {
-		return fmt.Errorf("lint edited skill %q: %w", skillName, err)
-	}
-
-	res.LintErrors = lintRes.ErrorCount
-	res.LintWarnings = lintRes.WarningCount
-
 	skillDir := SkillStorePath(homeDir, skillName)
 	if data, readErr := fsx.ReadFileContained(skillDir, skillMDFilename); readErr == nil {
 		if parsed, parseErr := skill.ParseSkillMD(data); parseErr == nil {

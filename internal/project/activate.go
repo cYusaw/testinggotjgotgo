@@ -722,12 +722,12 @@ func applyEnableMutations(
 				Target: p,
 				Detail: "attached profile " + p,
 			})
+			m.ProfileSnapshots[p] = sortedUniqueStrings(cfg.Profiles[p])
+		} else if _, hasSnapshot := m.ProfileSnapshots[p]; !hasSnapshot {
+			m.ProfileSnapshots[p] = sortedUniqueStrings(cfg.Profiles[p])
 		}
 
-		members := sortedUniqueStrings(cfg.Profiles[p])
-		m.ProfileSnapshots[p] = members
-
-		for _, s := range members {
+		for _, s := range m.ProfileSnapshots[p] {
 			if _, isMuted := disabledSet[s]; isMuted {
 				mutedSet[s] = struct{}{}
 			}

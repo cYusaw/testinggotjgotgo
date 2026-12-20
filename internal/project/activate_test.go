@@ -813,3 +813,47 @@ func TestDisableSkillInBothEnabledAndProfile(t *testing.T) {
 		[]string{testTargetAgents, testTargetClaude},
 	)
 }
+
+func TestEnableAlreadyAttachedProfilePreservesSnapshotDrift(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateProject(t)
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{
+		testProfileCore: {testSkillAlpha},
+	}
+
+	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+		t.Fatalf("SaveConfig initial: %v", err)
+	}
+
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Profiles:    []string{testProfileCore},
+	})
+
+	// Update the profile in global config.json so it drifts from the attach-time snapshot.
+	cfg.Profiles[testProfileCore] = []string{testSkillAlpha, testSkillPRReview}
+	if err := schema.SaveConfig(filepath.Join(homeDir, "config.json"), cfg); err != nil {
+		t.Fatalf("SaveConfig updated: %v", err)
+	}
+
+	// Re-enabling an already-attached profile must not silently overwrite its snapshot.
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Profiles:    []string{testProfileCore},
+	})
+
+	m := mustLoadManifestForTest(t, projDir)
+	if !slices.Equal(m.ProfileSnapshots[testProfileCore], []string{testSkillAlpha}) {
+		t.Fatalf("profileSnapshots[%q] = %v, want [%s] (drift must remain visible)", testProfileCore, m.ProfileSnapshots[testProfileCore], testSkillAlpha)
+	}
+
+	resolved := ResolveActive(m, cfg)
+	if len(resolved.Drifts) != 1 || resolved.Drifts[0].Profile != testProfileCore {
+		t.Fatalf("expected drift for %q to remain detectable, got %+v", testProfileCore, resolved.Drifts)
+	}
+}

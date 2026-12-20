@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/not-lucky/ars/internal/budget"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -32,17 +30,6 @@ type ActivateOptions struct {
 	Profiles    []string
 	DryRun      bool
 	Now         time.Time
-}
-
-// BudgetDelta summarizes the pre- and post-change metadata token usage for a
-// project activation mutation.
-type BudgetDelta struct {
-	BeforeTokens int
-	AfterTokens  int
-	MaxTokens    int
-	Delta        int
-	Percent      int
-	Exceeded     bool
 }
 
 // PortabilityNote records an enabled skill whose provenance has no remote
@@ -74,8 +61,9 @@ type ActivateResult struct {
 	MissingStore        []string
 	MissingStoreSources map[string]string
 	PortabilityNotes    []PortabilityNote
-	BudgetDelta         BudgetDelta
-	BudgetWarnings      []string
+	BeforeActive        []string
+	AfterActive         []string
+	Sources             map[string]schema.SourceEntry
 	WorktreeWarning     string
 	InGit               bool
 	ExcludeSkippedNoGit bool
@@ -135,34 +123,6 @@ func (e *AllUnknownActivateError) Error() string {
 	}
 
 	return "unknown skills/profiles: " + strings.Join(names, ", ")
-}
-
-// FormatBudgetDelta renders a human-readable metadata token budget delta line
-// such as "Metadata budget: 1,840 → 2,190 / 4,000 tokens (+350, 55%)".
-func FormatBudgetDelta(d BudgetDelta) string {
-	sign := "+"
-	absDelta := d.Delta
-
-	if d.Delta < 0 {
-		sign = "-"
-		absDelta = -d.Delta
-	}
-
-	line := fmt.Sprintf(
-		"Metadata budget: %s → %s / %s tokens (%s%s, %d%%)",
-		formatCommaInt(d.BeforeTokens),
-		formatCommaInt(d.AfterTokens),
-		formatCommaInt(d.MaxTokens),
-		sign,
-		formatCommaInt(absDelta),
-		d.Percent,
-	)
-
-	if d.Exceeded {
-		line += fmt.Sprintf(" [warning: exceeds limit of %s]", formatCommaInt(d.MaxTokens))
-	}
-
-	return line
 }
 
 // ValidateActivateArgs validates skill and profile argument syntax without
@@ -261,16 +221,6 @@ func Enable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) {
 
 	beforeRes := ResolveActive(state.manifest, state.cfg)
 
-	beforeBudget, err := calcProjectBudget(
-		opts.HomeDir,
-		beforeRes.Active,
-		state.cfg,
-		state.manifest.Sources,
-	)
-	if err != nil {
-		return ActivateResult{}, err
-	}
-
 	res := newActivateResult(unknowns)
 	applyEnableMutations(state, activateMutationInput{
 		validProfiles: validProfiles,
@@ -282,18 +232,9 @@ func Enable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) {
 		return ActivateResult{}, err
 	}
 
-	afterBudget, err := calcProjectBudget(
-		opts.HomeDir,
-		afterRes.Active,
-		state.cfg,
-		state.manifest.Sources,
-	)
-	if err != nil {
-		return ActivateResult{}, err
-	}
-
-	res.BudgetDelta = computeBudgetDelta(beforeBudget, afterBudget)
-	res.BudgetWarnings = afterBudget.Warnings
+	res.BeforeActive = beforeRes.Active
+	res.AfterActive = afterRes.Active
+	res.Sources = cloneSourceEntries(state.manifest.Sources)
 	res.PortabilityNotes = collectPortabilityNotes(
 		validSkills,
 		validProfiles,
@@ -347,16 +288,6 @@ func Disable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) 
 		return ActivateResult{}, &AllUnknownActivateError{Items: unknowns}
 	}
 
-	beforeBudget, err := calcProjectBudget(
-		opts.HomeDir,
-		beforeRes.Active,
-		state.cfg,
-		state.manifest.Sources,
-	)
-	if err != nil {
-		return ActivateResult{}, err
-	}
-
 	res := newActivateResult(unknowns)
 	applyDisableMutations(state, activateMutationInput{
 		validProfiles: validProfiles,
@@ -368,18 +299,9 @@ func Disable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) 
 		return ActivateResult{}, err
 	}
 
-	afterBudget, err := calcProjectBudget(
-		opts.HomeDir,
-		afterRes.Active,
-		state.cfg,
-		state.manifest.Sources,
-	)
-	if err != nil {
-		return ActivateResult{}, err
-	}
-
-	res.BudgetDelta = computeBudgetDelta(beforeBudget, afterBudget)
-	res.BudgetWarnings = afterBudget.Warnings
+	res.BeforeActive = beforeRes.Active
+	res.AfterActive = afterRes.Active
+	res.Sources = cloneSourceEntries(state.manifest.Sources)
 
 	if err := preflightActivateMutation(ctx, activatePreflightReq{
 		opts:         opts,
@@ -520,7 +442,8 @@ func newActivateResult(unknowns []UnknownItem) ActivateResult {
 		MissingStore:        []string{},
 		MissingStoreSources: map[string]string{},
 		PortabilityNotes:    []PortabilityNote{},
-		BudgetWarnings:      []string{},
+		BeforeActive:        []string{},
+		AfterActive:         []string{},
 	}
 }
 
@@ -909,41 +832,19 @@ func isNonPortableKind(kind schema.SkillKind) bool {
 	return kind == schema.KindLocal || kind == schema.KindLinked || kind == schema.KindAuthored
 }
 
-// calcProjectBudget computes metadata token budget for the given active skills.
-func calcProjectBudget(
-	homeDir string,
-	active []string,
-	cfg *schema.Config,
-	sources map[string]schema.SourceEntry,
-) (budget.Result, error) {
-	res, err := budget.Calculate(budget.Options{
-		HomeDir: homeDir,
-		Skills:  active,
-		Config:  cfg,
-		Sources: sources,
-	})
-	if err != nil {
-		return budget.Result{}, fmt.Errorf("calculate metadata budget: %w", err)
+// cloneSourceEntries returns a shallow copy of sources so callers may inspect
+// manifest provenance without aliasing internal maps.
+func cloneSourceEntries(sources map[string]schema.SourceEntry) map[string]schema.SourceEntry {
+	if len(sources) == 0 {
+		return nil
 	}
 
-	return res, nil
-}
-
-// computeBudgetDelta builds a BudgetDelta from pre- and post-change budgets.
-func computeBudgetDelta(before, after budget.Result) BudgetDelta {
-	pct := 0
-	if after.MaxMetadataTokens > 0 {
-		pct = max(0, int(math.Round((float64(after.TotalMetadataTokens)*100.0)/float64(after.MaxMetadataTokens))))
+	out := make(map[string]schema.SourceEntry, len(sources))
+	for k, v := range sources {
+		out[k] = v
 	}
 
-	return BudgetDelta{
-		BeforeTokens: before.TotalMetadataTokens,
-		AfterTokens:  after.TotalMetadataTokens,
-		MaxTokens:    after.MaxMetadataTokens,
-		Delta:        after.TotalMetadataTokens - before.TotalMetadataTokens,
-		Percent:      pct,
-		Exceeded:     after.Exceeded,
-	}
+	return out
 }
 
 // activatePreflightReq bundles inputs for preflightActivateMutation.

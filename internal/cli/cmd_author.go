@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/not-lucky/ars/internal/budget"
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
@@ -731,7 +732,7 @@ func appendEnableToEnvelope(envelope *MutatingEnvelope, enableRes *project.Activ
 
 	envelope.Actions = append(envelope.Actions, toActionItems(enableRes.Actions)...)
 
-	warnings, errMsgs := collectActivateDiagnostics(*enableRes)
+	warnings, errMsgs := collectActivateDiagnostics(*enableRes, budget.DeltaResult{})
 	envelope.Warnings = append(envelope.Warnings, warnings...)
 	envelope.Errors = append(envelope.Errors, errMsgs...)
 
@@ -749,12 +750,16 @@ func finalizeOptionalEnableHuman(env *runEnv, enableRes *project.ActivateResult)
 		emitWorktreeWarning(env, enableRes.WorktreeWarning)
 		emitPortabilityNotes(env, enableRes.PortabilityNotes)
 
-		if enableRes.BudgetDelta.Exceeded {
-			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", project.FormatBudgetDelta(enableRes.BudgetDelta))
-		}
+		if homeDir, homeErr := resolveHomeDir(env.global); homeErr == nil {
+			if deltaRes, deltaErr := calcActivateBudgetDelta(homeDir, *enableRes); deltaErr == nil {
+			if deltaRes.Delta.Exceeded {
+				_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", budget.FormatDelta(deltaRes.Delta))
+			}
 
-		for _, w := range enableRes.BudgetWarnings {
-			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
+				for _, w := range deltaRes.Warnings {
+					_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
+				}
+			}
 		}
 	}
 

@@ -41,7 +41,7 @@ func assertProfileShowCore(t *testing.T, homeDir string) {
 		t.Fatalf("unexpected ShowProfile installed flags: %+v", show.Skills)
 	}
 
-	if show.TotalMetadataTokens <= 0 || len(show.Projects) != 1 {
+	if len(show.Skills) != 2 || len(show.Projects) != 1 {
 		t.Fatalf("unexpected ShowProfile totals/projects: %+v", show)
 	}
 }

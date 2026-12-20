@@ -12,6 +12,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/not-lucky/ars/internal/budget"
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
@@ -253,6 +254,13 @@ func runProfileShow(env *runEnv, args []string) error {
 		return mapProjectError(err)
 	}
 
+	if err := populateProfileShowBudget(homeDir, &res); err != nil {
+		return &RuntimeError{
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+
 	if env.global.JSON {
 		return WriteJSON(env.stdout, res, env.stdoutIsTTY)
 	}
@@ -262,6 +270,42 @@ func runProfileShow(env *runEnv, args []string) error {
 	}
 
 	return writeProfileShowHuman(env, res)
+}
+
+// populateProfileShowBudget fills per-skill and total metadata token counts on
+// a ProfileShowResult using internal/budget.
+func populateProfileShowBudget(homeDir string, res *project.ProfileShowResult) error {
+	cfg, err := schema.LoadConfig(schema.ConfigFilePath(homeDir))
+	if err != nil {
+		return fmt.Errorf("load config for profile budget: %w", err)
+	}
+
+	members := make([]string, len(res.Skills))
+	for i, s := range res.Skills {
+		members[i] = s.Name
+	}
+
+	budgetRes, err := budget.Calculate(budget.Options{
+		HomeDir: homeDir,
+		Skills:  members,
+		Config:  cfg,
+	})
+	if err != nil {
+		return fmt.Errorf("calculate profile budget: %w", err)
+	}
+
+	tokensBySkill := make(map[string]int, len(budgetRes.Skills))
+	for _, s := range budgetRes.Skills {
+		tokensBySkill[s.Name] = s.MetadataTokens
+	}
+
+	for i := range res.Skills {
+		res.Skills[i].MetadataTokens = tokensBySkill[res.Skills[i].Name]
+	}
+
+	res.TotalMetadataTokens = budgetRes.TotalMetadataTokens
+
+	return nil
 }
 
 // writeProfileShowHuman renders human-readable details for "ars profile show".

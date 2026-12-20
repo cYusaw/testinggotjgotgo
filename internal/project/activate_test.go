@@ -218,8 +218,8 @@ func TestEnableTwoTargetsAndDisableRestore(t *testing.T) {
 		Skills:      []string{testSkillAlpha},
 		Now:         time.Unix(1797602400, 0).UTC(),
 	})
-	if disRes.BudgetDelta.Delta >= 0 {
-		t.Fatalf("expected negative budget delta on disable, got %+v", disRes.BudgetDelta)
+	if len(disRes.AfterActive) >= len(disRes.BeforeActive) {
+		t.Fatalf("expected fewer active skills on disable, got before=%v after=%v", disRes.BeforeActive, disRes.AfterActive)
 	}
 
 	assertSkillUnlinkedInTargets(
@@ -574,13 +574,8 @@ func TestEnableBudgetDeltaAndPortabilityNotes(t *testing.T) {
 		t.Fatalf("Enable failed: %v", err)
 	}
 
-	if !res.BudgetDelta.Exceeded {
-		t.Fatalf("expected BudgetDelta.Exceeded = true, got %+v", res.BudgetDelta)
-	}
-
-	formatted := FormatBudgetDelta(res.BudgetDelta)
-	if !strings.Contains(formatted, "Metadata budget:") || !strings.Contains(formatted, "exceeds limit") {
-		t.Fatalf("unexpected FormatBudgetDelta: %q", formatted)
+	if len(res.AfterActive) <= len(res.BeforeActive) {
+		t.Fatalf("expected active skills to grow on enable, got before=%v after=%v", res.BeforeActive, res.AfterActive)
 	}
 
 	wantNotes := []PortabilityNote{
@@ -609,8 +604,8 @@ func TestEnableIdempotentAndDryRun(t *testing.T) {
 		Skills:      []string{testSkillAlpha},
 		DryRun:      true,
 	})
-	if dryRes.BudgetDelta.Delta <= 0 || len(dryRes.Actions) == 0 {
-		t.Fatalf("expected positive delta and planned actions on dry-run, got %+v", dryRes)
+	if len(dryRes.AfterActive) <= len(dryRes.BeforeActive) || len(dryRes.Actions) == 0 {
+		t.Fatalf("expected added active skill and planned actions on dry-run, got %+v", dryRes)
 	}
 
 	alphaLink := filepath.Join(projDir, testTargetAgents, testSkillAlpha)
@@ -633,9 +628,9 @@ func TestEnableIdempotentAndDryRun(t *testing.T) {
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha},
 	})
-	if len(secondRes.Actions) != 0 || secondRes.BudgetDelta.Delta != 0 {
-		t.Fatalf("expected idempotent no-op on second Enable, got actions=%+v delta=%+v",
-			secondRes.Actions, secondRes.BudgetDelta)
+	if len(secondRes.Actions) != 0 || len(secondRes.AfterActive) != len(secondRes.BeforeActive) {
+		t.Fatalf("expected idempotent no-op on second Enable, got actions=%+v before=%v after=%v",
+			secondRes.Actions, secondRes.BeforeActive, secondRes.AfterActive)
 	}
 }
 
@@ -668,8 +663,8 @@ func TestDisableIdempotentAndDryRun(t *testing.T) {
 		Skills:      []string{testSkillAlpha},
 		DryRun:      true,
 	})
-	if dryDisRes.BudgetDelta.Delta >= 0 || len(dryDisRes.Actions) == 0 {
-		t.Fatalf("expected negative delta and planned actions on dry-run disable, got %+v", dryDisRes)
+	if len(dryDisRes.AfterActive) >= len(dryDisRes.BeforeActive) || len(dryDisRes.Actions) == 0 {
+		t.Fatalf("expected removed active skill and planned actions on dry-run disable, got %+v", dryDisRes)
 	}
 
 	if mustReadFile(t, manifestPath) != manifestEnabled || mustReadFile(t, registryPath) != registryEnabled {
@@ -696,26 +691,9 @@ func TestDisableIdempotentAndDryRun(t *testing.T) {
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha},
 	})
-	if len(secondDisRes.Actions) != 0 || secondDisRes.BudgetDelta.Delta != 0 {
-		t.Fatalf("expected idempotent no-op on second Disable, got actions=%+v delta=%+v",
-			secondDisRes.Actions, secondDisRes.BudgetDelta)
-	}
-}
-
-func TestFormatBudgetDeltaFormatting(t *testing.T) {
-	t.Parallel()
-
-	got := FormatBudgetDelta(BudgetDelta{
-		BeforeTokens: 1840,
-		AfterTokens:  2190,
-		MaxTokens:    4000,
-		Delta:        350,
-		Percent:      55,
-	})
-	want := "Metadata budget: 1,840 → 2,190 / 4,000 tokens (+350, 55%)"
-
-	if got != want {
-		t.Fatalf("FormatBudgetDelta = %q, want %q", got, want)
+	if len(secondDisRes.Actions) != 0 || len(secondDisRes.AfterActive) != len(secondDisRes.BeforeActive) {
+		t.Fatalf("expected idempotent no-op on second Disable, got actions=%+v before=%v after=%v",
+			secondDisRes.Actions, secondDisRes.BeforeActive, secondDisRes.AfterActive)
 	}
 }
 

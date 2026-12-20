@@ -1087,7 +1087,11 @@ func previewEnableSkillBatch(
 		combined.Actions = append(combined.Actions, one.Actions...)
 		combined.Conflicts = append(combined.Conflicts, one.Conflicts...)
 		combined.PortabilityNotes = append(combined.PortabilityNotes, one.PortabilityNotes...)
-		combined.BudgetWarnings = append(combined.BudgetWarnings, one.BudgetWarnings...)
+		if len(combined.BeforeActive) == 0 && len(one.BeforeActive) > 0 {
+			combined.BeforeActive = one.BeforeActive
+		}
+
+		combined.AfterActive = append(combined.AfterActive, one.AfterActive...)
 
 		if combined.WorktreeWarning == "" && one.WorktreeWarning != "" {
 			combined.WorktreeWarning = one.WorktreeWarning

@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/not-lucky/ars/internal/budget"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -178,20 +177,6 @@ func ShowProfile(homeDir, name string) (ProfileShowResult, error) {
 
 	members := sortedUniqueStrings(cfg.Profiles[name])
 
-	budgetRes, err := budget.Calculate(budget.Options{
-		HomeDir: homeDir,
-		Skills:  members,
-		Config:  cfg,
-	})
-	if err != nil {
-		return ProfileShowResult{}, fmt.Errorf("calculate profile budget: %w", err)
-	}
-
-	tokensBySkill := make(map[string]int, len(budgetRes.Skills))
-	for _, s := range budgetRes.Skills {
-		tokensBySkill[s.Name] = s.MetadataTokens
-	}
-
 	storeDir := filepath.Join(homeDir, StoreDirName)
 	skills := make([]ProfileSkillInfo, 0, len(members))
 
@@ -202,9 +187,8 @@ func ShowProfile(homeDir, name string) (ProfileShowResult, error) {
 		}
 
 		skills = append(skills, ProfileSkillInfo{
-			Name:           member,
-			Installed:      installed,
-			MetadataTokens: tokensBySkill[member],
+			Name:      member,
+			Installed: installed,
 		})
 	}
 
@@ -214,10 +198,9 @@ func ShowProfile(homeDir, name string) (ProfileShowResult, error) {
 	}
 
 	return ProfileShowResult{
-		Name:                name,
-		Skills:              skills,
-		TotalMetadataTokens: budgetRes.TotalMetadataTokens,
-		Projects:            projects,
+		Name:     name,
+		Skills:   skills,
+		Projects: projects,
 	}, nil
 }
 

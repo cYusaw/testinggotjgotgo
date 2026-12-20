@@ -489,7 +489,20 @@ func executeActivateLocked(
 // writeActivateOutput formats JSON or human output for enable/disable and
 // returns *FindingsError (exit 3) when partial failures or conflicts occurred.
 func writeActivateOutput(env *runEnv, cmdName string, res project.ActivateResult) error {
-	warnings, errMsgs := collectActivateDiagnostics(res)
+	homeDir, err := resolveHomeDir(env.global)
+	if err != nil {
+		return err
+	}
+
+	deltaRes, deltaErr := calcActivateBudgetDelta(homeDir, res)
+	if deltaErr != nil {
+		return &RuntimeError{
+			Message: deltaErr.Error(),
+			Err:     deltaErr,
+		}
+	}
+
+	warnings, errMsgs := collectActivateDiagnostics(res, deltaRes)
 
 	if env.global.JSON {
 		envelope := NewMutatingEnvelope(cmdName, env.global.DryRun)
@@ -513,11 +526,11 @@ func writeActivateOutput(env *runEnv, cmdName string, res project.ActivateResult
 	if !env.global.Quiet {
 		emitPortabilityNotes(env, res.PortabilityNotes)
 
-		for _, w := range res.BudgetWarnings {
+		for _, w := range deltaRes.Warnings {
 			_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 		}
 
-		if err := writeActivateHumanSummary(env, cmdName, res); err != nil {
+		if err := writeActivateHumanSummary(env, cmdName, res, deltaRes); err != nil {
 			return err
 		}
 	}
@@ -533,17 +546,28 @@ func writeActivateOutput(env *runEnv, cmdName string, res project.ActivateResult
 	return nil
 }
 
+// calcActivateBudgetDelta computes the metadata token budget delta for an
+// ActivateResult using the current library config.
+func calcActivateBudgetDelta(homeDir string, res project.ActivateResult) (budget.DeltaResult, error) {
+	cfg, err := schema.LoadConfig(schema.ConfigFilePath(homeDir))
+	if err != nil {
+		return budget.DeltaResult{}, fmt.Errorf("load config for budget delta: %w", err)
+	}
+
+	return budget.CalculateDelta(homeDir, res.BeforeActive, res.AfterActive, cfg, res.Sources)
+}
+
 // collectActivateDiagnostics gathers warnings and partial-failure/conflict
 // error strings from an ActivateResult.
-func collectActivateDiagnostics(res project.ActivateResult) ([]string, []string) {
+func collectActivateDiagnostics(res project.ActivateResult, deltaRes budget.DeltaResult) ([]string, []string) {
 	warnings := make([]string, 0)
 	errMsgs := make([]string, 0)
 
-	if res.BudgetDelta.Exceeded {
-		warnings = append(warnings, project.FormatBudgetDelta(res.BudgetDelta))
+	if deltaRes.Delta.Exceeded {
+		warnings = append(warnings, budget.FormatDelta(deltaRes.Delta))
 	}
 
-	warnings = append(warnings, res.BudgetWarnings...)
+	warnings = append(warnings, deltaRes.Warnings...)
 
 	if len(res.MutedFromAttached) > 0 {
 		warnings = append(
@@ -621,7 +645,7 @@ func formatPortabilityNote(note project.PortabilityNote) string {
 
 // writeActivateHumanSummary prints the activation summary, any persisting
 // mutes, and the metadata budget delta line to stdout.
-func writeActivateHumanSummary(env *runEnv, cmdName string, res project.ActivateResult) error {
+func writeActivateHumanSummary(env *runEnv, cmdName string, res project.ActivateResult, deltaRes budget.DeltaResult) error {
 	prefix := ""
 	if env.global.DryRun {
 		prefix = dryRunPrefix
@@ -654,7 +678,7 @@ func writeActivateHumanSummary(env *runEnv, cmdName string, res project.Activate
 		env.stdout,
 		"%s%s\n",
 		prefix,
-		project.FormatBudgetDelta(res.BudgetDelta),
+		budget.FormatDelta(deltaRes.Delta),
 	); err != nil {
 		return fmt.Errorf("write budget delta: %w", err)
 	}

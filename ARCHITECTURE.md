@@ -9,15 +9,15 @@
 | `cmd/ars` | Process entry point (`main.go`): installs signal cancellation via `cli.WithSignalContext` and exits with `cli.Run`'s exit code. | `internal/cli` |
 | `internal/cli` | Argument/flag parsing, command dispatch, stdin sentinel (`-`), line-oriented interactive picker, human and `--json` envelopes, exit codes, and OS signal handling. | `budget`, `completion`, `doctor`, `fsx`, `gitx`, `inspect`, `library`, `lint`, `naming`, `project`, `schema`, `skillssh`, `syncer` |
 | `internal/syncer` | Multi-step project reconciliation (`sync`) and adoption of existing project skills (`init --adopt`). | `fsx`, `gitx`, `library`, `naming`, `project`, `schema`, `skill` |
-| `internal/library` | Central library operations: `add`, `update`, `remove`, `import`, `new`, `link`, `edit`, `path`, staging, atomic store swaps, backups, and restore. | `fsx`, `gitx`, `lint`, `naming`, `project`, `schema`, `skill` |
+| `internal/library` | Central library operations: `add`, `update`, `remove`, `import`, `new`, `link`, `edit`, `path`, staging, atomic store swaps, backups, restore, and safe script execute-bit repair (`FixScriptPermissions`). | `fsx`, `gitx`, `naming`, `project`, `schema`, `skill` |
 | `internal/doctor` | Local health diagnostics (`ars doctor`): symlink preflight, 15 check IDs, `--ignore`, `--strict`, and safe local `--fix` mutations. | `fsx`, `naming`, `project`, `schema` |
 | `internal/inspect` | Read-only library and project inspection views (`list`, `show`, `status`, `projects`), drift summary, and 8-tier `nextAction` selection. | `budget`, `fsx`, `lint`, `naming`, `project`, `schema`, `skill` |
 | `internal/completion` | Static shell completion scripts (`bash`, `zsh`, `fish`, `powershell`) and read-only dynamic `__complete` queries. | `naming`, `project`, `schema` |
 | `internal/skillssh` | Read-only zero-telemetry `skills.sh` directory HTTP client with HTTPS/size caps and installed-skill matching (`ars find`). | `gitx`, `naming`, `schema` |
-| `internal/project` | Project root discovery, project registry, target management, profile CRUD, skill resolution, managed symlink operations, and `.gitignore` / `.git/info/exclude` hygiene. | `budget`, `fsx`, `gitx`, `naming`, `schema` |
-| `internal/lint` | Skill validation rules, Markdown link containment checking (via `goldmark`), and pairwise description overlap detection (TF-IDF cosine similarity). | `fsx`, `naming`, `schema`, `skill` |
-| `internal/budget` | Metadata token usage calculation against configured budgets and heaviest-skill ranking. | `fsx`, `schema`, `skill` |
-| `internal/schema` | Raw-map JSON persistence preserving unknown keys, deterministic formatting, `schemaVersion` guards, non-colliding migration backups, and config key mutation helpers. | `fsx`, `naming` |
+| `internal/project` | Project root discovery, project registry, target management, profile CRUD, skill resolution, managed symlink operations, and `.gitignore` / `.git/info/exclude` hygiene. | `fsx`, `gitx`, `naming`, `schema` |
+| `internal/lint` | Read-only skill validation rules, Markdown link containment checking (via `goldmark`), and pairwise description overlap detection (TF-IDF cosine similarity). | `fsx`, `naming`, `schema`, `skill` |
+| `internal/budget` | Read-only metadata token usage calculation, budget deltas, and heaviest-skill ranking. | `fsx`, `schema`, `skill` |
+| `internal/schema` | Raw-map JSON persistence preserving unknown keys, deterministic formatting, `schemaVersion` guards, non-colliding migration backups, config key mutation helpers, and centralized on-disk layout names/canonical path helpers. | `fsx`, `naming` |
 | `internal/gitx` | Hardened `git` subprocess execution (sanitized environment, disabled hooks/ext transport/submodules, bounded output buffers, timeouts) and remote source parsing/validation. | `naming` |
 | `internal/skill` | `SKILL.md` YAML frontmatter parsing (via `go.yaml.in/yaml/v3`), lint-clean scaffolding, and deterministic token estimation (`ceil(bytes / 4)`). | none (external: `yaml/v3`) |
 | `internal/fsx` | OS-level filesystem safety primitives: atomic file replacement, `os.Root`-contained tree validation/copy/read, SHA-256 directory hashing, unified Myers directory diffs, advisory file locks, and symlink classification. | none (stdlib only) |
@@ -38,7 +38,7 @@ External dependencies in `go.mod` are intentionally minimal: `github.com/yuin/go
 
 - JSON files (`config.json`, `lock.json`, `projects.json`, `ars.json`, `lock-entry.json`) are decoded through raw JSON maps using Go's `encoding/json/v2` and `encoding/json/jsontext` so unknown keys survive round-trips.
 - Writes go through `internal/fsx.WriteFileAtomic` (temp file in target directory, write, temp file `fsync`, atomic rename). Existing hygiene files (`.gitignore`, `.git/info/exclude`) and `ars.json` pass `preserveMode=true` to keep their existing file permissions on update, while library JSON files use `preserveMode=false` (`0o600`).
-- Concurrent library mutations are serialized with advisory locks in `~/.ars/.lock` via `internal/fsx` (`flock` on Unix, lock-file fallback on Windows) with metadata diagnostics and configurable timeouts.
+- Concurrent library mutations are serialized with advisory locks in `~/.ars/.lock` via `internal/fsx` (`flock` on Unix, Win32 `LockFileEx` on Windows) with metadata diagnostics and configurable timeouts.
 - Schema validation rejects unsupported `schemaVersion` values fail-closed and writes timestamped non-colliding migration backups before upgrading.
 
 ## Key Execution Flows

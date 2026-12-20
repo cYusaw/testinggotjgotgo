@@ -113,7 +113,8 @@ func sanitizedProcessEnv(defaults, extra []string) []string {
 
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
-		if !ok || strip[k] || overrides[k] {
+		if !ok || strip[k] || overrides[k] ||
+			strings.HasPrefix(k, "GIT_CONFIG_KEY_") || strings.HasPrefix(k, "GIT_CONFIG_VALUE_") {
 			continue
 		}
 
@@ -138,6 +139,11 @@ func (e *e2eEnv) baseEnv(extra ...string) []string {
 		"ARS_HOME=" + e.arsHome,
 		"XDG_CONFIG_HOME=" + filepath.Join(e.homeDir, ".config"),
 		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=maintenance.auto",
+		"GIT_CONFIG_VALUE_0=false",
+		"GIT_CONFIG_KEY_1=gc.auto",
+		"GIT_CONFIG_VALUE_1=0",
 	}
 
 	return sanitizedProcessEnv(defaults, extra)
@@ -316,6 +322,7 @@ func (e *e2eEnv) gitRedirectEnv(t *testing.T, redirects map[string]string) strin
 	t.Helper()
 
 	var buf strings.Builder
+	buf.WriteString("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n")
 
 	for remoteURL, bareDir := range redirects {
 		fmt.Fprintf(&buf, "[url %q]\n\tinsteadOf = %s\n", bareDir, remoteURL)

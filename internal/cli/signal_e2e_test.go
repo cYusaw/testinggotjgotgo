@@ -93,6 +93,8 @@ type cmdWaiter struct {
 func startCmdWithWaiter(t *testing.T, cmd *exec.Cmd) *cmdWaiter {
 	t.Helper()
 
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start ars binary: %v", err)
 	}
@@ -112,6 +114,7 @@ func startCmdWithWaiter(t *testing.T, cmd *exec.Cmd) *cmdWaiter {
 		}
 
 		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Process.Kill()
 		}
 

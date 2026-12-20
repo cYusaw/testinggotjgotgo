@@ -208,14 +208,7 @@ func TestPerformanceBudgets100Skills(t *testing.T) { //nolint:paralleltest // se
 		{name: testCmdBudget, budget: 2 * time.Second, args: []string{testCmdBudget, testAllArg}},
 	}
 
-	isolatedHome := filepath.Dir(arsHome)
-	binEnv := sanitizedProcessEnv([]string{
-		"ARS_HOME=" + arsHome,
-		"HOME=" + isolatedHome,
-		"XDG_CONFIG_HOME=" + filepath.Join(isolatedHome, ".config"),
-		"GIT_CONFIG_NOSYSTEM=1",
-		"NO_COLOR=1",
-	}, nil)
+	binEnv := (&e2eEnv{homeDir: filepath.Dir(arsHome), arsHome: arsHome}).baseEnv("NO_COLOR=1")
 
 	for _, tc := range cases { //nolint:paralleltest // subtests mutate shared projDir state sequentially
 		t.Run(tc.name, func(t *testing.T) {

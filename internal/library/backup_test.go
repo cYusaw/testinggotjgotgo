@@ -38,7 +38,7 @@ func seedBackup(
 		Entry:         entry,
 	}
 
-	if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), be); err != nil {
+	if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), homeDir, be); err != nil {
 		t.Fatalf("SaveBackupEntry: %v", err)
 	}
 
@@ -382,7 +382,7 @@ func TestBackups_RejectsCorruptContentSymlinkedMetaAndSkillMismatch(t *testing.T
 		BackedUpAt:    t1.Format(time.RFC3339),
 		Entry:         entry,
 	}
-	if err := schema.SaveBackupEntry(filepath.Join(dir3, lockEntryName), be); err != nil {
+	if err := schema.SaveBackupEntry(filepath.Join(dir3, lockEntryName), home3, be); err != nil {
 		t.Fatalf("save mismatched meta: %v", err)
 	}
 
@@ -413,7 +413,7 @@ func TestBackups_SortsByBackedUpAtDescending(t *testing.T) {
 		BackedUpAt:    tNew.Add(time.Hour).Format(time.RFC3339),
 		Entry:         entry,
 	}
-	if err := schema.SaveBackupEntry(filepath.Join(dirOlderName, lockEntryName), be); err != nil {
+	if err := schema.SaveBackupEntry(filepath.Join(dirOlderName, lockEntryName), homeDir, be); err != nil {
 		t.Fatalf("update backedUpAt: %v", err)
 	}
 

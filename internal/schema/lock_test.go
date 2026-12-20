@@ -113,7 +113,7 @@ func TestBackupEntryRoundTripAndUnknownKeys(t *testing.T) {
 		t.Fatalf("unexpected backup entry: %+v", be)
 	}
 
-	if err := SaveBackupEntry(entryPath, be); err != nil {
+	if err := SaveBackupEntry(entryPath, filepath.Dir(entryPath), be); err != nil {
 		t.Fatalf("SaveBackupEntry: %v", err)
 	}
 
@@ -202,7 +202,7 @@ func TestBackupEntryValidationAndMigration(t *testing.T) {
 		t.Fatalf("LoadBackupEntry v0: %v", err)
 	}
 
-	if err := SaveBackupEntry(bePath, be); err != nil {
+	if err := SaveBackupEntry(bePath, homeDir, be); err != nil {
 		t.Fatalf("SaveBackupEntry v0->v1: %v", err)
 	}
 

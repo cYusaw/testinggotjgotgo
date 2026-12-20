@@ -196,7 +196,7 @@ func resolveKnownConfigValue(cfg *Config, key string, getenv func(string) string
 	case KeyIgnoreMode:
 		return resolveIgnoreMode(cfg)
 	case KeyEditor:
-		return resolveEditor(cfg, getenv)
+		return ResolveEditor(cfg, getenv)
 	case KeyMaxMetadataTokens:
 		return resolveMaxMetadataTokens(cfg)
 	case KeyMaxDescriptionChars:
@@ -242,27 +242,30 @@ func resolveIgnoreMode(cfg *Config) ResolvedConfigValue {
 	}
 }
 
-// resolveEditor applies the 5-tier editor precedence chain:
+// ResolveEditor applies the 5-tier editor precedence chain:
 // ARS_EDITOR > non-empty cfg.Editor > VISUAL > EDITOR > DefaultEditor ("").
-// An explicit empty cfg.Editor falls through to VISUAL/EDITOR so clearing the
+// All candidate values are whitespace-trimmed; an explicit empty or
+// whitespace-only cfg.Editor falls through to VISUAL/EDITOR so clearing the
 // override restores standard shell editor detection.
-func resolveEditor(cfg *Config, getenv func(string) string) ResolvedConfigValue {
+func ResolveEditor(cfg *Config, getenv func(string) string) ResolvedConfigValue {
 	if getenv != nil {
-		if v := getenv("ARS_EDITOR"); v != "" {
+		if v := strings.TrimSpace(getenv("ARS_EDITOR")); v != "" {
 			return ResolvedConfigValue{Key: KeyEditor, Value: v, Source: SourceEnv}
 		}
 	}
 
-	if cfg.Editor != nil && *cfg.Editor != "" {
-		return ResolvedConfigValue{Key: KeyEditor, Value: *cfg.Editor, Source: SourceConfig}
+	if cfg != nil && cfg.Editor != nil {
+		if v := strings.TrimSpace(*cfg.Editor); v != "" {
+			return ResolvedConfigValue{Key: KeyEditor, Value: v, Source: SourceConfig}
+		}
 	}
 
 	if getenv != nil {
-		if v := getenv("VISUAL"); v != "" {
+		if v := strings.TrimSpace(getenv("VISUAL")); v != "" {
 			return ResolvedConfigValue{Key: KeyEditor, Value: v, Source: SourceEnv}
 		}
 
-		if v := getenv("EDITOR"); v != "" {
+		if v := strings.TrimSpace(getenv("EDITOR")); v != "" {
 			return ResolvedConfigValue{Key: KeyEditor, Value: v, Source: SourceEnv}
 		}
 	}

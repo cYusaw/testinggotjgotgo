@@ -39,7 +39,7 @@ func seedCLIBackup(
 		t.Fatalf("AllocateBackupDir: %v", err)
 	}
 
-	if err := schema.SaveBackupEntry(filepath.Join(dirPath, "lock-entry.json"), &schema.BackupEntry{
+	if err := schema.SaveBackupEntry(filepath.Join(dirPath, "lock-entry.json"), homeDir, &schema.BackupEntry{
 		SchemaVersion: schema.CurrentSchemaVersion,
 		Skill:         skill,
 		Reason:        reason,

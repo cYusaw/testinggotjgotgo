@@ -68,13 +68,13 @@ func TestNormalizeSkillName(t *testing.T) {
 		{name: "already valid", input: "code-review", want: "code-review"},
 		{name: "uppercase and underscores", input: "PR_Review", want: "pr-review"},
 		{name: "dots and spaces", input: "  My.Cool  Skill! ", want: "my-cool-skill"},
-		{name: "empty after strip", input: "___...", wantErr: true, wantHint: "--name <valid-name>"},
-		{name: "empty input", input: "", wantErr: true, wantHint: "--name <valid-name>"},
+		{name: "empty after strip", input: "___...", wantErr: true, wantHint: ""},
+		{name: "empty input", input: "", wantErr: true, wantHint: ""},
 		{
 			name:     "exceeds max length",
 			input:    strings.Repeat("A", naming.MaxIdentifierLength+1),
 			wantErr:  true,
-			wantHint: "--name <valid-name>",
+			wantHint: "",
 		},
 	}
 

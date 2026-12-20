@@ -276,7 +276,7 @@ func backupAndVacate(req SwapRequest, storePath string, state vacatedStore, now 
 		Entry:         entry,
 	}
 
-	if err := schema.SaveBackupEntry(filepath.Join(backupDir, lockEntryName), be); err != nil {
+	if err := schema.SaveBackupEntry(filepath.Join(backupDir, lockEntryName), req.HomeDir, be); err != nil {
 		_ = os.RemoveAll(backupDir)
 
 		return vacatedStore{}, fmt.Errorf("write backup lock-entry.json: %w", err)

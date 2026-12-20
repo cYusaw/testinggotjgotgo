@@ -408,7 +408,7 @@ func prepareMoveContext(opts ImportOptions, absPath string) (*moveProjectContext
 			return nil, err
 		}
 
-		targetDirs[norm] = canonicalizeExistingOrParent(absTarget)
+		targetDirs[norm] = fsx.CanonicalPath(absTarget)
 	}
 
 	mctx := &moveProjectContext{
@@ -458,29 +458,10 @@ func resolveMoveProjectRoot(opts ImportOptions) (string, error) {
 	return found, nil
 }
 
-// canonicalizeExistingOrParent resolves symlinks on path or its deepest
-// existing ancestor so target containment checks are stable across symlinked
-// temp roots.
-func canonicalizeExistingOrParent(path string) string {
-	cleaned := filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		return filepath.Clean(resolved)
-	}
-
-	parent := filepath.Dir(cleaned)
-	if parent != cleaned {
-		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
-			return filepath.Join(resolvedParent, filepath.Base(cleaned))
-		}
-	}
-
-	return cleaned
-}
-
 // matchPathInTargets reports which normalized target directory contains absPath
 // (either equal to the target directory or strictly nested within it).
 func matchPathInTargets(absPath string, targetDirs map[string]string) (string, bool) {
-	cand := canonicalizeParentOnly(absPath)
+	cand := fsx.CanonicalParentPath(absPath)
 
 	for _, target := range slices.Sorted(maps.Keys(targetDirs)) {
 		tDir := targetDirs[target]
@@ -490,19 +471,6 @@ func matchPathInTargets(absPath string, targetDirs map[string]string) (string, b
 	}
 
 	return "", false
-}
-
-// canonicalizeParentOnly canonicalizes the parent directory of path without
-// dereferencing path itself, preserving symlink leaf identity.
-func canonicalizeParentOnly(path string) string {
-	cleaned := filepath.Clean(path)
-	parent := filepath.Dir(cleaned)
-
-	if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
-		return filepath.Join(resolvedParent, filepath.Base(cleaned))
-	}
-
-	return cleaned
 }
 
 // discoverImportCandidates discovers skills at absPath while skipping
@@ -784,10 +752,10 @@ func findTrackedSkillPaths(ctx context.Context, projectRoot string, selected []D
 	}
 
 	relPaths := make([]string, 0, len(selected))
-	canonRepo := canonicalizeExistingOrParent(repoRoot)
+	canonRepo := fsx.CanonicalPath(repoRoot)
 
 	for _, cand := range selected {
-		canonSkill := canonicalizeParentOnly(cand.AbsDir)
+		canonSkill := fsx.CanonicalParentPath(cand.AbsDir)
 
 		rel, err := filepath.Rel(canonRepo, canonSkill)
 		if err != nil || strings.HasPrefix(rel, "..") {

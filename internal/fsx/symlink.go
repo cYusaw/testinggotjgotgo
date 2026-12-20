@@ -170,7 +170,7 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 		// Canonicalize the symlink's parent directory before joining a relative
 		// target so ancestor symlinks (e.g. /var -> /private/var) match OS
 		// resolution rather than lexical .. collapsing.
-		entryParent := canonicalizeDirWithAncestors(filepath.Dir(absEntry))
+		entryParent := CanonicalPath(filepath.Dir(absEntry))
 		resolved = filepath.Join(entryParent, resolved)
 	}
 
@@ -178,9 +178,9 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 	targetParent := filepath.Dir(resolved)
 	targetName := filepath.Base(resolved)
 
-	canonParent := canonicalizeDirWithAncestors(targetParent)
+	canonParent := CanonicalPath(targetParent)
 	cleanStore := absClean(storeDir)
-	canonStore := canonicalizeDirWithAncestors(cleanStore)
+	canonStore := CanonicalPath(cleanStore)
 
 	// Compare only the parent directory against storeDir (never EvalSymlinks on
 	// targetName) so linked skills inside storeDir remain classified as managed.
@@ -243,11 +243,11 @@ func absClean(path string) string {
 	return filepath.Clean(abs)
 }
 
-// canonicalizeDirWithAncestors resolves the longest existing ancestor of dir
-// via filepath.EvalSymlinks and re-appends any missing trailing segments so
-// dangling store symlinks under symlinked ancestors (such as /var -> /private/var)
-// compare identically.
-func canonicalizeDirWithAncestors(dir string) string {
+// CanonicalPath resolves the longest existing ancestor of path via
+// filepath.EvalSymlinks and re-appends any missing trailing segments so paths
+// under symlinked ancestors (such as /var -> /private/var) compare identically
+// even when the leaf does not yet exist.
+func CanonicalPath(dir string) string {
 	cur := absClean(dir)
 
 	var tail []string
@@ -271,4 +271,18 @@ func canonicalizeDirWithAncestors(dir string) string {
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
 	}
+}
+
+// CanonicalParentPath canonicalizes the parent directory of path via
+// CanonicalPath without dereferencing path itself, preserving leaf symlink
+// identity.
+func CanonicalParentPath(path string) string {
+	cleaned := absClean(path)
+	parent := filepath.Dir(cleaned)
+
+	if parent == cleaned {
+		return cleaned
+	}
+
+	return filepath.Join(CanonicalPath(parent), filepath.Base(cleaned))
 }

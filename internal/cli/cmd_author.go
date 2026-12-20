@@ -764,9 +764,9 @@ func finalizeOptionalEnableHuman(env *runEnv, enableRes *project.ActivateResult)
 
 		if homeDir, homeErr := resolveHomeDir(env.global); homeErr == nil {
 			if deltaRes, deltaErr := calcActivateBudgetDelta(homeDir, *enableRes); deltaErr == nil {
-			if deltaRes.Delta.Exceeded {
-				_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", budget.FormatDelta(deltaRes.Delta))
-			}
+				if deltaRes.Delta.Exceeded {
+					_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", budget.FormatDelta(deltaRes.Delta))
+				}
 
 				for _, w := range deltaRes.Warnings {
 					_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)

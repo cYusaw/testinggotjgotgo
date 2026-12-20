@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
 )
 
 const testTargetCursor = ".cursor/skills"
@@ -134,7 +136,7 @@ func TestBackupBeforeMigrationManifestPrefix(t *testing.T) {
 		t.Fatalf("expected distinct migration backup names for different projects, both got %q", bA)
 	}
 
-	canonA := canonicalizePath(projA)
+	canonA := fsx.CanonicalPath(projA)
 	sumA := sha256.Sum256([]byte(canonA))
 	wantPrefix := hex.EncodeToString(sumA[:4]) + "-ars-v0-20261217T101530Z.json"
 

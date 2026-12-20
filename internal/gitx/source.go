@@ -2,16 +2,17 @@ package gitx
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/sourceurl"
 )
 
 const (
@@ -84,7 +85,7 @@ func ParseSource(raw, flagRef, flagSubpath, cwd string) (ParsedSource, error) {
 		)
 	}
 
-	if containsControlOrSpace(raw) {
+	if sourceurl.ContainsControlOrSpace(raw) {
 		return ParsedSource{}, newSourceError(
 			fmt.Sprintf("source %q contains whitespace or control characters", raw),
 			"",
@@ -112,7 +113,7 @@ func ValidateManifestSource(spec string) error {
 		return newSourceError(fmt.Sprintf("invalid manifest source %q", spec), "")
 	}
 
-	if containsControlOrSpace(spec) {
+	if sourceurl.ContainsControlOrSpace(spec) {
 		return newSourceError(fmt.Sprintf("manifest source %q contains whitespace or control characters", spec), "")
 	}
 
@@ -132,7 +133,7 @@ func ValidateManifestSource(spec string) error {
 	case strings.HasPrefix(spec, scpPrefix):
 		return validateSCPURL(spec)
 	default:
-		if hasExplicitScheme(spec) {
+		if sourceurl.HasExplicitScheme(spec) {
 			return newSourceError(fmt.Sprintf("unsupported transport scheme in manifest source %q", spec), "")
 		}
 
@@ -151,22 +152,29 @@ func ValidateManifestSource(spec string) error {
 	}
 }
 
+// wrapSourceURLError converts a sourceurl validation error into a *SourceError
+// wrapping ErrInvalidSource while preserving any hint.
+func wrapSourceURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	if se, ok := errors.AsType[*sourceurl.Error](err); ok {
+		return newSourceError(se.Error(), se.Hint)
+	}
+
+	return newSourceError(err.Error(), "")
+}
+
 // validateManifestURL validates an https:// or ssh:// manifest source and
 // rejects skills.sh hosts so manifest syncs never contact skills.sh.
 func validateManifestURL(spec string) error {
-	u, err := url.Parse(spec)
-	if err != nil {
-		return newSourceError(fmt.Sprintf("invalid URL %q: %v", spec, err), "")
-	}
+	err := sourceurl.ValidateRemoteURL(spec, sourceurl.URLOptions{
+		DisallowSkillsSh: true,
+		SkillsShHint:     "use the canonical https://github.com/<owner>/<repo>.git URL in ars.json",
+	})
 
-	if isSkillsShHost(u.Hostname()) {
-		return newSourceError(
-			fmt.Sprintf("skills.sh URL is not allowed in ars.json: %q", spec),
-			"use the canonical https://github.com/<owner>/<repo>.git URL in ars.json",
-		)
-	}
-
-	return validateRemoteURL(spec, false)
+	return wrapSourceURLError(err)
 }
 
 // CanonicalRepoURL canonicalizes a remote repository URL or GitHub shorthand
@@ -193,7 +201,7 @@ func CanonicalRepoURL(raw string) string {
 // canonicalizeShorthandURL converts owner/repo[/subpath][@ref] to canonical
 // https://github.com/<owner>/<repo>.git.
 func canonicalizeShorthandURL(trimmed string) string {
-	body, _, _ := strings.CutLast(trimmed, "@")
+	body, _, _ := strings.Cut(trimmed, "@")
 	body = strings.TrimRight(body, "/")
 
 	owner, rest, ok := strings.Cut(body, "/")
@@ -204,7 +212,7 @@ func canonicalizeShorthandURL(trimmed string) string {
 	}
 
 	repo, _, _ := strings.Cut(rest, "/")
-	repo = trimGitSuffixFold(repo)
+	repo = sourceurl.TrimGitSuffixFold(repo)
 
 	if repo == "" {
 		return trimmed
@@ -331,7 +339,7 @@ func resolveLocalPath(raw, cwd string) (string, error) {
 // segment is a known hosting domain (skills.sh, github.com, gitlab.com and
 // their www. variants) so they are never silently rewritten as GitHub shorthand.
 func checkSchemelessHostGuard(raw, cwd string) error {
-	if hasExplicitScheme(raw) || strings.HasPrefix(raw, scpPrefix) {
+	if sourceurl.HasExplicitScheme(raw) || strings.HasPrefix(raw, scpPrefix) {
 		return nil
 	}
 
@@ -371,7 +379,7 @@ func isGuardedHost(host string) bool {
 // buildSchemelessSuggestion formats an explicit https:// suggestion, splitting
 // a trailing @ref into --ref <ref> so the suggested invocation is valid.
 func buildSchemelessSuggestion(raw string) string {
-	base, ref, hasAt := strings.CutLast(raw, "@")
+	base, ref, hasAt := strings.Cut(raw, "@")
 
 	hasSplitRef := hasAt && base != "" && ref != ""
 	if hasSplitRef {
@@ -486,7 +494,7 @@ func parseSkillsShURL(raw string, u *url.URL, flagRef, normFlagSubpath string) (
 	}
 
 	owner := segments[0]
-	repo := trimGitSuffixFold(segments[1])
+	repo := sourceurl.TrimGitSuffixFold(segments[1])
 
 	if err := validateSkillsShRepoParts(owner, repo); err != nil {
 		return ParsedSource{}, err
@@ -570,7 +578,7 @@ func validateSkillsShURLBase(raw string, u *url.URL) error {
 // from the escaped path of a skills.sh URL so percent-encoded slashes (%2F)
 // cannot smuggle extra segments.
 func parseSkillsShSegments(raw, escapedPath string) ([]string, error) {
-	if containsControlOrSpace(escapedPath) || strings.Contains(escapedPath, `\`) {
+	if sourceurl.ContainsControlOrSpace(escapedPath) || strings.Contains(escapedPath, `\`) {
 		return nil, newSourceError(fmt.Sprintf("invalid path in skills.sh URL %q", raw), "")
 	}
 
@@ -727,7 +735,7 @@ func buildMarkedWebSource(parts webURLParts, flagRef, normFlagSubpath string) (P
 		return ParsedSource{}, newSourceError(msg, "remove --subpath or pass the repository URL without a subpath")
 	}
 
-	repoURL := formatHTTPSRepoURL(parts.hostPort, trimGitSuffixFold(parts.repoPath))
+	repoURL := formatHTTPSRepoURL(parts.hostPort, sourceurl.TrimGitSuffixFold(parts.repoPath))
 
 	return ParsedSource{
 		Kind:                    SourceKindGit,
@@ -753,7 +761,7 @@ func buildPlainWebRepoSource(
 		return ParsedSource{}, err
 	}
 
-	repoURL := formatHTTPSRepoURL(parts.hostPort, trimGitSuffixFold(trimmedPath))
+	repoURL := formatHTTPSRepoURL(parts.hostPort, sourceurl.TrimGitSuffixFold(trimmedPath))
 
 	return ParsedSource{
 		Kind:    SourceKindGit,
@@ -794,7 +802,7 @@ func validateWebRepoPath(host, raw, repoPath string) error {
 		}
 	}
 
-	if trimGitSuffixFold(segments[len(segments)-1]) == "" {
+	if sourceurl.TrimGitSuffixFold(segments[len(segments)-1]) == "" {
 		return newSourceError(fmt.Sprintf("invalid repository name in web URL %q", raw), "")
 	}
 
@@ -939,16 +947,12 @@ func parseSCPSource(raw, flagRef, normFlagSubpath string) (ParsedSource, error) 
 // parseGitHubShorthand parses owner/repo[/subpath][@ref] into a canonical
 // GitHub repository source.
 func parseGitHubShorthand(raw, flagRef, normFlagSubpath, cwd string) (ParsedSource, error) {
-	body, inlineRef, hasAt := strings.CutLast(raw, "@")
+	body, inlineRef, hasAt, err := sourceurl.SplitShorthandRef(raw)
+	if err != nil {
+		return ParsedSource{}, wrapSourceURLError(err)
+	}
+
 	if hasAt {
-		if inlineRef == "" {
-			return ParsedSource{}, newSourceError(fmt.Sprintf("empty ref after '@' in %q", raw), "")
-		}
-
-		if err := validateRef(inlineRef); err != nil {
-			return ParsedSource{}, err
-		}
-
 		if flagRef != "" {
 			msg := fmt.Sprintf(
 				"cannot combine --ref %q with inline ref %q in %q",
@@ -982,7 +986,7 @@ func parseGitHubShorthand(raw, flagRef, normFlagSubpath, cwd string) (ParsedSour
 		return ParsedSource{}, err
 	}
 
-	repo = trimGitSuffixFold(repo)
+	repo = sourceurl.TrimGitSuffixFold(repo)
 
 	normInlineSub, err := parseInlineSubpath(
 		raw,
@@ -1034,7 +1038,7 @@ func validateShorthandSegments(owner, repo string) error {
 		return newSourceError(fmt.Sprintf("invalid GitHub owner %q: %v", owner, err), "")
 	}
 
-	trimmedRepo := trimGitSuffixFold(repo)
+	trimmedRepo := sourceurl.TrimGitSuffixFold(repo)
 	if strings.EqualFold(trimmedRepo, gitSuffix) {
 		return newSourceError(fmt.Sprintf("invalid GitHub repo %q", repo), "")
 	}
@@ -1079,177 +1083,22 @@ func parseInlineSubpath(raw, inlineSubpath string, hasSubpath bool, normFlagSubp
 	return normInline, nil
 }
 
-// validateRemoteURL validates an https:// or ssh:// URL against embedded
-// credentials, invalid hostnames/ports, traversal, encoded path delimiters, and
-// disallowed query/fragment.
+// validateRemoteURL validates an https:// or ssh:// URL via sourceurl.
 func validateRemoteURL(raw string, allowQueryOrFragment bool) error {
-	if containsControlOrSpace(raw) {
-		return newSourceError(fmt.Sprintf("URL %q contains whitespace or control characters", raw), "")
-	}
+	err := sourceurl.ValidateRemoteURL(raw, sourceurl.URLOptions{
+		AllowQueryOrFragment: allowQueryOrFragment,
+	})
 
-	u, err := url.Parse(raw)
-	if err != nil {
-		return newSourceError(fmt.Sprintf("invalid URL %q: %v", raw, err), "")
-	}
-
-	if err := validateURLUser(raw, u); err != nil {
-		return err
-	}
-
-	if err := validateURLHostAndPort(raw, u); err != nil {
-		return err
-	}
-
-	hasQueryOrFrag := u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(raw, "?#")
-	if !allowQueryOrFragment && hasQueryOrFrag {
-		return newSourceError(fmt.Sprintf("URL %q must not include query or fragment", raw), "")
-	}
-
-	return validateURLPath(raw, u)
+	return wrapSourceURLError(err)
 }
 
-// validateURLUser forbids userinfo on https:// and passwords or option-like
-// usernames on ssh://.
-func validateURLUser(raw string, u *url.URL) error {
-	if u.User == nil {
-		return nil
-	}
-
-	if strings.EqualFold(u.Scheme, schemeHTTPS) {
-		return newSourceError(fmt.Sprintf("embedded credentials are not allowed in %q", raw), "")
-	}
-
-	if _, hasPass := u.User.Password(); hasPass {
-		return newSourceError(fmt.Sprintf("embedded password is not allowed in %q", raw), "")
-	}
-
-	user := u.User.Username()
-	invalidUser := user == "" || strings.HasPrefix(user, "-") || containsControlOrSpace(user)
-
-	if invalidUser {
-		return newSourceError(fmt.Sprintf("invalid username in %q", raw), "")
-	}
-
-	return nil
-}
-
-// validateURLHostAndPort rejects empty, leading-hyphen, or whitespace/control
-// hostnames and malformed port specifications.
-func validateURLHostAndPort(raw string, u *url.URL) error {
-	host := u.Hostname()
-	invalidHost := host == "" || strings.HasPrefix(host, "-") || containsControlOrSpace(host)
-
-	if invalidHost {
-		return newSourceError(fmt.Sprintf("invalid hostname in %q", raw), "")
-	}
-
-	if strings.HasSuffix(u.Host, ":") {
-		return newSourceError(fmt.Sprintf("empty port in %q", raw), "")
-	}
-
-	if port := u.Port(); port != "" {
-		p, err := strconv.Atoi(port)
-		invalidPort := err != nil || p < 1 || p > 65535
-
-		if invalidPort {
-			return newSourceError(fmt.Sprintf("invalid port %q in %q", port, raw), "")
-		}
-	}
-
-	return nil
-}
-
-// validateURLPath rejects encoded path/query/fragment delimiters, control
-// characters, ".." traversal, and empty paths.
-func validateURLPath(raw string, u *url.URL) error {
-	if hasEncodedPathDelimiter(u.EscapedPath()) {
-		return newSourceError(fmt.Sprintf("URL path contains disallowed percent-encoded delimiter in %q", raw), "")
-	}
-
-	if containsControlOrSpace(u.Path) {
-		return newSourceError(fmt.Sprintf("URL path contains whitespace or control characters in %q", raw), "")
-	}
-
-	if hasParentTraversal(u.Path) {
-		return newSourceError(fmt.Sprintf("URL path must not contain '..' in %q", raw), "")
-	}
-
-	if strings.Trim(u.Path, "/.") == "" {
-		return newSourceError(fmt.Sprintf("missing repository path in %q", raw), "")
-	}
-
-	return nil
-}
-
-// hasEncodedPathDelimiter reports whether escapedPath contains percent-encoded
-// path/query/fragment/NUL delimiters (%2f, %5c, %3f, %23, %00) that could
-// smuggle segments or delimiters after decoding.
-func hasEncodedPathDelimiter(escapedPath string) bool {
-	lower := strings.ToLower(escapedPath)
-	for _, seq := range []string{"%2f", "%5c", "%3f", "%23", "%00"} {
-		if strings.Contains(lower, seq) {
-			return true
-		}
-	}
-
-	return false
-}
-
-// validateSCPURL validates git@host:path SCP-style SSH URLs against SSH option
-// injection (leading "-" in host), skills.sh host misuse, traversal, query or
-// fragment suffixes, and nested transport schemes.
+// validateSCPURL validates git@host:path SCP-style SSH URLs via sourceurl.
 func validateSCPURL(raw string) error {
-	if strings.Contains(raw, "::") {
-		return newSourceError(fmt.Sprintf("disallowed git remote-helper transport in %q", raw), "")
-	}
+	err := sourceurl.ValidateSCPURL(raw, sourceurl.SCPOptions{
+		SkillsShHint: "use https://skills.sh/<owner>/<repo>",
+	})
 
-	if containsControlOrSpace(raw) {
-		return newSourceError(fmt.Sprintf("SCP URL %q contains whitespace or control characters", raw), "")
-	}
-
-	rest := strings.TrimPrefix(raw, scpPrefix)
-	if strings.HasPrefix(rest, "[") {
-		return newSourceError(fmt.Sprintf("bracketed host requires ssh:// scheme in %q", raw), "")
-	}
-
-	host, repoPath, ok := strings.Cut(rest, ":")
-	invalidHost := !ok || host == "" || strings.HasPrefix(host, "-") || strings.ContainsAny(host, `/\@[]`)
-
-	if invalidHost {
-		return newSourceError(fmt.Sprintf("invalid git@host:path source %q", raw), "")
-	}
-
-	if isSkillsShHost(host) {
-		return newSourceError(
-			fmt.Sprintf("skills.sh URL must use https:// scheme: %q", raw),
-			"use https://skills.sh/<owner>/<repo>",
-		)
-	}
-
-	if isInvalidSCPRepoPath(repoPath) {
-		return newSourceError(fmt.Sprintf("invalid repository path in %q", raw), "")
-	}
-
-	return nil
-}
-
-// isInvalidSCPRepoPath reports whether an SCP repository path is empty,
-// option-like, contains query/fragment delimiters, uses a nested scheme/ext::,
-// or contains parent traversal.
-func isInvalidSCPRepoPath(repoPath string) bool {
-	badPrefixOrDelim := repoPath == "" ||
-		strings.HasPrefix(repoPath, "-") ||
-		strings.ContainsAny(repoPath, "?#")
-	if badPrefixOrDelim {
-		return true
-	}
-
-	lower := strings.ToLower(repoPath)
-	if strings.HasPrefix(lower, "ext::") || strings.Contains(repoPath, "://") {
-		return true
-	}
-
-	return hasParentTraversal(repoPath) || strings.Trim(repoPath, "/.") == ""
+	return wrapSourceURLError(err)
 }
 
 // ValidateRef rejects Git ref values that start with '-', contain whitespace or
@@ -1258,24 +1107,9 @@ func ValidateRef(ref string) error {
 	return validateRef(ref)
 }
 
-// validateRef rejects leading hyphens, whitespace/control characters, and Git
-// rev-spec metacharacters ("..", "@{", ~^:\?*[]).
+// validateRef delegates Git ref validation to sourceurl.
 func validateRef(ref string) error {
-	if ref == "" {
-		return nil
-	}
-
-	invalidRef := strings.HasPrefix(ref, "-") ||
-		containsControlOrSpace(ref) ||
-		strings.Contains(ref, "..") ||
-		strings.Contains(ref, "@{") ||
-		strings.ContainsAny(ref, `~^:\?*[]`)
-
-	if invalidRef {
-		return newSourceError(fmt.Sprintf("invalid ref %q", ref), "")
-	}
-
-	return nil
+	return wrapSourceURLError(sourceurl.ValidateRef(ref))
 }
 
 // canonicalizeSCPURL normalizes git@host:path into https://<host>/<path>.git.
@@ -1290,7 +1124,7 @@ func canonicalizeSCPURL(raw string) string {
 	}
 
 	host = normalizeWebHost(host)
-	cleanPath := trimGitSuffixFold(strings.Trim(repoPath, "/"))
+	cleanPath := sourceurl.TrimGitSuffixFold(strings.Trim(repoPath, "/"))
 
 	if cleanPath == "" {
 		return raw
@@ -1340,7 +1174,7 @@ func canonicalizeStandardURL(raw string) string {
 		}
 	}
 
-	cleanPath = trimGitSuffixFold(cleanPath)
+	cleanPath = sourceurl.TrimGitSuffixFold(cleanPath)
 	if cleanPath == "" {
 		return raw
 	}
@@ -1376,15 +1210,6 @@ func formatHostPort(host, scheme, port string) string {
 	return host
 }
 
-// trimGitSuffixFold removes a single trailing ".git" suffix case-insensitively.
-func trimGitSuffixFold(p string) string {
-	if len(p) >= len(gitSuffix) && strings.EqualFold(p[len(p)-len(gitSuffix):], gitSuffix) {
-		return p[:len(p)-len(gitSuffix)]
-	}
-
-	return p
-}
-
 // isDefaultPort reports whether port is the standard default for scheme.
 func isDefaultPort(scheme, port string) bool {
 	return (strings.EqualFold(scheme, schemeHTTPS) && port == "443") ||
@@ -1404,37 +1229,6 @@ func normalizeWebHost(host string) string {
 	default:
 		return lower
 	}
-}
-
-// hasExplicitScheme reports whether raw contains a URL scheme separator ("://")
-// or Git remote-helper separator ("::").
-func hasExplicitScheme(raw string) bool {
-	return strings.Contains(raw, "://") || strings.Contains(raw, "::")
-}
-
-// hasParentTraversal reports whether p contains any ".." path segment after
-// normalizing backslashes to forward slashes.
-func hasParentTraversal(p string) bool {
-	cleaned := strings.ReplaceAll(p, `\`, "/")
-	for seg := range strings.SplitSeq(cleaned, "/") {
-		if seg == ".." {
-			return true
-		}
-	}
-
-	return false
-}
-
-// containsControlOrSpace reports whether s contains any Unicode whitespace or
-// control rune.
-func containsControlOrSpace(s string) bool {
-	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return true
-		}
-	}
-
-	return false
 }
 
 // containsControl reports whether s contains any Unicode control rune.

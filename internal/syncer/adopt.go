@@ -603,11 +603,11 @@ func confirmAdoptGitTracked(
 		return nil
 	}
 
-	canonRepo := canonicalPath(repoRoot)
+	canonRepo := fsx.CanonicalPath(repoRoot)
 	relPaths := make([]string, 0, len(unmanaged))
 
 	for _, u := range unmanaged {
-		rel, err := filepath.Rel(canonRepo, canonicalParentPath(u.AbsPath))
+		rel, err := filepath.Rel(canonRepo, fsx.CanonicalParentPath(u.AbsPath))
 		if err != nil || strings.HasPrefix(rel, "..") {
 			continue
 		}
@@ -798,27 +798,4 @@ func filterDryRunAdoptedConflicts(
 	}
 
 	return out
-}
-
-// canonicalPath resolves symlinks on path when possible.
-func canonicalPath(p string) string {
-	cleaned := filepath.Clean(p)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		return filepath.Clean(resolved)
-	}
-
-	return cleaned
-}
-
-// canonicalParentPath resolves symlinks on path's parent directory without
-// dereferencing path itself.
-func canonicalParentPath(p string) string {
-	cleaned := filepath.Clean(p)
-	parent := filepath.Dir(cleaned)
-
-	if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
-		return filepath.Join(resolvedParent, filepath.Base(cleaned))
-	}
-
-	return cleaned
 }

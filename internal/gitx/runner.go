@@ -12,6 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/sourceurl"
 )
 
 const (
@@ -359,12 +362,12 @@ func parseRevParseExcludeInfo(dir, stdout string) (string, bool, bool, error) {
 		return "", false, false, nil
 	}
 
-	baseDir := canonicalPathForCompare(dir)
+	baseDir := fsx.CanonicalPath(dir)
 	gitDir := resolveAgainstDir(baseDir, strings.TrimSpace(lines[1]))
 	commonDir := resolveAgainstDir(baseDir, strings.TrimSpace(lines[2]))
 	excludePath := resolveAgainstDir(baseDir, strings.TrimSpace(lines[3]))
 
-	isLinked := canonicalPathForCompare(gitDir) != canonicalPathForCompare(commonDir)
+	isLinked := fsx.CanonicalPath(gitDir) != fsx.CanonicalPath(commonDir)
 
 	return excludePath, isLinked, true, nil
 }
@@ -394,7 +397,7 @@ func excludeInfoByWalk(dir string) (string, bool, bool, error) {
 	}
 
 	commonDir := readCommonDir(gitDir)
-	isLinked := canonicalPathForCompare(gitDir) != canonicalPathForCompare(commonDir) ||
+	isLinked := fsx.CanonicalPath(gitDir) != fsx.CanonicalPath(commonDir) ||
 		isWorktreeGitDir(gitDir)
 
 	return filepath.Join(commonDir, gitInfoDir, gitExcludeFile), isLinked, true, nil
@@ -444,7 +447,7 @@ func readGitDirFile(dotGitPath string) (string, error) {
 // gitDir first so relative commondir pointers (e.g. "../..") follow the real
 // target directory.
 func readCommonDir(gitDir string) string {
-	realGitDir := canonicalPathForCompare(gitDir)
+	realGitDir := fsx.CanonicalPath(gitDir)
 	commonFile := filepath.Join(realGitDir, gitCommonDir)
 
 	data, err := os.ReadFile(commonFile) //nolint:gosec // commonFile is resolved from a repository gitdir
@@ -514,7 +517,7 @@ func validateTrackedRelPaths(relPaths []string) error {
 			return newSourceError(fmt.Sprintf("path %q must be relative to repository root", p), "")
 		}
 
-		if hasParentTraversal(p) {
+		if sourceurl.HasParentTraversal(p) {
 			return newSourceError(fmt.Sprintf("path %q must not contain '..'", p), "")
 		}
 	}
@@ -859,7 +862,7 @@ func findGitRootByWalk(dir string) (string, bool) {
 		return "", false
 	}
 
-	cur = canonicalPathForCompare(cur)
+	cur = fsx.CanonicalPath(cur)
 
 	for {
 		if filepath.Base(cur) == dotGitName {
@@ -892,14 +895,4 @@ func resolveAgainstDir(base, target string) string {
 	}
 
 	return filepath.Clean(filepath.Join(base, target))
-}
-
-// canonicalPathForCompare resolves symlinks when possible so equivalent paths
-// compare equal across platforms.
-func canonicalPathForCompare(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return filepath.Clean(resolved)
-	}
-
-	return filepath.Clean(p)
 }

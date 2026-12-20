@@ -50,7 +50,6 @@ type scriptFixTarget struct {
 	kind      schema.SkillKind
 }
 
-
 // lintSingleSkill runs all applicable single-skill rules for in.skillName.
 func lintSingleSkill(in skillLintInput) (skillLintOutcome, error) {
 	if !isSafeStoreEntryName(in.skillName) {
@@ -439,7 +438,6 @@ func scriptExecHint(relPath string, kind schema.SkillKind, hasLock bool) string 
 
 	return fmt.Sprintf("Run 'ars lint --fix' or 'chmod +x %s'.", relPath)
 }
-
 
 // isSafeStoreEntryName reports whether name is a single non-traversal path
 // segment safe to join under storeDir.

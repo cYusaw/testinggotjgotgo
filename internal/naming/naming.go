@@ -115,19 +115,19 @@ func NormalizeSkillName(raw string) (string, error) {
 
 	normalized := strings.TrimRight(b.String(), "-")
 	if normalized == "" {
-		return "", fmt.Errorf("cannot normalize %q into a valid skill name; pass --name <valid-name>", raw)
+		return "", fmt.Errorf("cannot normalize %q into a valid skill name", raw)
 	}
 
 	if len(normalized) > MaxIdentifierLength {
 		return "", fmt.Errorf(
-			"normalized skill name %q exceeds %d characters; pass --name <valid-name>",
+			"normalized skill name %q exceeds %d characters",
 			normalized,
 			MaxIdentifierLength,
 		)
 	}
 
 	if err := ValidateSkillName(normalized); err != nil {
-		return "", fmt.Errorf("%w; pass --name <valid-name>", err)
+		return "", err
 	}
 
 	return normalized, nil

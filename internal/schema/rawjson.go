@@ -114,7 +114,7 @@ func BackupBeforeMigration(
 	base := fmt.Sprintf("%s-v%d-%s", stem, oldVersion, ts)
 
 	if projectRoot != "" {
-		canon := canonicalizePath(projectRoot)
+		canon := fsx.CanonicalPath(projectRoot)
 		sum := sha256.Sum256([]byte(canon))
 		prefix := hex.EncodeToString(sum[:4])
 		base = fmt.Sprintf("%s-%s", prefix, base)
@@ -260,22 +260,6 @@ func saveLibraryJSONDocument(
 	}
 
 	return nil
-}
-
-// canonicalizePath resolves p to a clean absolute symlink-free path when
-// possible, falling back to filepath.Clean if p does not exist on disk.
-func canonicalizePath(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return filepath.Clean(p)
-	}
-
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return filepath.Clean(abs)
-	}
-
-	return filepath.Clean(resolved)
 }
 
 // decodeJSONObject parses data as a non-empty top-level JSON object and clones

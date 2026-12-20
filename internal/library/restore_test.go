@@ -333,7 +333,7 @@ func TestRestore_AffectedProjectsAndLintWarning(t *testing.T) {
 		t.Fatalf("AllocateBackupDir: %v", err)
 	}
 
-	if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), &schema.BackupEntry{
+	if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), homeDir, &schema.BackupEntry{
 		SchemaVersion: schema.CurrentSchemaVersion,
 		Skill:         skill,
 		Reason:        schema.ReasonRemove,
@@ -482,7 +482,7 @@ func TestRestore_RejectsSymlinkedBackupContent(t *testing.T) {
 		t.Fatalf("AllocateBackupDir: %v", err)
 	}
 
-	if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), &schema.BackupEntry{
+	if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), homeDir, &schema.BackupEntry{
 		SchemaVersion: schema.CurrentSchemaVersion,
 		Skill:         skill,
 		Reason:        schema.ReasonUpdate,

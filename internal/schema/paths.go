@@ -8,7 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"slices"
+
+	"github.com/not-lucky/ars/internal/fsx"
 )
 
 // On-disk layout directory and file names under ARS_HOME and project roots.
@@ -79,39 +80,11 @@ func CanonicalRoot(dir string) (string, error) {
 		return "", fmt.Errorf("resolve absolute path %q: %w", dir, err)
 	}
 
-	return canonicalizeWithAncestors(filepath.Clean(absDir)), nil
+	return fsx.CanonicalPath(filepath.Clean(absDir)), nil
 }
 
 // CanonicalStoreDir returns the canonicalized absolute path to
 // <homeDir>/store without dereferencing individual skill entries.
 func CanonicalStoreDir(homeDir string) (string, error) {
 	return CanonicalRoot(StoreDir(homeDir))
-}
-
-// canonicalizeWithAncestors resolves symlinks along the longest existing
-// ancestor of absPath and re-appends missing trailing components.
-func canonicalizeWithAncestors(absPath string) string {
-	cur := filepath.Clean(absPath)
-
-	var tail []string
-
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			out := filepath.Clean(resolved)
-			for _, part := range slices.Backward(tail) {
-				out = filepath.Join(out, part)
-			}
-
-			return filepath.Clean(out)
-		}
-
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(absPath)
-		}
-
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
 }

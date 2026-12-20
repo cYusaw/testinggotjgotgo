@@ -78,17 +78,9 @@ func ResolveEditor(cfg *schema.Config, lookupEnv func(string) string) (string, e
 		lookupEnv = os.Getenv
 	}
 
-	cfgEditor := ""
-	if cfg != nil && cfg.Editor != nil {
-		cfgEditor = strings.TrimSpace(*cfg.Editor)
-	}
+	resolved := schema.ResolveEditor(cfg, lookupEnv)
+	raw, _ := resolved.Value.(string)
 
-	raw := cmp.Or(
-		strings.TrimSpace(lookupEnv("ARS_EDITOR")),
-		cfgEditor,
-		strings.TrimSpace(lookupEnv("VISUAL")),
-		strings.TrimSpace(lookupEnv("EDITOR")),
-	)
 	if raw == "" {
 		return "", &NoEditorError{}
 	}

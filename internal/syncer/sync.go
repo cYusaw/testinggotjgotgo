@@ -1257,7 +1257,7 @@ func classifyMissingSyncSkills(
 	pr *ProjectSyncResult,
 ) error {
 	storeDir := library.StoreDir(homeDir)
-	canonStoreDir := canonicalPath(storeDir)
+	canonStoreDir := fsx.CanonicalPath(storeDir)
 
 	for _, skillName := range missing {
 		if dryRun && fetchedSet[skillName] {

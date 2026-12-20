@@ -345,8 +345,9 @@ func decodeBackupEntryField(path, key string, raw jsontext.Value, be *BackupEntr
 }
 
 // SaveBackupEntry validates and writes be atomically to path with mode 0600,
-// creating a pre-migration backup when upgrading an older schemaVersion.
-func SaveBackupEntry(path string, be *BackupEntry) error {
+// creating a pre-migration backup under homeDir when upgrading an older
+// schemaVersion.
+func SaveBackupEntry(path, homeDir string, be *BackupEntry) error {
 	if be == nil {
 		return errors.New("backup entry is nil")
 	}
@@ -370,8 +371,13 @@ func SaveBackupEntry(path string, be *BackupEntry) error {
 	}
 
 	if oldVer, needBackup := migrationSourceVersion(onDiskVersion, exists); needBackup {
+		backupRoot := homeDir
+		if backupRoot == "" {
+			backupRoot = filepath.Dir(path)
+		}
+
 		if _, err := BackupBeforeMigration(
-			backupEntryHomeDir(path),
+			backupRoot,
 			path,
 			oldVer,
 			"",
@@ -418,19 +424,6 @@ func encodeBackupEntryBytes(be *BackupEntry) ([]byte, error) {
 	}
 
 	return encodeJSONObject(obj)
-}
-
-// backupEntryHomeDir derives the ars home directory from a lock-entry.json
-// path so migration backups land in <homeDir>/backups/migrations/. Falls back
-// to filepath.Dir(path) for standalone or test paths outside the standard tree.
-func backupEntryHomeDir(path string) string {
-	// Standard layout: <homeDir>/backups/skills/<skill>-<ts>/lock-entry.json.
-	backupsDir := filepath.Dir(filepath.Dir(filepath.Dir(path)))
-	if filepath.Base(backupsDir) == "backups" {
-		return filepath.Dir(backupsDir)
-	}
-
-	return filepath.Dir(path)
 }
 
 // decodeLockSkills decodes the top-level "skills" map in lock.json.

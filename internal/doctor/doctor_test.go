@@ -883,6 +883,7 @@ func TestRun_CorruptIgnoreBlockReportedAsGitHygieneStale(t *testing.T) {
 
 	lf := schema.NewLockFile()
 	lf.Skills["alpha"] = schema.LockEntry{Kind: schema.KindAuthored}
+
 	if err := schema.SaveLockFile(filepath.Join(homeDir, "lock.json"), lf); err != nil {
 		t.Fatalf("save lockfile: %v", err)
 	}
@@ -902,10 +903,7 @@ func TestRun_CorruptIgnoreBlockReportedAsGitHygieneStale(t *testing.T) {
 
 	corruptContent := "node_modules/\n# >>> ars managed (root: .) >>>\n.agents/skills/alpha\n"
 	gitignorePath := filepath.Join(projDir, ".gitignore")
-
-	if err := os.WriteFile(gitignorePath, []byte(corruptContent), 0o644); err != nil {
-		t.Fatalf("write corrupt .gitignore: %v", err)
-	}
+	mustWriteFile(t, gitignorePath, corruptContent)
 
 	res, err := doctor.Run(t.Context(), doctor.Options{
 		HomeDir:     homeDir,
@@ -929,7 +927,7 @@ func TestRun_CorruptIgnoreBlockReportedAsGitHygieneStale(t *testing.T) {
 		t.Errorf("corrupt ignore block must not be auto-fixed: %+v", hygieneFindings[0])
 	}
 
-	after, err := os.ReadFile(gitignorePath)
+	after, err := os.ReadFile(gitignorePath) //nolint:gosec // test temp directory path
 	if err != nil {
 		t.Fatalf("read .gitignore after fix: %v", err)
 	}

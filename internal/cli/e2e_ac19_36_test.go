@@ -871,8 +871,8 @@ func testAC34LinkForceMonorepoUpdateAndSchemelessGuard(t *testing.T) {
 	writeE2ESkillDir(t, extDir, "skill-a", "Linked replacement.", "# Linked\n")
 
 	linkOut, linkErr := env.mustBin(t, "", ExitOK, nil, "link", extDir, "--name", "skill-a", "--force")
-	if !strings.Contains(strings.ToLower(linkOut+linkErr), "1 project") && !strings.Contains(strings.ToLower(linkOut+linkErr), "affected") {
-		t.Errorf("link --force should report affected project count:\n%s\n%s", linkOut, linkErr)
+	if !strings.Contains(linkOut, "Affected registered projects: 1") {
+		t.Errorf("link --force stdout missing affected project count 1:\n%s\nstderr:\n%s", linkOut, linkErr)
 	}
 
 	assertSymlinkTarget(t, filepath.Join(proj, ".agents", "skills", "skill-a"), extDir)

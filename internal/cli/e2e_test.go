@@ -373,14 +373,12 @@ func testAC09BudgetThresholdAndStrict(t *testing.T) {
 		t.Errorf("budget output missing percentage share or heaviest skill:\n%s", stdout)
 	}
 
-	combined := stdout + stderr
-	if !strings.Contains(combined, "[#") && !strings.Contains(combined, "[-") && !strings.Contains(combined, "[=") {
-		t.Errorf("budget output missing ASCII progress bar:\n%s", combined)
+	if !strings.Contains(stdout, "[#") && !strings.Contains(stdout, "[-") {
+		t.Errorf("budget stdout missing ASCII progress bar:\n%s", stdout)
 	}
 
-	lowerCombined := strings.ToLower(combined)
-	if !strings.Contains(lowerCombined, "exceed") && !strings.Contains(lowerCombined, "warn") {
-		t.Errorf("budget output missing threshold warning when exceeding --max 20:\n%s", combined)
+	if !strings.Contains(stderr, "warning: metadata token budget exceeded") {
+		t.Errorf("budget stderr missing threshold warning when exceeding --max 20:\n%s", stderr)
 	}
 
 	env.mustBin(t, proj, ExitFindings, nil, testCmdBudget, testMaxArg, "20", testStrictArg)
@@ -594,9 +592,8 @@ func testAC13BackupRestoreAndPreview(t *testing.T) {
 		t.Fatalf("lock.json commit after restore = %q, want %q", lfRestored.Skills["restore-skill"].Commit, v1Commit)
 	}
 
-	combined := strings.ToLower(stdout + stderr)
-	if !strings.Contains(combined, "1 project") && !strings.Contains(combined, "affected") {
-		t.Errorf("restore --force should report affected project count:\n%s\n%s", stdout, stderr)
+	if !strings.Contains(stdout, "Affected registered projects: 1.") {
+		t.Errorf("restore --force stdout missing affected project count 1:\n%s\nstderr:\n%s", stdout, stderr)
 	}
 
 	backupsOut, _ := env.mustBin(t, "", ExitOK, nil, testCmdBackups, "restore-skill", testJSONArg)

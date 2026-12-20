@@ -1052,7 +1052,9 @@ func commitUpdatePlans(
 
 		ok, swapErr := commitSingleUpdatePlan(opts.HomeDir, &plans[i], lockedLF, now, opts.Force)
 		if swapErr != nil {
-			return nil, nil, swapErr
+			markPlanError(&plans[i], exitCodeRuntime, swapErr.Error())
+
+			continue
 		}
 
 		if ok {

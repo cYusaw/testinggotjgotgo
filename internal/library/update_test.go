@@ -918,3 +918,76 @@ func TestUpdate_DiffOnMatchingLocalEditAndMixedURLDedupe(t *testing.T) {
 		t.Fatalf("expected exit=0 and 1 deduplicated fetch, got exit=%d calls=%d", resMono.ExitCode, calls.Load())
 	}
 }
+
+func removeStagedSkillDir(homeDir, needle string) error {
+	stagingRoot := filepath.Join(homeDir, ".staging")
+
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+
+		skillMD := filepath.Join(stagingRoot, entry.Name(), skillMDFilename)
+
+		data, readErr := os.ReadFile(skillMD) //nolint:gosec // test staging directory path
+		if readErr == nil && strings.Contains(string(data), needle) {
+			return os.RemoveAll(filepath.Join(stagingRoot, entry.Name()))
+		}
+	}
+
+	return nil
+}
+
+func TestUpdate_MidBatchSwapErrorPreservesOtherSkills(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	mono := newUpdateTestRepo(t, map[string]string{
+		"a/" + skillMDFilename: "---\nname: sa\ndescription: A v1.\n---\n",
+		"b/" + skillMDFilename: "---\nname: sb\ndescription: B v1.\n---\n",
+		"c/" + skillMDFilename: "---\nname: sc\ndescription: C v1.\n---\n",
+	}, nil)
+	c1 := strings.TrimSpace(runGitTest(t, mono.workDir, "rev-parse", "HEAD"))
+
+	installGitSkillFixture(t, homeDir, "sa", mono.bareDir, "a", "main", false, c1, filepath.Join(mono.workDir, "a"))
+	installGitSkillFixture(t, homeDir, "sb", mono.bareDir, "b", "main", false, c1, filepath.Join(mono.workDir, "b"))
+	installGitSkillFixture(t, homeDir, "sc", mono.bareDir, "c", "main", false, c1, filepath.Join(mono.workDir, "c"))
+
+	mono.commitFiles(t, "v2", map[string]string{
+		"a/" + skillMDFilename: "---\nname: sa\ndescription: A v2.\n---\n",
+		"b/" + skillMDFilename: "---\nname: sb\ndescription: B v2.\n---\n",
+		"c/" + skillMDFilename: "---\nname: sc\ndescription: C v2.\n---\n",
+	}, nil)
+
+	res, err := Update(t.Context(), UpdateOptions{
+		HomeDir: homeDir,
+		Skills:  []string{"sa", "sb", "sc"},
+		BeforeLockHook: func() error {
+			return removeStagedSkillDir(homeDir, "name: sb")
+		},
+	})
+	if err != nil {
+		t.Fatalf("Update returned top-level error instead of per-item failure: %v", err)
+	}
+
+	if res.ExitCode != exitCodeRuntime {
+		t.Fatalf("ExitCode = %d, want %d", res.ExitCode, exitCodeRuntime)
+	}
+
+	if len(res.Items) != 3 {
+		t.Fatalf("len(Items) = %d, want 3", len(res.Items))
+	}
+
+	if res.Items[0].Status != UpdateStatusUpdated || res.Items[1].Status != UpdateStatusSkippedError || res.Items[2].Status != UpdateStatusUpdated {
+		t.Fatalf("unexpected item statuses: sa=%q sb=%q sc=%q", res.Items[0].Status, res.Items[1].Status, res.Items[2].Status)
+	}
+
+	if len(res.Errors) != 1 || !strings.Contains(res.Errors[0], "sb:") {
+		t.Fatalf("expected 1 error for sb, got %+v", res.Errors)
+	}
+}

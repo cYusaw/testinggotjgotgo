@@ -1563,12 +1563,17 @@ func swapImportedSkill(
 		existingEntry = new(prev)
 	}
 
+	var backupReason schema.BackupReason
+	if item.isReplace {
+		backupReason = schema.ReasonImportReplace
+	}
+
 	swapRes, err := SwapStoreEntry(SwapRequest{
 		HomeDir:       homeDir,
 		Skill:         item.finalName,
 		StagedDir:     item.stagedDir,
 		TargetKind:    schema.KindLocal,
-		BackupReason:  schema.ReasonImportReplace,
+		BackupReason:  backupReason,
 		ExistingEntry: existingEntry,
 		NewEntry:      newEntry,
 		Now:           now,

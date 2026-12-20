@@ -67,7 +67,7 @@ type Finding struct {
 }
 
 // ScriptFixTarget identifies a non-executable script eligible for execute-bit
-// repair by the caller (such as internal/library.FixScriptPermissions).
+// repair by the caller.
 type ScriptFixTarget struct {
 	Skill string
 	File  string

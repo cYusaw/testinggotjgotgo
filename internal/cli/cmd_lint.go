@@ -146,7 +146,7 @@ func applyLintFixes(ctx context.Context, homeDir string, res *lint.Result) error
 		libTargets[i] = library.ScriptFixTarget{Skill: t.Skill, File: t.File}
 	}
 
-	fixedLib, fixErr := library.FixScriptPermissions(ctx, homeDir, libTargets, nil)
+	fixedLib, fixErr := library.FixScriptPermissions(ctx, homeDir, libTargets, nil, "lint --fix")
 	if fixErr != nil {
 		return mapLintError(fixErr)
 	}

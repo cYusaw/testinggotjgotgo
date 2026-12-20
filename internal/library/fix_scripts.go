@@ -27,11 +27,14 @@ type ScriptFixTarget struct {
 // FixScriptPermissions acquires ~/.ars/.lock, sets execute bits on eligible
 // authored and local scripts, refreshes lock.json contentHash for authored and
 // sourcePath-less local skills, and returns the set of targets actually fixed.
+const defaultFixScriptLockCmd = "fix-script-permissions"
+
 func FixScriptPermissions(
 	ctx context.Context,
 	homeDir string,
 	targets []ScriptFixTarget,
 	nowFn func() time.Time,
+	lockCmd string,
 ) (fixed map[ScriptFixTarget]bool, retErr error) {
 	if len(targets) == 0 {
 		return map[ScriptFixTarget]bool{}, nil
@@ -41,7 +44,11 @@ func FixScriptPermissions(
 		nowFn = time.Now
 	}
 
-	lock, err := storelock.Acquire(ctx, homeDir, "lint --fix")
+	if lockCmd == "" {
+		lockCmd = defaultFixScriptLockCmd
+	}
+
+	lock, err := storelock.Acquire(ctx, homeDir, lockCmd)
 	if err != nil {
 		return nil, err
 	}

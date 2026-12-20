@@ -24,11 +24,12 @@ type ScriptFixTarget struct {
 	File  string
 }
 
-// FixScriptPermissions acquires ~/.ars/.lock, sets execute bits on eligible
-// authored and local scripts, refreshes lock.json contentHash for authored and
-// sourcePath-less local skills, and returns the set of targets actually fixed.
 const defaultFixScriptLockCmd = "fix-script-permissions"
 
+// FixScriptPermissions acquires ~/.ars/.lock (using lockCmd, or
+// defaultFixScriptLockCmd when empty), sets execute bits on eligible authored
+// and local scripts, refreshes lock.json contentHash for authored and
+// sourcePath-less local skills, and returns the set of targets actually fixed.
 func FixScriptPermissions(
 	ctx context.Context,
 	homeDir string,

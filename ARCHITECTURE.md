@@ -7,10 +7,13 @@
 | Package | Responsibility | Internal Dependencies |
 | --- | --- | --- |
 | `cmd/ars` | Process entry point (`main.go`): installs signal cancellation via `cli.WithSignalContext` and exits with `cli.Run`'s exit code. | `internal/cli` |
-| `internal/cli` | Argument/flag parsing, command dispatch, stdin sentinel (`-`), line-oriented interactive picker, human and `--json` envelopes, exit codes, and OS signal handling. | `budget`, `doctor`, `fsx`, `gitx`, `library`, `lint`, `naming`, `project`, `schema`, `syncer` |
+| `internal/cli` | Argument/flag parsing, command dispatch, stdin sentinel (`-`), line-oriented interactive picker, human and `--json` envelopes, exit codes, and OS signal handling. | `budget`, `completion`, `doctor`, `fsx`, `gitx`, `inspect`, `library`, `lint`, `naming`, `project`, `schema`, `skillssh`, `syncer` |
 | `internal/syncer` | Multi-step project reconciliation (`sync`) and adoption of existing project skills (`init --adopt`). | `fsx`, `gitx`, `library`, `naming`, `project`, `schema`, `skill` |
 | `internal/library` | Central library operations: `add`, `update`, `remove`, `import`, `new`, `link`, `edit`, `path`, staging, atomic store swaps, backups, and restore. | `fsx`, `gitx`, `lint`, `naming`, `project`, `schema`, `skill` |
 | `internal/doctor` | Local health diagnostics (`ars doctor`): symlink preflight, 15 check IDs, `--ignore`, `--strict`, and safe local `--fix` mutations. | `fsx`, `naming`, `project`, `schema` |
+| `internal/inspect` | Read-only library and project inspection views (`list`, `show`, `status`, `projects`), drift summary, and 8-tier `nextAction` selection. | `budget`, `fsx`, `lint`, `naming`, `project`, `schema`, `skill` |
+| `internal/completion` | Static shell completion scripts (`bash`, `zsh`, `fish`, `powershell`) and read-only dynamic `__complete` queries. | `naming`, `project`, `schema` |
+| `internal/skillssh` | Read-only zero-telemetry `skills.sh` directory HTTP client with HTTPS/size caps and installed-skill matching (`ars find`). | `gitx`, `naming`, `schema` |
 | `internal/project` | Project root discovery, project registry, target management, profile CRUD, skill resolution, managed symlink operations, and `.gitignore` / `.git/info/exclude` hygiene. | `budget`, `fsx`, `gitx`, `naming`, `schema` |
 | `internal/lint` | Skill validation rules, Markdown link containment checking (via `goldmark`), and pairwise description overlap detection (TF-IDF cosine similarity). | `fsx`, `naming`, `schema`, `skill` |
 | `internal/budget` | Metadata token usage calculation against configured budgets and heaviest-skill ranking. | `fsx`, `schema`, `skill` |

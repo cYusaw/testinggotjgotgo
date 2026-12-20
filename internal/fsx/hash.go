@@ -75,7 +75,7 @@ func collectSkillEntries(dir string) ([]hashEntry, error) {
 			return nil
 		}
 
-		if isNoiseEntry(d.Name(), d.IsDir(), d.Type()&fs.ModeSymlink != 0) {
+		if IsNoiseEntry(d.Name(), d.IsDir(), d.Type()&fs.ModeSymlink != 0) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -189,10 +189,10 @@ func hashSingleEntry(w io.Writer, entry hashEntry) error {
 	return err
 }
 
-// isNoiseEntry reports whether an entry is platform/build detritus (.git,
+// IsNoiseEntry reports whether an entry is platform/build detritus (.git,
 // __pycache__, .DS_Store, Thumbs.db, macOS AppleDouble ._*, *.pyc) that should
 // not affect skill content hashes or diffs.
-func isNoiseEntry(name string, isDir, isSymlink bool) bool {
+func IsNoiseEntry(name string, isDir, isSymlink bool) bool {
 	if name == ".git" {
 		// Skip .git directories and regular worktree pointer files, but never
 		// skip a .git symlink so tree validation and hashing stay honest.

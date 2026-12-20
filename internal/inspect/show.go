@@ -91,7 +91,7 @@ func Show(ctx context.Context, opts ShowOptions) (ShowResult, error) {
 
 	storeDir := storeDirPath(opts.HomeDir)
 
-	knownSkills, err := discoverLibrarySkills(storeDir, lockFile)
+	knownSkills, err := DiscoverLibrarySkills(storeDir, lockFile)
 	if err != nil {
 		return ShowResult{}, err
 	}
@@ -241,7 +241,7 @@ func ReadSkillFile(homeDir, skillName, relPath string) ([]byte, error) {
 
 	storeDir := storeDirPath(homeDir)
 
-	knownSkills, err := discoverLibrarySkills(storeDir, lockFile)
+	knownSkills, err := DiscoverLibrarySkills(storeDir, lockFile)
 	if err != nil {
 		return nil, err
 	}

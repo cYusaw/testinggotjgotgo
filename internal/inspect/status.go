@@ -90,7 +90,7 @@ func LibrarySummary(homeDir string) (int, int, error) {
 		return 0, 0, err
 	}
 
-	skills, err := discoverLibrarySkills(storeDirPath(homeDir), lockFile)
+	skills, err := DiscoverLibrarySkills(storeDirPath(homeDir), lockFile)
 	if err != nil {
 		return 0, 0, err
 	}

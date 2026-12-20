@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/not-lucky/ars/internal/budget"
-	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -448,39 +447,21 @@ func skillMetadataTokens(homeDir string, skills []string, cfg *schema.Config) (m
 // cmd.op, and releases the lock cleanly.
 func executeActivateLocked(
 	ctx context.Context,
-	env *runEnv,
+	_ *runEnv,
 	cmd activateCommand,
 	opts project.ActivateOptions,
-) (res project.ActivateResult, retErr error) {
-	var lock *fsx.Lock
-
-	if !opts.DryRun {
-		var err error
-
-		lock, err = acquireLibraryLockRuntime(ctx, opts.HomeDir, cmd.name)
-		if err != nil {
-			return project.ActivateResult{}, err
-		}
-
-		defer func() {
-			if lock != nil {
-				releaseConfigLock(env, lock, &retErr)
-			}
-		}()
-	}
-
-	res, err := cmd.op(ctx, opts)
+) (project.ActivateResult, error) {
+	res, err := project.RunActivateMutationLocked(
+		ctx,
+		opts.HomeDir,
+		cmd.name,
+		opts.DryRun,
+		func() (project.ActivateResult, error) {
+			return cmd.op(ctx, opts)
+		},
+	)
 	if err != nil {
 		return project.ActivateResult{}, mapProjectError(err)
-	}
-
-	if lock != nil {
-		unlockErr := lock.Unlock()
-		lock = nil
-
-		if unlockErr != nil {
-			return project.ActivateResult{}, &RuntimeError{Message: unlockErr.Error(), Err: unlockErr}
-		}
 	}
 
 	return res, nil

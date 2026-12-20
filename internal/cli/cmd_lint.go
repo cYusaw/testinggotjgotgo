@@ -9,10 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
-	"slices"
 
+	"github.com/not-lucky/ars/internal/inspect"
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/naming"
@@ -79,16 +78,7 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 
 	if emptyStdin {
-		if env.global.JSON {
-			empty := lint.Result{
-				DryRun:   env.global.DryRun,
-				Findings: []lint.Finding{},
-			}
-
-			return WriteJSON(env.stdout, empty, env.stdoutIsTTY)
-		}
-
-		return nil
+		return writeEmptyLintOutput(env)
 	}
 
 	res, err := lint.Run(ctx, lint.Options{
@@ -106,24 +96,34 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 
 	if fixFlag && !env.global.DryRun && len(res.FixTargets) > 0 {
-		libTargets := make([]library.ScriptFixTarget, len(res.FixTargets))
-		for i, t := range res.FixTargets {
-			libTargets[i] = library.ScriptFixTarget{Skill: t.Skill, File: t.File}
+		if err := applyLintFixes(ctx, homeDir, &res); err != nil {
+			return err
 		}
-
-		fixedLib, fixErr := library.FixScriptPermissions(ctx, homeDir, libTargets, nil)
-		if fixErr != nil {
-			return mapLintError(fixErr)
-		}
-
-		fixed := make(map[lint.ScriptFixTarget]bool, len(fixedLib))
-		for k, v := range fixedLib {
-			fixed[lint.ScriptFixTarget{Skill: k.Skill, File: k.File}] = v
-		}
-
-		lint.MarkFixed(&res, fixed)
 	}
 
+	return finishLintRun(env, homeDir, lockFile, res, fixFlag, strictFlag)
+}
+
+func writeEmptyLintOutput(env *runEnv) error {
+	if !env.global.JSON {
+		return nil
+	}
+
+	empty := lint.Result{
+		DryRun:   env.global.DryRun,
+		Findings: []lint.Finding{},
+	}
+
+	return WriteJSON(env.stdout, empty, env.stdoutIsTTY)
+}
+
+func finishLintRun(
+	env *runEnv,
+	homeDir string,
+	lockFile *schema.LockFile,
+	res lint.Result,
+	fixFlag, strictFlag bool,
+) error {
 	if fixFlag && env.global.Verbose && !env.global.Quiet {
 		writeLintVerboseFixLog(env.stderr, homeDir, lockFile, res)
 	}
@@ -135,6 +135,28 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	if res.HasBlockingFindings(strictFlag) {
 		return &FindingsError{}
 	}
+
+	return nil
+}
+
+// applyLintFixes executes safe script permission fixes and marks fixed findings.
+func applyLintFixes(ctx context.Context, homeDir string, res *lint.Result) error {
+	libTargets := make([]library.ScriptFixTarget, len(res.FixTargets))
+	for i, t := range res.FixTargets {
+		libTargets[i] = library.ScriptFixTarget{Skill: t.Skill, File: t.File}
+	}
+
+	fixedLib, fixErr := library.FixScriptPermissions(ctx, homeDir, libTargets, nil)
+	if fixErr != nil {
+		return mapLintError(fixErr)
+	}
+
+	fixed := make(map[lint.ScriptFixTarget]bool, len(fixedLib))
+	for k, v := range fixedLib {
+		fixed[lint.ScriptFixTarget{Skill: k.Skill, File: k.File}] = v
+	}
+
+	lint.MarkFixed(res, fixed)
 
 	return nil
 }
@@ -229,7 +251,7 @@ func loadLibraryStateForCLI(homeDir string) (*schema.Config, *schema.LockFile, [
 		return nil, nil, nil, err
 	}
 
-	known, err := discoverLibrarySkills(filepath.Join(homeDir, "store"), lockFile)
+	known, err := inspect.DiscoverLibrarySkills(filepath.Join(homeDir, "store"), lockFile)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -248,42 +270,6 @@ func loadLockFileForCLI(path string) (*schema.LockFile, error) {
 	}
 
 	return lf, nil
-}
-
-// discoverLibrarySkills returns the sorted union of skill directory names in
-// storeDir and skill keys recorded in lockFile.
-func discoverLibrarySkills(storeDir string, lockFile *schema.LockFile) ([]string, error) {
-	seen := make(map[string]struct{})
-
-	for name := range lockFile.Skills {
-		seen[name] = struct{}{}
-	}
-
-	entries, err := os.ReadDir(storeDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, &RuntimeError{
-			Message: fmt.Sprintf("read store directory %s: %v", storeDir, err),
-			Err:     err,
-		}
-	}
-
-	for _, entry := range entries {
-		name := entry.Name()
-		if len(name) > 0 && name[0] == '.' {
-			continue
-		}
-
-		seen[name] = struct{}{}
-	}
-
-	skills := make([]string, 0, len(seen))
-	for name := range seen {
-		skills = append(skills, name)
-	}
-
-	slices.Sort(skills)
-
-	return skills, nil
 }
 
 // validateKnownSkills verifies that every requested skill exists in

@@ -89,24 +89,25 @@ func FormatDelta(d Delta) string {
 
 	line := fmt.Sprintf(
 		"Metadata budget: %s → %s / %s tokens (%s%s, %d%%)",
-		formatCommaInt(d.BeforeTokens),
-		formatCommaInt(d.AfterTokens),
-		formatCommaInt(d.MaxTokens),
+		FormatCommaInt(d.BeforeTokens),
+		FormatCommaInt(d.AfterTokens),
+		FormatCommaInt(d.MaxTokens),
 		sign,
-		formatCommaInt(absDelta),
+		FormatCommaInt(absDelta),
 		d.Percent,
 	)
 
 	if d.Exceeded {
-		line += fmt.Sprintf(" [warning: exceeds limit of %s]", formatCommaInt(d.MaxTokens))
+		line += fmt.Sprintf(" [warning: exceeds limit of %s]", FormatCommaInt(d.MaxTokens))
 	}
 
 	return line
 }
 
-func formatCommaInt(n int) string {
+// FormatCommaInt formats n as a base-10 integer with ASCII comma separators.
+func FormatCommaInt(n int) string {
 	if n < 0 {
-		return "-" + formatCommaInt(-n)
+		return "-" + FormatCommaInt(-n)
 	}
 
 	s := strconv.Itoa(n)
@@ -119,6 +120,7 @@ func formatCommaInt(n int) string {
 		if i > 0 && (len(s)-i)%3 == 0 {
 			out = append(out, ',')
 		}
+
 		out = append(out, s[i])
 	}
 

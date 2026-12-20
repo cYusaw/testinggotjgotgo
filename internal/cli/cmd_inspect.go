@@ -639,8 +639,8 @@ func writeStatusHuman(w io.Writer, res inspect.StatusResult) error {
 
 	ew.printf(
 		"Token budget: %s / %s tokens (%d%%)\n",
-		formatCommaInt(res.Budget.MetadataTokens),
-		formatCommaInt(res.Budget.MaxMetadataTokens),
+		budget.FormatCommaInt(res.Budget.MetadataTokens),
+		budget.FormatCommaInt(res.Budget.MaxMetadataTokens),
 		pct,
 	)
 
@@ -698,40 +698,6 @@ func formatProfileDriftInline(added, removed []string) string {
 	}
 
 	return strings.Join(parts, ", ")
-}
-
-// formatCommaInt formats an integer with thousands commas.
-func formatCommaInt(n int) string {
-	s := strconv.Itoa(n)
-
-	prefix := ""
-	if strings.HasPrefix(s, "-") {
-		prefix = "-"
-		s = s[1:]
-	}
-
-	if len(s) <= 3 {
-		return prefix + s
-	}
-
-	var b strings.Builder
-	b.WriteString(prefix)
-
-	rem := len(s) % 3
-	if rem > 0 {
-		b.WriteString(s[:rem])
-		b.WriteByte(',')
-	}
-
-	for i := rem; i < len(s); i += 3 {
-		if i > rem {
-			b.WriteByte(',')
-		}
-
-		b.WriteString(s[i : i+3])
-	}
-
-	return b.String()
 }
 
 // runProjects executes "ars projects [list]".

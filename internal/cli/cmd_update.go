@@ -113,28 +113,36 @@ func runUpdate(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 
 	if !env.global.DryRun {
-		for i := range res.Items {
-			if res.Items[i].Status != library.UpdateStatusUpdated {
-				continue
-			}
-
-			skillName := res.Items[i].Skill
-			if lintRes, lintErr := lint.Run(ctx, lint.Options{
-				HomeDir:         homeDir,
-				Skills:          []string{skillName},
-				SingleSkillMode: true,
-			}); lintErr == nil && lintRes.ErrorCount > 0 {
-				res.Warnings = append(res.Warnings, fmt.Sprintf(
-					"updated skill %q has %d lint error(s); run 'ars lint %s' for details",
-					skillName,
-					lintRes.ErrorCount,
-					skillName,
-				))
-			}
-		}
+		appendUpdatedSkillLintWarnings(ctx, homeDir, &res)
 	}
 
 	return writeUpdateOutput(env, homeDir, res)
+}
+
+// appendUpdatedSkillLintWarnings runs single-skill lint on newly updated skills
+// and appends non-blocking warnings when lint errors are found.
+func appendUpdatedSkillLintWarnings(ctx context.Context, homeDir string, res *library.UpdateResult) {
+	for i := range res.Items {
+		if res.Items[i].Status != library.UpdateStatusUpdated {
+			continue
+		}
+
+		skillName := res.Items[i].Skill
+
+		lintRes, lintErr := lint.Run(ctx, lint.Options{
+			HomeDir:         homeDir,
+			Skills:          []string{skillName},
+			SingleSkillMode: true,
+		})
+		if lintErr == nil && lintRes.ErrorCount > 0 {
+			res.Warnings = append(res.Warnings, fmt.Sprintf(
+				"updated skill %q has %d lint error(s); run 'ars lint %s' for details",
+				skillName,
+				lintRes.ErrorCount,
+				skillName,
+			))
+		}
+	}
 }
 
 // parseUpdateFlags validates --ref and --unpin before reading stdin so
@@ -296,6 +304,8 @@ func writeUpdateOutput(env *runEnv, homeDir string, res library.UpdateResult) er
 	}
 
 	switch res.Outcome {
+	case library.UpdateOutcomeOK:
+		return nil
 	case library.UpdateOutcomeRuntime:
 		return &reportedExitError{code: ExitRuntime}
 	case library.UpdateOutcomeUsage:

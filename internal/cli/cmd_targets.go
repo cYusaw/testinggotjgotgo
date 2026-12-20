@@ -11,7 +11,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
@@ -185,7 +184,7 @@ func runTargetsMutation(
 	args []string,
 	sub string,
 	op func(context.Context, project.TargetsOptions) (project.TargetsResult, error),
-) (retErr error) {
+) error {
 	cmdName := "targets " + sub
 	if len(args) == 0 {
 		return &UsageError{
@@ -204,39 +203,20 @@ func runTargetsMutation(
 		return err
 	}
 
-	var lock *fsx.Lock
-
-	if !env.global.DryRun {
-		lock, err = acquireLibraryLockRuntime(ctx, homeDir, cmdName)
-		if err != nil {
-			return err
-		}
-
-		defer func() {
-			if lock != nil {
-				releaseConfigLock(env, lock, &retErr)
-			}
-		}()
-	}
-
-	res, err := op(ctx, project.TargetsOptions{
-		HomeDir:     homeDir,
-		ProjectRoot: projectRoot,
-		Targets:     args,
-		DryRun:      env.global.DryRun,
-		Now:         time.Now().UTC(),
-	})
+	res, err := project.RunTargetsMutationLocked(
+		ctx,
+		project.TargetsOptions{
+			HomeDir:     homeDir,
+			ProjectRoot: projectRoot,
+			Targets:     args,
+			DryRun:      env.global.DryRun,
+			Now:         time.Now().UTC(),
+		},
+		cmdName,
+		op,
+	)
 	if err != nil {
 		return mapProjectError(err)
-	}
-
-	if lock != nil {
-		unlockErr := lock.Unlock()
-		lock = nil
-
-		if unlockErr != nil {
-			return &RuntimeError{Message: unlockErr.Error(), Err: unlockErr}
-		}
 	}
 
 	emitTargetsVerboseLogs(env, sub, res)

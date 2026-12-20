@@ -15,10 +15,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
-	"github.com/not-lucky/ars/internal/storelock"
 )
 
 const (
@@ -476,58 +475,43 @@ func mutateConfig(
 	homeDir string,
 	cmdName string,
 	mutate func(cfg *schema.Config) (changed bool, action ActionItem, summary string, err error),
-) (retErr error) {
-	cfgPath := filepath.Join(homeDir, "config.json")
+) error {
+	var (
+		action  ActionItem
+		summary string
+	)
 
-	var lock *fsx.Lock
+	cfgPath, changed, err := project.MutateConfig(
+		ctx,
+		homeDir,
+		cmdName,
+		env.global.DryRun,
+		func(cfg *schema.Config) (bool, error) {
+			var mutateErr error
 
-	// Dry-run is strictly read-only: skip creating homeDir, acquiring .lock,
-	// and saving config.json.
-	if !env.global.DryRun {
-		var err error
+			c, act, sum, mutateErr := mutate(cfg)
+			if mutateErr != nil {
+				return false, mutateErr
+			}
 
-		lock, err = acquireLibraryLockRuntime(ctx, homeDir, cmdName)
-		if err != nil {
+			action = act
+			summary = sum
+
+			return c, nil
+		},
+	)
+	if err != nil {
+		if _, ok := errors.AsType[*UsageError](err); ok {
 			return err
 		}
 
-		defer func() {
-			if lock != nil {
-				releaseConfigLock(env, lock, &retErr)
-			}
-		}()
-	}
-
-	cfg, err := loadConfigForCLI(cfgPath)
-	if err != nil {
-		return err
-	}
-
-	changed, action, summary, err := mutate(cfg)
-	if err != nil {
-		return err
-	}
-
-	if changed && !env.global.DryRun {
-		if err := schema.SaveConfig(cfgPath, cfg); err != nil {
-			return &RuntimeError{
-				Message: err.Error(),
-				Err:     err,
-			}
+		if _, ok := errors.AsType[*RuntimeError](err); ok {
+			return err
 		}
-	}
 
-	// Release the lock explicitly before writing stdout/stderr so unlock errors
-	// surface cleanly and the defer only handles early error returns.
-	if lock != nil {
-		unlockErr := lock.Unlock()
-		lock = nil
-
-		if unlockErr != nil {
-			return &RuntimeError{
-				Message: unlockErr.Error(),
-				Err:     unlockErr,
-			}
+		return &RuntimeError{
+			Message: err.Error(),
+			Err:     err,
 		}
 	}
 
@@ -707,40 +691,5 @@ func formatConfigListValue(v any) string {
 		return strings.Join(val, ",")
 	default:
 		return formatConfigValue(v)
-	}
-}
-
-// acquireLibraryLockRuntime acquires the shared library lock and maps failures
-// to a CLI RuntimeError.
-func acquireLibraryLockRuntime(ctx context.Context, homeDir, cmdName string) (*fsx.Lock, error) {
-	lock, err := storelock.Acquire(ctx, homeDir, cmdName)
-	if err != nil {
-		return nil, &RuntimeError{
-			Message: err.Error(),
-			Err:     err,
-		}
-	}
-
-	return lock, nil
-}
-
-// releaseConfigLock unlocks the library lock during deferred error cleanup.
-// If the caller already has a non-nil error, unlock failure is logged as a
-// warning to stderr instead of masking the primary error.
-func releaseConfigLock(env *runEnv, lock *fsx.Lock, retErr *error) {
-	unlockErr := lock.Unlock()
-	if unlockErr == nil {
-		return
-	}
-
-	if *retErr != nil {
-		_, _ = fmt.Fprintf(env.stderr, "warning: release lock: %v\n", unlockErr)
-
-		return
-	}
-
-	*retErr = &RuntimeError{
-		Message: unlockErr.Error(),
-		Err:     unlockErr,
 	}
 }

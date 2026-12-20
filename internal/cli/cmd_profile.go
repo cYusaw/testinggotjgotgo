@@ -13,7 +13,6 @@ import (
 	"text/tabwriter"
 
 	"github.com/not-lucky/ars/internal/budget"
-	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
@@ -778,39 +777,14 @@ func executeProfileMutationLocked(
 	ctx context.Context,
 	env *runEnv,
 	execReq profileMutationExec,
-) (res project.ProfileMutationResult, retErr error) {
-	var lock *fsx.Lock
-
-	if !env.global.DryRun {
-		var err error
-
-		lock, err = acquireLibraryLockRuntime(ctx, execReq.homeDir, execReq.cmdName)
-		if err != nil {
-			return project.ProfileMutationResult{}, err
-		}
-
-		defer func() {
-			if lock != nil {
-				releaseConfigLock(env, lock, &retErr)
-			}
-		}()
-	}
-
-	res, err := execReq.fn()
-	if err != nil {
-		return project.ProfileMutationResult{}, err
-	}
-
-	if lock != nil {
-		unlockErr := lock.Unlock()
-		lock = nil
-
-		if unlockErr != nil {
-			return project.ProfileMutationResult{}, &RuntimeError{Message: unlockErr.Error(), Err: unlockErr}
-		}
-	}
-
-	return res, nil
+) (project.ProfileMutationResult, error) {
+	return project.RunProfileMutationLocked(
+		ctx,
+		execReq.homeDir,
+		execReq.cmdName,
+		env.global.DryRun,
+		execReq.fn,
+	)
 }
 
 // emitProfileFindingsError emits a MutatingEnvelope (under --json) or stderr

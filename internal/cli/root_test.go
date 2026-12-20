@@ -8,10 +8,13 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/completion"
 )
 
 const (
@@ -589,5 +592,67 @@ func TestHelpVersionPrecedenceEmptyHomeAndDoubleDashUnknown(t *testing.T) {
 				t.Errorf("stderr = %q, must not contain %q", stderr.String(), tc.wantNotStderr)
 			}
 		})
+	}
+}
+
+func TestCompletionMetadataParity(t *testing.T) {
+	t.Parallel()
+
+	reg := defaultRegistry()
+	meta := completion.CanonicalCommands()
+
+	gotCmds := make(map[string][]string, len(reg))
+	for name, spec := range reg {
+		if spec.hidden {
+			continue
+		}
+
+		aliases := slices.Clone(spec.aliases)
+		slices.Sort(aliases)
+		gotCmds[name] = aliases
+	}
+
+	wantCmds := make(map[string][]string, len(meta))
+	for _, c := range meta {
+		aliases := slices.Clone(c.Aliases)
+		slices.Sort(aliases)
+		wantCmds[c.Name] = aliases
+	}
+
+	if len(gotCmds) != len(wantCmds) {
+		t.Fatalf("visible command count mismatch: cli=%d completion=%d", len(gotCmds), len(wantCmds))
+	}
+
+	for name, wantAliases := range wantCmds {
+		gotAliases, ok := gotCmds[name]
+		if !ok {
+			t.Errorf("command %q in completion metadata missing from cli registry", name)
+			continue
+		}
+
+		if !slices.Equal(gotAliases, wantAliases) {
+			t.Errorf("command %q aliases mismatch: cli=%v completion=%v", name, gotAliases, wantAliases)
+		}
+	}
+
+	var cliFlags []string
+
+	for _, def := range GlobalFlagDefs() {
+		if def.Long != "" {
+			cliFlags = append(cliFlags, "--"+def.Long)
+		}
+
+		if def.Short != "" {
+			cliFlags = append(cliFlags, "-"+def.Short)
+		}
+	}
+
+	compFlags := completion.CanonicalGlobalFlags()
+
+	slices.Sort(cliFlags)
+	slices.Sort(compFlags)
+
+	if !slices.Equal(cliFlags, compFlags) {
+		t.Errorf("global flags mismatch: cli=%v completion=%v", cliFlags, compFlags)
 	}
 }

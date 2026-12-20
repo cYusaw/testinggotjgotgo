@@ -137,9 +137,9 @@ func loadLibraryConfigAndLock(homeDir string) (*schema.Config, *schema.LockFile,
 	return cfg, lockFile, nil
 }
 
-// discoverLibrarySkills returns the sorted union of valid skill names recorded
+// DiscoverLibrarySkills returns the sorted union of valid skill names recorded
 // in lockFile and entries present in storeDir.
-func discoverLibrarySkills(storeDir string, lockFile *schema.LockFile) ([]string, error) {
+func DiscoverLibrarySkills(storeDir string, lockFile *schema.LockFile) ([]string, error) {
 	seen := make(map[string]struct{})
 
 	if lockFile != nil {
@@ -354,7 +354,7 @@ func buildSkillFileEntry(canonDir, path string, d fs.DirEntry, walkErr error) (F
 	}
 
 	isSymlink := d.Type()&fs.ModeSymlink != 0
-	if isSkillNoiseEntry(d.Name(), d.IsDir(), isSymlink) {
+	if fsx.IsNoiseEntry(d.Name(), d.IsDir(), isSymlink) {
 		if d.IsDir() {
 			return FileEntry{}, false, fs.SkipDir
 		}
@@ -387,24 +387,4 @@ func buildSkillFileEntry(canonDir, path string, d fs.DirEntry, walkErr error) (F
 		SizeBytes:  finfo.Size(),
 		Executable: !isSymlink && finfo.Mode()&0o111 != 0,
 	}, true, nil
-}
-
-// isSkillNoiseEntry matches the OS/Python/Git noise exclusion rules used by
-// content hashing (excluding .git directories and regular .git worktree files,
-// while preserving .git symlinks).
-func isSkillNoiseEntry(name string, isDir, isSymlink bool) bool {
-	if name == ".git" && !isSymlink {
-		return true
-	}
-
-	if isDir && !isSymlink {
-		return name == "__pycache__"
-	}
-
-	switch name {
-	case ".DS_Store", "Thumbs.db":
-		return true
-	}
-
-	return strings.HasPrefix(name, "._") || strings.HasSuffix(name, ".pyc")
 }

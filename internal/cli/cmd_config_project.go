@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
@@ -268,79 +267,54 @@ func mutateProjectIgnoreMode(
 	env *runEnv,
 	homeDir, cmdName string,
 	mutate func(m *schema.Manifest) (changed bool, action ActionItem, summary string),
-) (retErr error) {
+) error {
 	projectRoot, err := findProjectRootForCLI(env.global)
 	if err != nil {
 		return err
 	}
 
-	var lock *fsx.Lock
+	var (
+		action  ActionItem
+		summary string
+	)
 
-	if !env.global.DryRun {
-		lock, err = acquireLibraryLockRuntime(ctx, homeDir, cmdName)
-		if err != nil {
-			return err
-		}
+	res, err := project.MutateProjectIgnoreMode(
+		ctx,
+		projectRoot,
+		homeDir,
+		cmdName,
+		env.global.DryRun,
+		func(m *schema.Manifest) bool {
+			c, act, sum := mutate(m)
+			action = act
+			summary = sum
 
-		defer func() {
-			if lock != nil {
-				releaseConfigLock(env, lock, &retErr)
-			}
-		}()
-	}
-
-	m, cfg, err := loadProjectAndConfigForCLI(projectRoot, homeDir)
-	if err != nil {
-		return err
-	}
-
-	changed, action, summary := mutate(m)
-	manifestPath := filepath.Join(projectRoot, project.ManifestFilename)
-	resolved := project.ResolveActive(m, cfg)
-	effectiveMode, _ := project.ResolveIgnoreMode(m, cfg)
-
-	hygieneRes, err := applyProjectIgnoreModeAndHygiene(ctx, projectIgnoreModeOp{
-		dryRun:        env.global.DryRun,
-		projectRoot:   projectRoot,
-		homeDir:       homeDir,
-		manifestPath:  manifestPath,
-		manifest:      m,
-		active:        resolved.Active,
-		effectiveMode: effectiveMode,
-		changed:       changed,
-	})
+			return c
+		},
+	)
 	if err != nil {
 		return mapProjectError(err)
-	}
-
-	if lock != nil {
-		unlockErr := lock.Unlock()
-		lock = nil
-
-		if unlockErr != nil {
-			return &RuntimeError{Message: unlockErr.Error(), Err: unlockErr}
-		}
 	}
 
 	if env.global.Verbose {
 		logVerboseConfigMutation(
 			env,
-			manifestPath,
-			changed,
+			res.ManifestPath,
+			res.Changed,
 			summary,
 		)
-		emitVerboseSymlinkActions(env, hygieneRes.Actions)
-		emitVerboseExcludeSkippedNoGit(env, hygieneRes.ExcludeSkippedNoGit)
+		emitVerboseSymlinkActions(env, res.Hygiene.Actions)
+		emitVerboseExcludeSkippedNoGit(env, res.Hygiene.ExcludeSkippedNoGit)
 	}
 
-	emitWorktreeWarning(env, hygieneRes.WorktreeWarning)
+	emitWorktreeWarning(env, res.Hygiene.WorktreeWarning)
 
 	return writeProjectConfigMutationOutput(
 		env,
 		cmdName,
-		changed,
+		res.Changed,
 		action,
-		hygieneRes.Actions,
+		res.Hygiene.Actions,
 		summary,
 	)
 }
@@ -419,47 +393,4 @@ func loadProjectAndConfigForCLI(projectRoot, homeDir string) (*schema.Manifest, 
 	}
 
 	return m, cfg, nil
-}
-
-// projectIgnoreModeOp bundles the inputs for applyProjectIgnoreModeAndHygiene.
-type projectIgnoreModeOp struct {
-	dryRun        bool
-	projectRoot   string
-	homeDir       string
-	manifestPath  string
-	manifest      *schema.Manifest
-	active        []string
-	effectiveMode string
-	changed       bool
-}
-
-// applyProjectIgnoreModeAndHygiene preflights Git hygiene before saving
-// ars.json and then refreshes ignore files when not in dry-run mode.
-func applyProjectIgnoreModeAndHygiene(ctx context.Context, op projectIgnoreModeOp) (project.HygieneResult, error) {
-	hygieneRes, err := project.RefreshGitHygiene(
-		ctx,
-		op.projectRoot,
-		op.manifest.Targets,
-		op.active,
-		op.effectiveMode,
-		true,
-	)
-	if err != nil || op.dryRun {
-		return hygieneRes, err
-	}
-
-	if op.changed {
-		if err := schema.SaveManifest(op.manifestPath, op.homeDir, op.manifest); err != nil {
-			return project.HygieneResult{}, err
-		}
-	}
-
-	return project.RefreshGitHygiene(
-		ctx,
-		op.projectRoot,
-		op.manifest.Targets,
-		op.active,
-		op.effectiveMode,
-		false,
-	)
 }

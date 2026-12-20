@@ -92,7 +92,7 @@ func List(ctx context.Context, opts ListOptions) (ListResult, error) {
 
 	storeDir := storeDirPath(opts.HomeDir)
 
-	allSkills, err := discoverLibrarySkills(storeDir, lockFile)
+	allSkills, err := DiscoverLibrarySkills(storeDir, lockFile)
 	if err != nil {
 		return ListResult{}, err
 	}

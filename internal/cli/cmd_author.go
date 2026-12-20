@@ -627,6 +627,7 @@ func runEditOnSkill(
 	}
 
 	var lintErrors, lintWarnings int
+
 	if !res.DryRun && res.Changed {
 		if lintRes, lintErr := lint.Run(ctx, lint.Options{
 			HomeDir:         homeDir,
@@ -762,18 +763,7 @@ func finalizeOptionalEnableHuman(env *runEnv, enableRes *project.ActivateResult)
 	if !env.global.Quiet {
 		emitWorktreeWarning(env, enableRes.WorktreeWarning)
 		emitPortabilityNotes(env, enableRes.PortabilityNotes)
-
-		if homeDir, homeErr := resolveHomeDir(env.global); homeErr == nil {
-			if deltaRes, deltaErr := calcActivateBudgetDelta(homeDir, *enableRes); deltaErr == nil {
-				if deltaRes.Delta.Exceeded {
-					_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", budget.FormatDelta(deltaRes.Delta))
-				}
-
-				for _, w := range deltaRes.Warnings {
-					_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
-				}
-			}
-		}
+		emitOptionalEnableBudgetWarnings(env, *enableRes)
 	}
 
 	if len(enableRes.Conflicts) > 0 {
@@ -792,6 +782,28 @@ func finalizeOptionalEnableHuman(env *runEnv, enableRes *project.ActivateResult)
 	}
 
 	return nil
+}
+
+// emitOptionalEnableBudgetWarnings prints any token-budget delta warnings for
+// skills activated via new --enable or link --enable.
+func emitOptionalEnableBudgetWarnings(env *runEnv, enableRes project.ActivateResult) {
+	homeDir, homeErr := resolveHomeDir(env.global)
+	if homeErr != nil {
+		return
+	}
+
+	deltaRes, deltaErr := calcActivateBudgetDelta(homeDir, enableRes)
+	if deltaErr != nil {
+		return
+	}
+
+	if deltaRes.Delta.Exceeded {
+		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", budget.FormatDelta(deltaRes.Delta))
+	}
+
+	for _, w := range deltaRes.Warnings {
+		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
+	}
 }
 
 // handleAuthorMutationError maps authoring/linking/editing domain errors to

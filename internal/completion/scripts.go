@@ -26,15 +26,35 @@ const (
 var (
 	allShells = []string{ShellBash, ShellZsh, ShellFish, ShellPowerShell}
 
-	topCommands = []string{
-		"add", "backups", "budget", "completion", "config", "disable", "doctor",
-		"edit", "enable", "find", "help", "import", "init", "link", "lint",
-		"list", "new", "path", "profile", "projects", "remove", "restore",
-		"show", "status", "sync", "targets", "update", "version",
-	}
-
-	topAliases = []string{
-		"backup", "ls", "profiles", "project", "rm", "search", "st", "target", "up",
+	canonicalCommands = []CommandMeta{
+		{Name: "add"},
+		{Name: "backups", Aliases: []string{"backup"}},
+		{Name: "budget"},
+		{Name: "completion"},
+		{Name: "config"},
+		{Name: "disable"},
+		{Name: "doctor"},
+		{Name: "edit"},
+		{Name: "enable"},
+		{Name: "find"},
+		{Name: "help"},
+		{Name: "import"},
+		{Name: "init"},
+		{Name: "link"},
+		{Name: "lint"},
+		{Name: "list", Aliases: []string{"ls", "search"}},
+		{Name: "new"},
+		{Name: "path"},
+		{Name: "profile", Aliases: []string{"profiles"}},
+		{Name: "projects", Aliases: []string{"project"}},
+		{Name: "remove", Aliases: []string{"rm"}},
+		{Name: "restore"},
+		{Name: "show"},
+		{Name: "status", Aliases: []string{"st"}},
+		{Name: "sync"},
+		{Name: "targets", Aliases: []string{"target"}},
+		{Name: "update", Aliases: []string{"up"}},
+		{Name: "version"},
 	}
 
 	globalFlags = []string{
@@ -59,6 +79,47 @@ func (e *UnsupportedShellError) Error() string {
 	return fmt.Sprintf("unsupported shell %q (expected one of: %s)", e.Shell, strings.Join(allShells, ", "))
 }
 
+// CommandMeta describes a visible top-level CLI command and its aliases.
+type CommandMeta struct {
+	Name    string
+	Aliases []string
+}
+
+// CanonicalCommands returns a copy of the canonical visible top-level commands
+// and their aliases.
+func CanonicalCommands() []CommandMeta {
+	out := make([]CommandMeta, len(canonicalCommands))
+	for i, c := range canonicalCommands {
+		out[i] = CommandMeta{
+			Name:    c.Name,
+			Aliases: slices.Clone(c.Aliases),
+		}
+	}
+
+	return out
+}
+
+// CanonicalGlobalFlags returns a copy of the canonical global CLI flag tokens.
+func CanonicalGlobalFlags() []string {
+	return slices.Clone(globalFlags)
+}
+
+func canonicalCommandAndAliasLists() ([]string, []string) {
+	cmds := make([]string, 0, len(canonicalCommands))
+
+	var aliases []string
+
+	for _, c := range canonicalCommands {
+		cmds = append(cmds, c.Name)
+		aliases = append(aliases, c.Aliases...)
+	}
+
+	slices.Sort(cmds)
+	slices.Sort(aliases)
+
+	return cmds, aliases
+}
+
 // AllShells returns a copy of the supported shell names in canonical order.
 func AllShells() []string {
 	return slices.Clone(allShells)
@@ -81,6 +142,7 @@ func Script(shell string) (string, error) {
 }
 
 func renderScript(tmpl string, psArray bool) string {
+	topCommands, topAliases := canonicalCommandAndAliasLists()
 	allCmds := make([]string, 0, len(topCommands)+len(topAliases))
 	allCmds = append(allCmds, topCommands...)
 	allCmds = append(allCmds, topAliases...)

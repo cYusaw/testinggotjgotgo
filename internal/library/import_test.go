@@ -12,6 +12,7 @@ import (
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 const testSecondaryTarget = ".codex/skills"
@@ -51,7 +52,7 @@ func runGit(t *testing.T, dir string, args ...string) {
 func initTestProject(t *testing.T, homeDir, projDir string, targets []string) {
 	t.Helper()
 
-	lock, err := library.AcquireLibraryLock(t.Context(), homeDir, "test-init")
+	lock, err := storelock.Acquire(t.Context(), homeDir, "test-init")
 	if err != nil {
 		t.Fatalf("acquire lock: %v", err)
 	}

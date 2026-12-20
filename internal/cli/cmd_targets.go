@@ -207,7 +207,7 @@ func runTargetsMutation(
 	var lock *fsx.Lock
 
 	if !env.global.DryRun {
-		lock, err = acquireConfigLock(ctx, homeDir, cmdName)
+		lock, err = acquireLibraryLockRuntime(ctx, homeDir, cmdName)
 		if err != nil {
 			return err
 		}

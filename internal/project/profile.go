@@ -107,7 +107,7 @@ func PreflightProfileExists(homeDir, name string) error {
 		return &InvalidProfileNameError{Profile: name, Err: err}
 	}
 
-	cfg, err := schema.LoadConfig(filepath.Join(homeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
@@ -123,7 +123,7 @@ func PreflightCreateProfile(opts CreateProfileOptions) error {
 		return &InvalidProfileNameError{Profile: opts.Name, Err: err}
 	}
 
-	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, schema.ConfigFilename))
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
@@ -141,7 +141,7 @@ func PreflightCreateProfile(opts CreateProfileOptions) error {
 
 // ListProfiles returns all configured profiles sorted by name.
 func ListProfiles(homeDir string) ([]ProfileSummary, error) {
-	cfg, err := schema.LoadConfig(filepath.Join(homeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
@@ -166,7 +166,7 @@ func ShowProfile(homeDir, name string) (ProfileShowResult, error) {
 		return ProfileShowResult{}, &InvalidProfileNameError{Profile: name, Err: err}
 	}
 
-	cfg, err := schema.LoadConfig(filepath.Join(homeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return ProfileShowResult{}, fmt.Errorf("load config: %w", err)
 	}
@@ -211,7 +211,7 @@ func CreateProfile(opts CreateProfileOptions) (ProfileMutationResult, error) {
 		return ProfileMutationResult{}, &InvalidProfileNameError{Profile: opts.Name, Err: err}
 	}
 
-	cfgPath := filepath.Join(opts.HomeDir, "config.json")
+	cfgPath := filepath.Join(opts.HomeDir, schema.ConfigFilename)
 
 	cfg, err := schema.LoadConfig(cfgPath)
 	if err != nil {
@@ -271,7 +271,7 @@ func AddProfileSkills(opts ProfileSkillsOptions) (ProfileMutationResult, error) 
 		}
 	}
 
-	cfgPath := filepath.Join(opts.HomeDir, "config.json")
+	cfgPath := filepath.Join(opts.HomeDir, schema.ConfigFilename)
 
 	cfg, err := schema.LoadConfig(cfgPath)
 	if err != nil {
@@ -345,7 +345,7 @@ func RemoveProfileSkills(opts ProfileSkillsOptions) (ProfileMutationResult, erro
 		}
 	}
 
-	cfgPath := filepath.Join(opts.HomeDir, "config.json")
+	cfgPath := filepath.Join(opts.HomeDir, schema.ConfigFilename)
 
 	cfg, err := schema.LoadConfig(cfgPath)
 	if err != nil {
@@ -413,7 +413,7 @@ func DeleteProfile(opts DeleteProfileOptions) (ProfileMutationResult, error) {
 		return ProfileMutationResult{}, &InvalidProfileNameError{Profile: opts.Name, Err: err}
 	}
 
-	cfgPath := filepath.Join(opts.HomeDir, "config.json")
+	cfgPath := filepath.Join(opts.HomeDir, schema.ConfigFilename)
 
 	cfg, err := schema.LoadConfig(cfgPath)
 	if err != nil {

@@ -5,7 +5,6 @@
 package library
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -110,27 +109,6 @@ func (s *StageDir) Cleanup() error {
 	}
 
 	return errors.Join(errs...)
-}
-
-// AcquireLibraryLock acquires the global library advisory lock (<homeDir>/.lock)
-// with the default 5-second timeout and records cmd in .lock.meta.
-func AcquireLibraryLock(ctx context.Context, homeDir, cmd string) (*fsx.Lock, error) {
-	if homeDir == "" {
-		return nil, errors.New("library home directory must not be empty")
-	}
-
-	if err := os.MkdirAll(homeDir, libraryDirPerm); err != nil {
-		return nil, fmt.Errorf("create library home %q: %w", homeDir, err)
-	}
-
-	lockPath := LockPath(homeDir)
-
-	lock, err := fsx.AcquireLock(ctx, lockPath, cmd, fsx.DefaultLockTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("acquire library lock: %w", err)
-	}
-
-	return lock, nil
 }
 
 // StoreSnapshot captures pre-lock lockfile and filesystem state for a single

@@ -17,6 +17,7 @@ import (
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 // RestoreOptions configures a Restore operation.
@@ -96,7 +97,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 		return buildRestoreDiff(opts.HomeDir, selected, preSnap)
 	}
 
-	cfg, err := preflightRestore(opts.HomeDir)
+	cfg, err := preflightWithRegistry(opts.HomeDir)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -114,13 +115,25 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 	return executeRestore(ctx, opts, selected, preSnap, cfg)
 }
 
-// preflightRestore validates config.json and projects.json before dry-run
-// reporting or mutating the store so corrupt JSON or unsupported schemaVersion
-// fails fast.
-func preflightRestore(homeDir string) (*schema.Config, error) {
+// preflightLibraryConfig validates config.json before dry-run reporting or
+// mutating the store so library-only commands fail fast on corrupt config.json
+// without being blocked by an unreadable or newer-schema projects.json.
+func preflightLibraryConfig(homeDir string) (*schema.Config, error) {
 	cfg, err := schema.LoadConfig(ConfigFilePath(homeDir))
 	if err != nil {
 		return nil, fmt.Errorf("load config.json: %w", err)
+	}
+
+	return cfg, nil
+}
+
+// preflightWithRegistry validates both config.json and projects.json for
+// operations that strictly depend on project registry integrity (remove and
+// restore).
+func preflightWithRegistry(homeDir string) (*schema.Config, error) {
+	cfg, err := preflightLibraryConfig(homeDir)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := project.PreflightRegistry(homeDir); err != nil {
@@ -356,7 +369,7 @@ func executeRestore(
 		}
 	}
 
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "restore")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "restore")
 	if err != nil {
 		return RestoreResult{}, err
 	}

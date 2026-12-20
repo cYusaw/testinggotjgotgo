@@ -68,12 +68,12 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 		return InitResult{}, err
 	}
 
-	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, schema.ConfigFilename))
 	if err != nil {
 		return InitResult{}, fmt.Errorf("load config: %w", err)
 	}
 
-	lockFile, err := schema.LoadLockFile(filepath.Join(opts.HomeDir, "lock.json"))
+	lockFile, err := schema.LoadLockFile(filepath.Join(opts.HomeDir, schema.LockFilename))
 	if err != nil {
 		return InitResult{}, fmt.Errorf("load lockfile: %w", err)
 	}
@@ -410,7 +410,7 @@ func PreflightInitProfiles(homeDir string, profiles []string) error {
 		return nil
 	}
 
-	cfg, err := schema.LoadConfig(filepath.Join(homeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}

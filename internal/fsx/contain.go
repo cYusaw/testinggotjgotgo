@@ -731,3 +731,103 @@ func normalizeExecMode(mode fs.FileMode) fs.FileMode {
 
 	return skillFilePerm
 }
+
+const (
+	// TempMoveBackupPrefix is the prefix for reversible temporary backup
+	// directories created while moving local skills into the store.
+	TempMoveBackupPrefix = ".ars-move-bak-"
+
+	// TempAdoptBackupPrefix is the prefix for reversible temporary backup
+	// directories created while adopting unmanaged project skills.
+	TempAdoptBackupPrefix = ".ars-adopt-bak-"
+
+	skillManifestName = "SKILL.md"
+)
+
+// IsTempBackupDirName reports whether a directory entry name is a temporary
+// staging/backup directory created by ars move or adopt operations.
+func IsTempBackupDirName(name string) bool {
+	return strings.HasPrefix(name, TempMoveBackupPrefix) ||
+		strings.HasPrefix(name, TempAdoptBackupPrefix)
+}
+
+// SkillManifestMode controls symlink handling when checking for SKILL.md inside
+// a skill directory.
+type SkillManifestMode int
+
+const (
+	// SkillManifestFollowSymlink follows symlinks (via os.Stat) and requires a
+	// non-directory entry. Used when scanning project target directories where
+	// unmanaged or linked entries may point to a skill via symlink.
+	SkillManifestFollowSymlink SkillManifestMode = iota
+
+	// SkillManifestAllowSymlink inspects SKILL.md without following symlinks
+	// (via os.Lstat) and accepts either a regular file or a symlink so later
+	// tree validation can report symlinked manifests explicitly.
+	SkillManifestAllowSymlink
+
+	// SkillManifestRegularContained opens dir via os.OpenRoot, inspects
+	// SKILL.md via root.Lstat, and rejects symlinks or non-regular files.
+	SkillManifestRegularContained
+)
+
+// CheckSkillManifest checks whether dir contains SKILL.md according to mode.
+// For SkillManifestRegularContained, a non-regular or symlinked SKILL.md
+// returns (false, err).
+func CheckSkillManifest(dir string, mode SkillManifestMode) (bool, error) {
+	switch mode {
+	case SkillManifestFollowSymlink:
+		info, err := os.Stat(filepath.Join(dir, skillManifestName))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+
+			return false, err
+		}
+
+		return !info.IsDir(), nil
+
+	case SkillManifestAllowSymlink:
+		info, err := os.Lstat(filepath.Join(dir, skillManifestName))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+
+			return false, err
+		}
+
+		return info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0, nil
+
+	case SkillManifestRegularContained:
+		return checkSkillManifestContained(dir)
+
+	default:
+		return false, fmt.Errorf("unknown skill manifest mode %d", mode)
+	}
+}
+
+func checkSkillManifestContained(dir string) (bool, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return false, err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Lstat(skillManifestName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, errors.New("SKILL.md must be a regular file")
+	}
+
+	return true, nil
+}

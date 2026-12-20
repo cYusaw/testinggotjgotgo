@@ -19,6 +19,7 @@ import (
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/skill"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 const (
@@ -142,7 +143,7 @@ func New(ctx context.Context, opts NewOptions) (NewResult, error) {
 		return NewResult{}, &InvalidSkillNameError{Name: opts.Name, Err: err}
 	}
 
-	if _, err := preflightRestore(opts.HomeDir); err != nil {
+	if _, err := preflightLibraryConfig(opts.HomeDir); err != nil {
 		return NewResult{}, err
 	}
 
@@ -240,7 +241,7 @@ func executeNew(ctx context.Context, opts NewOptions, preSnap StoreSnapshot) (Ne
 		return NewResult{}, fmt.Errorf("hash staged skill %q: %w", opts.Name, err)
 	}
 
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "new")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "new")
 	if err != nil {
 		return NewResult{}, err
 	}
@@ -345,7 +346,7 @@ func Link(ctx context.Context, opts LinkOptions) (LinkResult, error) {
 		return LinkResult{}, err
 	}
 
-	cfg, err := preflightRestore(opts.HomeDir)
+	cfg, err := preflightLibraryConfig(opts.HomeDir)
 	if err != nil {
 		return LinkResult{}, err
 	}
@@ -542,7 +543,7 @@ func handleIdempotentLink(
 		return res, nil
 	}
 
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "link")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "link")
 	if err != nil {
 		return LinkResult{}, err
 	}
@@ -643,7 +644,7 @@ func executeLink(
 	preSnap StoreSnapshot,
 	cfg *schema.Config,
 ) (LinkResult, error) {
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "link")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "link")
 	if err != nil {
 		return LinkResult{}, err
 	}
@@ -1006,54 +1007,19 @@ func synthesizeUninstalledEnablePreview(
 	homeDir, projectRoot, skillName string,
 	kind schema.SkillKind,
 ) (project.ActivateResult, error) {
-	m, err := schema.LoadManifest(filepath.Join(projectRoot, schema.ManifestFilename))
-	if err != nil {
-		return project.ActivateResult{}, fmt.Errorf("load %s: %w", schema.ManifestFilename, err)
-	}
-
-	storeDir, err := schema.CanonicalStoreDir(homeDir)
+	actions, conflicts, err := project.PreviewSkillLinksForManifest(projectRoot, homeDir, skillName)
 	if err != nil {
 		return project.ActivateResult{}, err
 	}
 
-	preview := project.ActivateResult{
+	return project.ActivateResult{
 		EnabledSkills: []string{skillName},
 		PortabilityNotes: []project.PortabilityNote{
 			{Skill: skillName, Kind: kind},
 		},
-	}
-
-	destPath := filepath.Join(storeDir, skillName)
-	for _, target := range m.Targets {
-		linkPath := filepath.Join(projectRoot, filepath.FromSlash(target), skillName)
-
-		entryKind, _, classifyErr := fsx.ClassifyTargetEntry(linkPath, storeDir)
-		if classifyErr != nil {
-			return project.ActivateResult{}, fmt.Errorf("inspect target %s/%s: %w", target, skillName, classifyErr)
-		}
-
-		switch entryKind {
-		case fsx.EntryUnmanagedDir, fsx.EntryUnmanagedFile, fsx.EntryUnmanagedSymlink:
-			preview.Conflicts = append(preview.Conflicts, project.SymlinkConflict{
-				Target:    target,
-				Skill:     skillName,
-				LinkPath:  linkPath,
-				EntryKind: entryKind,
-				Hint:      "remove or move the unmanaged entry, or run 'ars import' to adopt it",
-			})
-		case fsx.EntryMissing, fsx.EntryManaged, fsx.EntryManagedWrongDest, fsx.EntryManagedDangling:
-			preview.Actions = append(preview.Actions, project.SymlinkAction{
-				Kind:     actionKindLink,
-				Target:   target,
-				Skill:    skillName,
-				LinkPath: linkPath,
-				DestPath: destPath,
-				Detail:   fmt.Sprintf("link %s/%s -> %s", target, skillName, destPath),
-			})
-		}
-	}
-
-	return preview, nil
+		Actions:   actions,
+		Conflicts: conflicts,
+	}, nil
 }
 
 // suggestOtherSkills returns fuzzy suggestions excluding exact self-matches

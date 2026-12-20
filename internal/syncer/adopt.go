@@ -21,6 +21,7 @@ import (
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 // OnConflictWithoutAdoptError is returned when --on-conflict is supplied to
@@ -681,7 +682,7 @@ func stashSingleAdoptedOriginal(u project.UnmanagedSkill) (stashedAdoptedOrigina
 		return stashedAdoptedOriginal{origPath: u.AbsPath, isLink: true, linkTarget: target}, nil
 	}
 
-	backupDir, err := os.MkdirTemp(filepath.Dir(u.AbsPath), ".ars-adopt-bak-*")
+	backupDir, err := os.MkdirTemp(filepath.Dir(u.AbsPath), fsx.TempAdoptBackupPrefix+"*")
 	if err != nil {
 		return stashedAdoptedOriginal{}, fmt.Errorf("create adopt backup dir for %q: %w", u.AbsPath, err)
 	}
@@ -743,7 +744,7 @@ func runLockedProjectInit(
 	if !opts.DryRun {
 		var err error
 
-		lock, err = library.AcquireLibraryLock(ctx, opts.HomeDir, "init")
+		lock, err = storelock.Acquire(ctx, opts.HomeDir, "init")
 		if err != nil {
 			return project.InitResult{}, err
 		}

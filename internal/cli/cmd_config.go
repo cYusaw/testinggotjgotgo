@@ -18,6 +18,7 @@ import (
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 const (
@@ -485,7 +486,7 @@ func mutateConfig(
 	if !env.global.DryRun {
 		var err error
 
-		lock, err = acquireConfigLock(ctx, homeDir, cmdName)
+		lock, err = acquireLibraryLockRuntime(ctx, homeDir, cmdName)
 		if err != nil {
 			return err
 		}
@@ -709,19 +710,10 @@ func formatConfigListValue(v any) string {
 	}
 }
 
-// acquireConfigLock ensures homeDir exists with 0700 permissions and acquires
-// the global library lock at <homeDir>/.lock.
-func acquireConfigLock(ctx context.Context, homeDir, cmdName string) (*fsx.Lock, error) {
-	if err := os.MkdirAll(homeDir, 0o700); err != nil {
-		return nil, &RuntimeError{
-			Message: fmt.Sprintf("create home directory %s: %v", homeDir, err),
-			Err:     err,
-		}
-	}
-
-	lockPath := schema.LibraryLockPath(homeDir)
-
-	lock, err := fsx.AcquireLock(ctx, lockPath, cmdName, fsx.DefaultLockTimeout)
+// acquireLibraryLockRuntime acquires the shared library lock and maps failures
+// to a CLI RuntimeError.
+func acquireLibraryLockRuntime(ctx context.Context, homeDir, cmdName string) (*fsx.Lock, error) {
+	lock, err := storelock.Acquire(ctx, homeDir, cmdName)
 	if err != nil {
 		return nil, &RuntimeError{
 			Message: err.Error(),

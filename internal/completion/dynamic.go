@@ -6,7 +6,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 
 	"github.com/not-lucky/ars/internal/naming"
@@ -27,10 +26,6 @@ const (
 	// TopicBackupSkills completes skill names that have saved backups.
 	TopicBackupSkills = "backup-skills"
 )
-
-// backupDirNameRE matches "<skill>-<YYYYMMDDTHHMMSSZ>[-<N>]" directory names
-// under <homeDir>/backups/skills/.
-var backupDirNameRE = regexp.MustCompile(`^([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z(?:-\d+)?)$`)
 
 // CompleteTopic returns sorted, strictly validated completion candidates for
 // topic without mutating disk or invoking external commands. Missing/corrupt
@@ -187,7 +182,7 @@ func completeBackupSkills(homeDir string) []string {
 // parseBackupSkillName extracts and validates the skill name from a backup
 // directory entry of the form "<skill>-<YYYYMMDDTHHMMSSZ>[-<N>]".
 func parseBackupSkillName(dirName string) (string, bool) {
-	matches := backupDirNameRE.FindStringSubmatch(dirName)
+	matches := naming.BackupDirNameRE.FindStringSubmatch(dirName)
 	if matches == nil {
 		return "", false
 	}

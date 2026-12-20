@@ -19,6 +19,7 @@ import (
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 const (
@@ -163,7 +164,7 @@ func preflightRemove(
 		return nil, nil, nil, nil, err
 	}
 
-	cfg, err := preflightRestore(opts.HomeDir)
+	cfg, err := preflightWithRegistry(opts.HomeDir)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -382,7 +383,7 @@ func executeRemovals(
 	toRemove []plannedRemoveItem,
 	res *RemoveResult,
 ) error {
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "remove")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "remove")
 	if err != nil {
 		return err
 	}

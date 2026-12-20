@@ -13,6 +13,7 @@ import (
 	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 const (
@@ -229,9 +230,9 @@ func seedAuthoredSkillInProject(t *testing.T, homeDir, skillName string, now tim
 		t.Fatalf("project.Init() error = %v", err)
 	}
 
-	lock, err := library.AcquireLibraryLock(t.Context(), homeDir, "test-enable")
+	lock, err := storelock.Acquire(t.Context(), homeDir, "test-enable")
 	if err != nil {
-		t.Fatalf("AcquireLibraryLock() error = %v", err)
+		t.Fatalf("storelock.Acquire() error = %v", err)
 	}
 
 	defer func() {
@@ -752,5 +753,49 @@ func TestAuthorErrorStringsAndUnwrap(t *testing.T) {
 	concErr := &library.ConcurrentEditError{Skill: "foo", Detail: "changed"}
 	if !strings.Contains(concErr.Error(), "changed") {
 		t.Fatalf("ConcurrentEditError.Error() = %q", concErr.Error())
+	}
+}
+
+func TestNew_SucceedsWithCorruptOrNewerProjectsJSON(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{name: "corrupt json", content: "{not-json"},
+		{name: "newer schemaVersion", content: `{"schemaVersion":99,"projects":{}}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			homeDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(homeDir, schema.ProjectsFilename), []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write projects.json: %v", err)
+			}
+
+			res, err := library.New(t.Context(), library.NewOptions{
+				HomeDir: homeDir,
+				Name:    "resilient-skill",
+			})
+			if err != nil {
+				t.Fatalf("New should not be blocked by %s projects.json: %v", tc.name, err)
+			}
+
+			if res.Skill != "resilient-skill" {
+				t.Fatalf("Skill = %q, want resilient-skill", res.Skill)
+			}
+
+			// Verify Remove remains fail-closed on unreadable projects.json.
+			if _, rmErr := library.Remove(t.Context(), library.RemoveOptions{
+				HomeDir: homeDir,
+				Skills:  []string{"resilient-skill"},
+				Force:   true,
+			}); rmErr == nil {
+				t.Fatalf("Remove should fail closed with %s projects.json", tc.name)
+			}
+		})
 	}
 }

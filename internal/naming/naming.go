@@ -21,9 +21,9 @@ const (
 	// MaxIdentifierLength is the maximum byte length of a skill or profile name.
 	MaxIdentifierLength = 64
 
-	// backupTimeLayout is the compact UTC ISO-8601 timestamp format used in
+	// BackupTimeLayout is the compact UTC ISO-8601 timestamp format used in
 	// backup file and directory names (YYYYMMDDTHHMMSSZ).
-	backupTimeLayout = "20060102T150405Z"
+	BackupTimeLayout = "20060102T150405Z"
 )
 
 var (
@@ -46,6 +46,12 @@ var (
 	// backupDirSuffixRE extracts a trailing -<timestamp>[-<suffix>] from a
 	// prefixed backup directory name (e.g. my-skill-20260412T153000Z-2).
 	backupDirSuffixRE = regexp.MustCompile(`-(\d{8}T\d{6}Z(?:-\d+)?)$`)
+
+	// BackupDirNameRE matches a canonical "<skill>-<timestamp>" backup directory name.
+	BackupDirNameRE = regexp.MustCompile(`^([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z(?:-\d+)?)$`)
+
+	// BackupSelectorRE matches a backup timestamp selector with an optional numeric suffix.
+	BackupSelectorRE = regexp.MustCompile(`^[0-9TZ]+(?:-[0-9]+)?$`)
 )
 
 // ValidateSkillName checks that name is a valid lowercase kebab-case skill
@@ -247,7 +253,7 @@ func ParseBackupTimestamp(ts string) (time.Time, int, error) {
 		return time.Time{}, 0, fmt.Errorf("invalid backup timestamp %q", ts)
 	}
 
-	parsed, err := time.Parse(backupTimeLayout, matches[1])
+	parsed, err := time.Parse(BackupTimeLayout, matches[1])
 	if err != nil {
 		return time.Time{}, 0, fmt.Errorf("invalid backup timestamp %q: %w", ts, err)
 	}

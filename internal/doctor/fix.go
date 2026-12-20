@@ -14,6 +14,7 @@ import (
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 // tempLinkRandomBytes is the entropy length (16 hex chars) for atomic symlink
@@ -57,7 +58,7 @@ func applyOrPreviewFixes(ctx context.Context, st *runState, dryRun bool) ([]stri
 		return previewFixLogs(st.findings), nil, nil
 	}
 
-	lk, err := acquireDoctorLock(ctx, st.homeDir)
+	lk, err := storelock.Acquire(ctx, st.homeDir, doctorFixCmdName)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -95,23 +96,6 @@ func previewFixLogs(findings []trackedFinding) []string {
 	}
 
 	return logs
-}
-
-// acquireDoctorLock ensures homeDir exists and acquires the library advisory
-// lock with the standard timeout.
-func acquireDoctorLock(ctx context.Context, homeDir string) (*fsx.Lock, error) {
-	if err := os.MkdirAll(homeDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create library home %s: %w", homeDir, err)
-	}
-
-	lockPath := filepath.Join(homeDir, libraryLockFile)
-
-	lk, err := fsx.AcquireLock(ctx, lockPath, doctorFixCmdName, fsx.DefaultLockTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("acquire library lock: %w", err)
-	}
-
-	return lk, nil
 }
 
 // applyFixesLocked executes all pending fixes while holding ~/.ars/.lock.

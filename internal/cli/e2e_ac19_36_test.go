@@ -564,8 +564,8 @@ func testAC29SignalAndLockDrift(t *testing.T) {
 		t.Fatalf("library.Update returned unexpected error: %v", err)
 	}
 
-	if res.ExitCode != ExitFindings {
-		t.Fatalf("lock drift ExitCode = %d, want %d", res.ExitCode, ExitFindings)
+	if res.Outcome != library.UpdateOutcomeFindings {
+		t.Fatalf("lock drift Outcome = %q, want %q", res.Outcome, library.UpdateOutcomeFindings)
 	}
 
 	storeMD := readE2EFile(t, filepath.Join(library.SkillStorePath(env.arsHome, "ac29-skill"), testUpdateSkillMD))

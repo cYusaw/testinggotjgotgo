@@ -22,6 +22,7 @@ import (
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/skill"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 const errReasonPathEscape = "path escapes skill directory"
@@ -230,7 +231,7 @@ func Edit(ctx context.Context, opts EditOptions) (EditResult, error) {
 		}
 	}
 
-	cfg, err := preflightRestore(opts.HomeDir)
+	cfg, err := preflightLibraryConfig(opts.HomeDir)
 	if err != nil {
 		return EditResult{}, err
 	}
@@ -383,7 +384,7 @@ func finalizeEdit(
 	targetPath, editorRaw string,
 	editorArgs []string,
 ) (EditResult, error) {
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "edit")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "edit")
 	if err != nil {
 		return EditResult{}, err
 	}

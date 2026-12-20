@@ -26,6 +26,7 @@ import (
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/skill"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 // ProjectSyncStatus represents the per-project outcome in SyncResult.
@@ -866,7 +867,7 @@ func commitSync(
 	if !opts.DryRun {
 		var err error
 
-		lock, err = library.AcquireLibraryLock(ctx, opts.HomeDir, "sync")
+		lock, err = storelock.Acquire(ctx, opts.HomeDir, "sync")
 		if err != nil {
 			return SyncResult{}, err
 		}

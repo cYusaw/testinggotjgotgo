@@ -286,7 +286,7 @@ func loadTargetsMutationState(opts TargetsOptions) ([]string, *schema.Manifest, 
 		return nil, nil, nil, fmt.Errorf("load manifest: %w", err)
 	}
 
-	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, schema.ConfigFilename))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("load config: %w", err)
 	}

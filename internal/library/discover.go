@@ -189,28 +189,18 @@ func SelectDiscoveredSkills(
 // isDiscoverySkippedDir reports whether a directory name should be skipped
 // during multi-skill discovery.
 func isDiscoverySkippedDir(name string) bool {
-	return name == ".git" || name == "node_modules" || name == ".venv" ||
-		strings.HasPrefix(name, ".ars-move-bak-") ||
-		strings.HasPrefix(name, ".ars-adopt-bak-")
+	return name == ".git" || name == "node_modules" || name == ".venv" || fsx.IsTempBackupDirName(name)
 }
 
 // dirHasSkillMD reports whether dir directly contains a SKILL.md regular file
 // or symlink (symlinks are later validated by fsx.ValidateSkillTree).
 func dirHasSkillMD(dir string) (bool, error) {
-	info, err := os.Lstat(filepath.Join(dir, skillMDFilename))
+	exists, err := fsx.CheckSkillManifest(dir, fsx.SkillManifestAllowSymlink)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-
 		return false, fmt.Errorf("stat %s in %q: %w", skillMDFilename, dir, err)
 	}
 
-	if info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-		return true, nil
-	}
-
-	return false, nil
+	return exists, nil
 }
 
 // buildDiscoveredSkill collects metadata, stats, hash, and collision status

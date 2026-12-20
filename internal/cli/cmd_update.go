@@ -295,10 +295,12 @@ func writeUpdateOutput(env *runEnv, homeDir string, res library.UpdateResult) er
 		_, _ = fmt.Fprintf(env.stderr, "ars: %s\n", e)
 	}
 
-	switch res.ExitCode {
-	case ExitRuntime:
+	switch res.Outcome {
+	case library.UpdateOutcomeRuntime:
 		return &reportedExitError{code: ExitRuntime}
-	case ExitFindings:
+	case library.UpdateOutcomeUsage:
+		return &reportedExitError{code: ExitUsage}
+	case library.UpdateOutcomeFindings:
 		return &FindingsError{}
 	default:
 		return nil
@@ -308,7 +310,7 @@ func writeUpdateOutput(env *runEnv, homeDir string, res library.UpdateResult) er
 // writeUpdateJSON writes an ErrorEnvelope on exit 1 or a MutatingEnvelope on
 // exit 0 / 3 to stdout.
 func writeUpdateJSON(env *runEnv, res library.UpdateResult) error {
-	if res.ExitCode == ExitRuntime {
+	if res.Outcome == library.UpdateOutcomeRuntime {
 		msg := strings.Join(res.Errors, "; ")
 		if msg == "" {
 			msg = "update failed"
@@ -337,7 +339,7 @@ func writeUpdateJSON(env *runEnv, res library.UpdateResult) error {
 		return &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	if res.ExitCode == ExitFindings {
+	if res.Outcome == library.UpdateOutcomeFindings {
 		return &FindingsError{}
 	}
 

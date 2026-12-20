@@ -15,6 +15,7 @@ import (
 	"github.com/not-lucky/ars/internal/gitx"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 func TestAdd_LocalSingleAndNormalization(t *testing.T) {
@@ -598,7 +599,7 @@ func initTestProjectWithSkill(t *testing.T, homeDir, skillName string) string {
 
 	projRoot := initEmptyTestProject(t, homeDir)
 
-	lock, err := AcquireLibraryLock(t.Context(), homeDir, "test-enable")
+	lock, err := storelock.Acquire(t.Context(), homeDir, "test-enable")
 	if err != nil {
 		t.Fatalf("AcquireLibraryLock: %v", err)
 	}

@@ -13,25 +13,18 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 const (
 	// DefaultBackupRetention is the default number of backups retained per skill.
 	DefaultBackupRetention = 5
-
-	backupTimeLayout = "20060102T150405Z"
-)
-
-var (
-	backupDirNameRE  = regexp.MustCompile(`^([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{8}T\d{6}Z(?:-\d+)?)$`)
-	backupSelectorRE = regexp.MustCompile(`^[0-9TZ]+(?:-[0-9]+)?$`)
 )
 
 // BackupRecord describes a single saved skill backup under
@@ -73,7 +66,7 @@ type PruneResult struct {
 // ParseBackupDirName splits a skill backup directory name of the form
 // "<skill>-<YYYYMMDDTHHMMSSZ>[-<N>]" into validated skill name and timestamp.
 func ParseBackupDirName(dirName string) (string, string, bool) {
-	matches := backupDirNameRE.FindStringSubmatch(dirName)
+	matches := naming.BackupDirNameRE.FindStringSubmatch(dirName)
 	if matches == nil {
 		return "", "", false
 	}
@@ -114,7 +107,7 @@ func AllocateBackupDir(homeDir, skill string, now time.Time) (string, string, er
 		now = time.Now().UTC()
 	}
 
-	baseTS := now.UTC().Format(backupTimeLayout)
+	baseTS := now.UTC().Format(naming.BackupTimeLayout)
 
 	for attempt := 1; ; attempt++ {
 		ts := baseTS
@@ -336,7 +329,7 @@ func PruneBackups(ctx context.Context, opts PruneOptions) (PruneResult, error) {
 		return planPruneBackups(opts.HomeDir, opts.Skill, keep)
 	}
 
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "backups prune")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "backups prune")
 	if err != nil {
 		return PruneResult{}, err
 	}
@@ -532,7 +525,7 @@ func validateBackupSelector(skill, selector string) error {
 		}
 	}
 
-	if !backupSelectorRE.MatchString(selector) {
+	if !naming.BackupSelectorRE.MatchString(selector) {
 		return &InvalidBackupSelectorError{
 			Skill:    skill,
 			Selector: selector,

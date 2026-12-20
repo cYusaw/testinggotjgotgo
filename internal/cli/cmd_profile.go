@@ -784,7 +784,7 @@ func executeProfileMutationLocked(
 	if !env.global.DryRun {
 		var err error
 
-		lock, err = acquireConfigLock(ctx, execReq.homeDir, execReq.cmdName)
+		lock, err = acquireLibraryLockRuntime(ctx, execReq.homeDir, execReq.cmdName)
 		if err != nil {
 			return project.ProfileMutationResult{}, err
 		}

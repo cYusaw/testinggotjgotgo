@@ -175,11 +175,11 @@ func mustUpdate(t *testing.T, opts UpdateOptions) UpdateResult {
 	return res
 }
 
-func assertSingleItemStatus(t *testing.T, res UpdateResult, wantExit int, wantStatus UpdateStatus) UpdatedSkillItem {
+func assertSingleItemStatus(t *testing.T, res UpdateResult, wantOutcome UpdateOutcome, wantStatus UpdateStatus) UpdatedSkillItem {
 	t.Helper()
 
-	if res.ExitCode != wantExit || len(res.Items) != 1 || res.Items[0].Status != wantStatus {
-		t.Fatalf("got exit=%d items=%+v, want exit=%d status=%s", res.ExitCode, res.Items, wantExit, wantStatus)
+	if res.Outcome != wantOutcome || len(res.Items) != 1 || res.Items[0].Status != wantStatus {
+		t.Fatalf("got outcome=%q items=%+v, want outcome=%q status=%s", res.Outcome, res.Items, wantOutcome, wantStatus)
 	}
 
 	return res.Items[0]
@@ -221,7 +221,7 @@ func TestUpdate_CleanGitUpdateBackupAndProjects(t *testing.T) {
 		Now:       func() time.Time { return now },
 		FetchFunc: fetchFn,
 	})
-	item := assertSingleItemStatus(t, res, 0, UpdateStatusUpdated)
+	item := assertSingleItemStatus(t, res, UpdateOutcomeOK, UpdateStatusUpdated)
 
 	if item.NewCommit != c2 || item.BackupTimestamp == "" {
 		t.Fatalf("unexpected updated item: %+v", item)
@@ -234,7 +234,7 @@ func TestUpdate_CleanGitUpdateBackupAndProjects(t *testing.T) {
 	assertBackupReason(t, homeDir, "alpha", schema.ReasonUpdate)
 
 	res2 := mustUpdate(t, UpdateOptions{HomeDir: homeDir, FetchFunc: fetchFn})
-	assertSingleItemStatus(t, res2, 0, UpdateStatusUpToDate)
+	assertSingleItemStatus(t, res2, UpdateOutcomeOK, UpdateStatusUpToDate)
 }
 
 func TestUpdate_LocalEditGuardAndForceBackup(t *testing.T) {
@@ -262,14 +262,14 @@ func TestUpdate_LocalEditGuardAndForceBackup(t *testing.T) {
 	fetchFn := mapRepoFetch(map[string]string{fakeURL: repo.bareDir}, nil)
 
 	res := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"edited"}, FetchFunc: fetchFn})
-	item := assertSingleItemStatus(t, res, 3, UpdateStatusSkippedEdited)
+	item := assertSingleItemStatus(t, res, UpdateOutcomeFindings, UpdateStatusSkippedEdited)
 
 	if !strings.Contains(item.Hint, "--diff") || !strings.Contains(item.Hint, "--force") {
 		t.Fatalf("missing --diff/--force hints in %q", item.Hint)
 	}
 
 	resForce := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"edited"}, Force: true, FetchFunc: fetchFn})
-	assertSingleItemStatus(t, resForce, 0, UpdateStatusUpdated)
+	assertSingleItemStatus(t, resForce, UpdateOutcomeOK, UpdateStatusUpdated)
 	assertBackupReason(t, homeDir, "edited", schema.ReasonUpdateForce)
 }
 
@@ -301,7 +301,7 @@ func TestUpdate_PinnedSkipDiffRefAndUnpin(t *testing.T) {
 
 	// 1. Bare update skips pinned skill with exit 0.
 	resSkip := mustUpdate(t, UpdateOptions{HomeDir: homeDir, FetchFunc: fetchFn})
-	assertSingleItemStatus(t, resSkip, 0, UpdateStatusPinned)
+	assertSingleItemStatus(t, resSkip, UpdateOutcomeOK, UpdateStatusPinned)
 
 	// 2. --diff --ref v1.1.0 prints unified diff without modifying store or lock.json.
 	resDiff := mustUpdate(t, UpdateOptions{
@@ -311,7 +311,7 @@ func TestUpdate_PinnedSkipDiffRefAndUnpin(t *testing.T) {
 		Diff:      true,
 		FetchFunc: fetchFn,
 	})
-	diffItem := assertSingleItemStatus(t, resDiff, 0, UpdateStatusUpdated)
+	diffItem := assertSingleItemStatus(t, resDiff, UpdateOutcomeOK, UpdateStatusUpdated)
 
 	if !resDiff.DryRun || !strings.Contains(diffItem.Diff, "+# v1.1.0") {
 		t.Fatalf("expected read-only diff with v1.1.0, got dryRun=%v diff=%q", resDiff.DryRun, diffItem.Diff)
@@ -326,7 +326,7 @@ func TestUpdate_PinnedSkipDiffRefAndUnpin(t *testing.T) {
 		Unpin:     true,
 		FetchFunc: fetchFn,
 	})
-	assertSingleItemStatus(t, resUnpin, 0, UpdateStatusUpdated)
+	assertSingleItemStatus(t, resUnpin, UpdateOutcomeOK, UpdateStatusUpdated)
 	assertLockEntryRefPinned(t, homeDir, "pinned-skill", "main", false, cMain)
 }
 
@@ -385,8 +385,8 @@ func TestUpdate_MonorepoSingleFetchAndMixedRepoReject(t *testing.T) {
 		FetchFunc: mapRepoFetch(map[string]string{monoURL: mono.bareDir}, &fetchCalls),
 	})
 
-	if res.ExitCode != 0 || len(res.Items) != 3 {
-		t.Fatalf("unexpected result: exit=%d items=%+v", res.ExitCode, res.Items)
+	if res.Outcome != UpdateOutcomeOK || len(res.Items) != 3 {
+		t.Fatalf("unexpected result: outcome=%q items=%+v", res.Outcome, res.Items)
 	}
 
 	if got := fetchCalls.Load(); got != 1 {
@@ -416,7 +416,7 @@ func TestUpdate_LocalSourcePathRefreshGuardAndBareSkip(t *testing.T) {
 
 	// Bare update skips local skill with hint and exit 0.
 	resBare := mustUpdate(t, UpdateOptions{HomeDir: homeDir})
-	bareItem := assertSingleItemStatus(t, resBare, 0, UpdateStatusSkippedNonGit)
+	bareItem := assertSingleItemStatus(t, resBare, UpdateOutcomeOK, UpdateStatusSkippedNonGit)
 
 	if !strings.Contains(bareItem.Hint, "ars update local-skill") {
 		t.Fatalf("expected local refresh hint, got %q", bareItem.Hint)
@@ -426,7 +426,7 @@ func TestUpdate_LocalSourcePathRefreshGuardAndBareSkip(t *testing.T) {
 	writeTestSkill(t, srcDir, "local-skill", "Local v2.")
 
 	resClean := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"local-skill"}})
-	cleanItem := assertSingleItemStatus(t, resClean, 0, UpdateStatusUpdated)
+	cleanItem := assertSingleItemStatus(t, resClean, UpdateOutcomeOK, UpdateStatusUpdated)
 
 	if cleanItem.BackupTimestamp == "" {
 		t.Fatalf("expected backup timestamp on local refresh")
@@ -441,7 +441,7 @@ func TestUpdate_LocalSourcePathRefreshGuardAndBareSkip(t *testing.T) {
 	writeTestSkill(t, srcDir, "local-skill", "Local v3.")
 
 	resEdited := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"local-skill"}})
-	assertSingleItemStatus(t, resEdited, 3, UpdateStatusSkippedEdited)
+	assertSingleItemStatus(t, resEdited, UpdateOutcomeFindings, UpdateStatusSkippedEdited)
 
 	// Missing sourceDir yields exit 3 skip.
 	if err := os.RemoveAll(srcDir); err != nil {
@@ -449,7 +449,7 @@ func TestUpdate_LocalSourcePathRefreshGuardAndBareSkip(t *testing.T) {
 	}
 
 	resMissing := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"local-skill"}, Force: true})
-	assertSingleItemStatus(t, resMissing, 3, UpdateStatusSkippedError)
+	assertSingleItemStatus(t, resMissing, UpdateOutcomeFindings, UpdateStatusSkippedError)
 }
 
 func TestUpdate_BatchExecChangeGate(t *testing.T) {
@@ -505,24 +505,24 @@ func TestUpdate_BatchExecChangeGate(t *testing.T) {
 		},
 	})
 
-	assertBatchStatuses(t, resDecline, 3, map[string]UpdateStatus{
+	assertBatchStatuses(t, resDecline, UpdateOutcomeFindings, map[string]UpdateStatus{
 		"doc-skill":  UpdateStatusUpdated,
 		"exec-skill": UpdateStatusSkippedExec,
 	})
 
 	// 3. --yes approves exec-skill and succeeds with exit 0.
 	resYes := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Yes: true, FetchFunc: fetchFn})
-	assertBatchStatuses(t, resYes, 0, map[string]UpdateStatus{
+	assertBatchStatuses(t, resYes, UpdateOutcomeOK, map[string]UpdateStatus{
 		"doc-skill":  UpdateStatusUpToDate,
 		"exec-skill": UpdateStatusUpdated,
 	})
 }
 
-func assertBatchStatuses(t *testing.T, res UpdateResult, wantExit int, want map[string]UpdateStatus) {
+func assertBatchStatuses(t *testing.T, res UpdateResult, wantOutcome UpdateOutcome, want map[string]UpdateStatus) {
 	t.Helper()
 
-	if res.ExitCode != wantExit {
-		t.Fatalf("exit = %d, want %d", res.ExitCode, wantExit)
+	if res.Outcome != wantOutcome {
+		t.Fatalf("outcome = %q, want %q", res.Outcome, wantOutcome)
 	}
 
 	got := make(map[string]UpdateStatus, len(res.Items))
@@ -566,7 +566,7 @@ func TestUpdate_ConcurrentLockDrift(t *testing.T) {
 			)
 		},
 	})
-	assertSingleItemStatus(t, res, 3, UpdateStatusSkippedDrift)
+	assertSingleItemStatus(t, res, UpdateOutcomeFindings, UpdateStatusSkippedDrift)
 }
 
 func TestUpdate_ValidationErrors(t *testing.T) {
@@ -669,7 +669,7 @@ func TestUpdate_LocalSourcePathEdgeCases(t *testing.T) {
 		setLocalSourcePathForTest(t, homeDir, "local-edge", tc.sourcePath)
 
 		res := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"local-edge"}})
-		assertSingleItemStatus(t, res, 3, UpdateStatusSkippedError)
+		assertSingleItemStatus(t, res, UpdateOutcomeFindings, UpdateStatusSkippedError)
 	}
 }
 
@@ -711,7 +711,7 @@ func TestUpdate_ContainmentRejectsEscapingSymlink(t *testing.T) {
 	}
 
 	res := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"escape-skill"}})
-	assertSingleItemStatus(t, res, 3, UpdateStatusSkippedError)
+	assertSingleItemStatus(t, res, UpdateOutcomeFindings, UpdateStatusSkippedError)
 }
 
 func TestUpdate_DiffOnLocallyEditedAndZeroWrites(t *testing.T) {
@@ -736,7 +736,7 @@ func TestUpdate_DiffOnLocallyEditedAndZeroWrites(t *testing.T) {
 	writeTestSkill(t, srcDir, "diff-edited", "v2.")
 
 	resDiff := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"diff-edited"}, Diff: true})
-	item := assertSingleItemStatus(t, resDiff, 0, UpdateStatusUpdated)
+	item := assertSingleItemStatus(t, resDiff, UpdateOutcomeOK, UpdateStatusUpdated)
 
 	if !strings.Contains(item.Diff, "v2.") || !strings.Contains(item.Hint, "--force") {
 		t.Fatalf("expected diff and --force hint, got diff=%q hint=%q", item.Diff, item.Hint)
@@ -784,8 +784,8 @@ func TestUpdate_ExitPrecedenceFetchErrorOverExecGateAndLockJSONDrift(t *testing.
 
 	// Non-TTY batch with fetch error (exit 1) + exec gate (exit 2) must exit 1 with zero store mutations.
 	res := mustUpdate(t, UpdateOptions{HomeDir: homeDir, FetchFunc: fetchFn})
-	if res.ExitCode != 1 {
-		t.Fatalf("exit = %d, want 1 (precedence 1 > 2)", res.ExitCode)
+	if res.Outcome != UpdateOutcomeRuntime {
+		t.Fatalf("exit = %q, want 1 (precedence 1 > 2)", res.Outcome)
 	}
 
 	assertLockEntryRefPinned(t, homeDir, "exec-a", "main", false, c1)
@@ -809,7 +809,7 @@ func TestUpdate_ExitPrecedenceFetchErrorOverExecGateAndLockJSONDrift(t *testing.
 			return schema.SaveLockFile(LockFilePath(homeDir), lf)
 		},
 	})
-	assertSingleItemStatus(t, resDrift, 3, UpdateStatusSkippedDrift)
+	assertSingleItemStatus(t, resDrift, UpdateOutcomeFindings, UpdateStatusSkippedDrift)
 }
 
 func TestUpdate_RejectsGitRevSpecMetacharacters(t *testing.T) {
@@ -836,7 +836,7 @@ func TestUpdate_LocalRelativeSourcePathAndEmptyHash(t *testing.T) {
 	}
 
 	setLocalSourcePathForTest(t, homeDir, "rel-skill", "relative/path")
-	assertSingleItemStatus(t, mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"rel-skill"}}), 3, UpdateStatusSkippedError)
+	assertSingleItemStatus(t, mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"rel-skill"}}), UpdateOutcomeFindings, UpdateStatusSkippedError)
 
 	// Restore valid absolute sourcePath, then clear contentHash to verify local-edit guard triggers.
 	setLocalSourcePathForTest(t, homeDir, "rel-skill", srcDir)
@@ -855,7 +855,7 @@ func TestUpdate_LocalRelativeSourcePathAndEmptyHash(t *testing.T) {
 	}
 
 	writeTestSkill(t, srcDir, "rel-skill", "v2.")
-	assertSingleItemStatus(t, mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"rel-skill"}}), 3, UpdateStatusSkippedEdited)
+	assertSingleItemStatus(t, mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"rel-skill"}}), UpdateOutcomeFindings, UpdateStatusSkippedEdited)
 }
 
 func TestUpdate_DiffOnMatchingLocalEditAndMixedURLDedupe(t *testing.T) {
@@ -883,7 +883,7 @@ func TestUpdate_DiffOnMatchingLocalEditAndMixedURLDedupe(t *testing.T) {
 	}
 
 	resDiff := mustUpdate(t, UpdateOptions{HomeDir: homeDir, Skills: []string{"same-edit"}, Diff: true})
-	assertSingleItemStatus(t, resDiff, 0, UpdateStatusUpToDate)
+	assertSingleItemStatus(t, resDiff, UpdateOutcomeOK, UpdateStatusUpToDate)
 
 	if len(resDiff.Warnings) == 0 || !strings.Contains(resDiff.Warnings[0], "--force") {
 		t.Fatalf("expected --force warning on matching local-edit diff, got %+v", resDiff.Warnings)
@@ -914,8 +914,8 @@ func TestUpdate_DiffOnMatchingLocalEditAndMixedURLDedupe(t *testing.T) {
 			return gitx.Fetch(ctx, mono.bareDir, ref, destDir)
 		},
 	})
-	if resMono.ExitCode != 0 || calls.Load() != 1 {
-		t.Fatalf("expected exit=0 and 1 deduplicated fetch, got exit=%d calls=%d", resMono.ExitCode, calls.Load())
+	if resMono.Outcome != UpdateOutcomeOK || calls.Load() != 1 {
+		t.Fatalf("expected exit=0 and 1 deduplicated fetch, got outcome=%q calls=%q", resMono.Outcome, calls.Load())
 	}
 }
 
@@ -975,8 +975,8 @@ func TestUpdate_MidBatchSwapErrorPreservesOtherSkills(t *testing.T) {
 		t.Fatalf("Update returned top-level error instead of per-item failure: %v", err)
 	}
 
-	if res.ExitCode != exitCodeRuntime {
-		t.Fatalf("ExitCode = %d, want %d", res.ExitCode, exitCodeRuntime)
+	if res.Outcome != UpdateOutcomeRuntime {
+		t.Fatalf("Outcome = %q, want %q", res.Outcome, UpdateOutcomeRuntime)
 	}
 
 	if len(res.Items) != 3 {

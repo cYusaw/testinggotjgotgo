@@ -23,6 +23,7 @@ import (
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 // ConflictMode controls how import handles a store name collision with
@@ -1319,7 +1320,7 @@ func executeImportLocked(
 	res ImportResult,
 	now time.Time,
 ) (ImportResult, []string, error) {
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "import")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "import")
 	if err != nil {
 		return ImportResult{}, nil, err
 	}
@@ -1612,53 +1613,26 @@ func applyImportMoveUpdates(
 		}
 	}()
 
-	addSkillsToManifest(manifest, cfg, importedNames)
-
-	resolved := project.ResolveActive(manifest, cfg)
-	if err := project.SyncManifestSources(manifest, resolved.Active, lf); err != nil {
-		return err
-	}
-
-	if err := schema.SaveManifest(moveCtx.manifestPath, opts.HomeDir, manifest); err != nil {
-		return fmt.Errorf("save manifest: %w", err)
-	}
-
-	linkRes, err := project.LinkSkillsToTargets(
-		moveCtx.projectRoot,
-		opts.HomeDir,
-		manifest.Targets,
-		resolved.Active,
-		false,
-	)
-	if err != nil {
-		return err
-	}
-
-	res.SymlinkActions = append(res.SymlinkActions, linkRes.Actions...)
-	res.Conflicts = append(res.Conflicts, linkRes.Conflicts...)
-	res.Enabled = true
-
-	effectiveMode, _ := project.ResolveIgnoreMode(manifest, cfg)
-
-	hygieneRes, err := project.RefreshGitHygiene(
+	projRes, err := project.ActivateImportedSkills(
 		ctx,
 		moveCtx.projectRoot,
-		manifest.Targets,
-		resolved.Active,
-		effectiveMode,
-		false,
+		moveCtx.manifestPath,
+		opts.HomeDir,
+		manifest,
+		cfg,
+		lf,
+		importedNames,
+		now,
 	)
 	if err != nil {
 		return err
 	}
 
-	res.SymlinkActions = append(res.SymlinkActions, hygieneRes.Actions...)
-	res.WorktreeWarning = hygieneRes.WorktreeWarning
-	res.ExcludeSkippedNoGit = hygieneRes.ExcludeSkippedNoGit
-
-	if err := project.RegisterProject(opts.HomeDir, moveCtx.projectRoot, now); err != nil {
-		return err
-	}
+	res.SymlinkActions = append(res.SymlinkActions, projRes.SymlinkActions...)
+	res.Conflicts = append(res.Conflicts, projRes.Conflicts...)
+	res.Enabled = true
+	res.WorktreeWarning = projRes.WorktreeWarning
+	res.ExcludeSkippedNoGit = projRes.ExcludeSkippedNoGit
 
 	committed = true
 
@@ -1773,7 +1747,7 @@ func stashSingleOriginal(absDir string, isLink bool) (stashedOriginal, error) {
 		return stashedOriginal{origPath: absDir, isLink: true, linkTarget: target}, nil
 	}
 
-	backupDir, err := os.MkdirTemp(filepath.Dir(absDir), ".ars-move-bak-*")
+	backupDir, err := os.MkdirTemp(filepath.Dir(absDir), fsx.TempMoveBackupPrefix+"*")
 	if err != nil {
 		return stashedOriginal{}, fmt.Errorf("create move backup dir for %q: %w", absDir, err)
 	}
@@ -1822,29 +1796,6 @@ func cleanupStashedOriginals(stashed []stashedOriginal) []string {
 	return warnings
 }
 
-// addSkillsToManifest activates skills in manifest, unmuting profile-provided
-// skills instead of redundantly adding them to enabled.
-func addSkillsToManifest(m *schema.Manifest, cfg *schema.Config, skills []string) {
-	prov := project.SkillProfileProvenance(m, cfg)
-
-	for _, name := range skills {
-		if idx := slices.Index(m.Disabled, name); idx >= 0 {
-			m.Disabled = slices.Delete(m.Disabled, idx, idx+1)
-		}
-
-		if len(prov[name]) > 0 {
-			continue
-		}
-
-		if !slices.Contains(m.Enabled, name) {
-			m.Enabled = append(m.Enabled, name)
-		}
-	}
-
-	slices.Sort(m.Enabled)
-	slices.Sort(m.Disabled)
-}
-
 // applyImportEnable enables imported skills in the current project when
 // --enable is passed without --move.
 func applyImportEnable(
@@ -1873,7 +1824,7 @@ func applyImportEnable(
 		root = found
 	}
 
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "import")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "import")
 	if err != nil {
 		return err
 	}

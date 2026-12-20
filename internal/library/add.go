@@ -21,6 +21,7 @@ import (
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 const (
@@ -207,7 +208,7 @@ func preflightAdd(
 		return gitx.ParsedSource{}, nil, nil, nil, err
 	}
 
-	cfg, err := preflightRestore(opts.HomeDir)
+	cfg, err := preflightLibraryConfig(opts.HomeDir)
 	if err != nil {
 		return gitx.ParsedSource{}, nil, nil, nil, err
 	}
@@ -773,7 +774,7 @@ func executeAdd(
 		return AddResult{}, err
 	}
 
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "add")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "add")
 	if err != nil {
 		return AddResult{}, err
 	}

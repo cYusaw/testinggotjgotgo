@@ -53,8 +53,7 @@ const (
 	// committed project manifests (<repo>/ars.json).
 	manifestFileMode = 0o644
 
-	// migrationTimestamp formats UTC timestamps in migration backup filenames.
-	migrationTimestamp = "20060102T150405Z"
+	// naming.BackupTimeLayout formats UTC timestamps in migration backup filenames.
 )
 
 // ErrUnsupportedSchemaVersion indicates a JSON document has a schemaVersion
@@ -110,7 +109,7 @@ func BackupBeforeMigration(
 	}
 
 	stem := strings.TrimSuffix(filepath.Base(filePath), ".json")
-	ts := now.UTC().Format(migrationTimestamp)
+	ts := now.UTC().Format(naming.BackupTimeLayout)
 	base := fmt.Sprintf("%s-v%d-%s", stem, oldVersion, ts)
 
 	if projectRoot != "" {

@@ -9,11 +9,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 // ScriptFixTarget identifies a non-executable script inside a skill directory
@@ -40,7 +41,7 @@ func FixScriptPermissions(
 		nowFn = time.Now
 	}
 
-	lock, err := AcquireLibraryLock(ctx, homeDir, "lint --fix")
+	lock, err := storelock.Acquire(ctx, homeDir, "lint --fix")
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +88,7 @@ func chmodEligibleTargets(
 			continue
 		}
 
-		if !isSafeFixStoreName(target.Skill) {
+		if err := naming.ValidateSkillName(target.Skill); err != nil {
 			return fixed, rehashSkills, fmt.Errorf("invalid skill name %q: %w", target.Skill, fsx.ErrPathEscape)
 		}
 
@@ -117,14 +118,6 @@ func chmodEligibleTargets(
 
 func isFixableSkillKind(kind schema.SkillKind) bool {
 	return kind == schema.KindAuthored || kind == schema.KindLocal
-}
-
-func isSafeFixStoreName(name string) bool {
-	if name == "" || name == "." || name == ".." {
-		return false
-	}
-
-	return !strings.ContainsAny(name, `/\`) && !filepath.IsAbs(name)
 }
 
 func chmodScriptFileContained(skillDir, relPath string) error {

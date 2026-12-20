@@ -22,6 +22,7 @@ import (
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 // UpdateStatus describes the outcome for a single skill during Update.
@@ -60,11 +61,19 @@ const (
 	UpdateStatusSkippedDrift UpdateStatus = "skipped-drift"
 )
 
+// UpdateOutcome classifies the domain-level outcome of an update operation or
+// individual skill update, independent of CLI exit codes.
+type UpdateOutcome string
+
 const (
-	exitCodeOK       = 0
-	exitCodeRuntime  = 1
-	exitCodeUsage    = 2
-	exitCodeFindings = 3
+	// UpdateOutcomeOK indicates all operations succeeded with no findings.
+	UpdateOutcomeOK UpdateOutcome = "ok"
+	// UpdateOutcomeFindings indicates partial or skipped findings (e.g. local edits or drift).
+	UpdateOutcomeFindings UpdateOutcome = "findings"
+	// UpdateOutcomeUsage indicates a usage or validation failure.
+	UpdateOutcomeUsage UpdateOutcome = "usage"
+	// UpdateOutcomeRuntime indicates a runtime or I/O failure.
+	UpdateOutcomeRuntime UpdateOutcome = "runtime"
 )
 
 // ExecChangeItem describes a skill whose staged update adds or modifies
@@ -156,7 +165,7 @@ type UpdatedSkillItem struct {
 	LintWarning      string
 	Reason           string
 	Hint             string
-	ExitCode         int
+	Outcome          UpdateOutcome
 }
 
 // UpdateResult summarizes an Update invocation.
@@ -168,7 +177,7 @@ type UpdateResult struct {
 	Warnings      []string
 	Errors        []string
 	StaleProjects []string
-	ExitCode      int
+	Outcome       UpdateOutcome
 }
 
 // updatePlan tracks internal staging state for a single skill across phases.
@@ -235,21 +244,21 @@ func Update(ctx context.Context, opts UpdateOptions) (UpdateResult, error) {
 	}
 
 	if readOnly {
-		return finalizeUpdateResult(plans, opts, nil), nil
+		return finalizeUpdateResult(plans, opts, nil, nil), nil
 	}
 
 	if err := runExecChangeGate(opts, plans); err != nil {
 		return UpdateResult{}, err
 	}
 
-	committedIndices, lockedLF, err := commitUpdatePlans(ctx, opts, plans)
+	committedIndices, _, err := commitUpdatePlans(ctx, opts, plans)
 	if err != nil {
 		return UpdateResult{}, err
 	}
 
-	stale := enrichCommittedUpdates(ctx, opts, cfg, lockedLF, plans, committedIndices)
+	stale, registryWarnings := enrichCommittedUpdates(opts, cfg, plans, committedIndices)
 
-	return finalizeUpdateResult(plans, opts, stale), nil
+	return finalizeUpdateResult(plans, opts, stale, registryWarnings), nil
 }
 
 // validateUpdateFlags checks flag-level constraints before inspecting the store.
@@ -296,7 +305,7 @@ func ValidateUpdateRef(ref string) error {
 
 // loadUpdateState validates config.json, projects.json, and loads lock.json.
 func loadUpdateState(homeDir string) (*schema.Config, *schema.LockFile, error) {
-	cfg, err := preflightRestore(homeDir)
+	cfg, err := preflightLibraryConfig(homeDir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -615,7 +624,7 @@ func stageGitGroup(
 		}
 
 		for _, idx := range grp.planIndices {
-			markPlanError(&plans[idx], exitCodeRuntime, fmt.Sprintf("fetch %s: %v", grp.repoURL, fetchErr))
+			markPlanError(&plans[idx], UpdateOutcomeRuntime, fmt.Sprintf("fetch %s: %v", grp.repoURL, fetchErr))
 		}
 
 		return nil
@@ -644,13 +653,13 @@ func stageSingleGitPlan(
 
 	srcDir, err := resolveContainedSubpath(fetchDir, plan.entry.Subpath)
 	if err != nil {
-		markPlanError(plan, exitCodeFindings, fmt.Sprintf("missing or invalid upstream subpath: %v", err))
+		markPlanError(plan, UpdateOutcomeFindings, fmt.Sprintf("missing or invalid upstream subpath: %v", err))
 
 		return
 	}
 
 	if err := verifySkillManifestExists(srcDir); err != nil {
-		markPlanError(plan, exitCodeFindings, err.Error())
+		markPlanError(plan, UpdateOutcomeFindings, err.Error())
 
 		return
 	}
@@ -668,7 +677,7 @@ func stageLocalPlan(
 ) {
 	srcDir, err := validateLocalSourcePath(opts.HomeDir, plan.entry.SourcePath)
 	if err != nil {
-		markPlanError(plan, exitCodeFindings, err.Error())
+		markPlanError(plan, UpdateOutcomeFindings, err.Error())
 
 		return
 	}
@@ -758,13 +767,13 @@ func evaluateStagedCandidate(
 ) {
 	snap, err := CaptureStoreSnapshot(opts.HomeDir, plan.skill, lf, true)
 	if err != nil {
-		markPlanError(plan, exitCodeRuntime, fmt.Sprintf("inspect store copy: %v", err))
+		markPlanError(plan, UpdateOutcomeRuntime, fmt.Sprintf("inspect store copy: %v", err))
 
 		return
 	}
 
 	if !snap.OnDisk || !snap.IsDir {
-		markPlanError(plan, exitCodeFindings, fmt.Sprintf("store directory for %q is missing or not a directory", plan.skill))
+		markPlanError(plan, UpdateOutcomeFindings, fmt.Sprintf("store directory for %q is missing or not a directory", plan.skill))
 
 		return
 	}
@@ -773,9 +782,9 @@ func evaluateStagedCandidate(
 
 	stagedPath, err := stageCandidateDir(opts.HomeDir, srcDir, plan, readOnly)
 	if err != nil {
-		code := exitCodeRuntime
+		code := UpdateOutcomeRuntime
 		if isContainmentError(err) {
-			code = exitCodeFindings
+			code = UpdateOutcomeFindings
 		}
 
 		markPlanError(plan, code, err.Error())
@@ -787,7 +796,7 @@ func evaluateStagedCandidate(
 
 	summary, unified, err := fsx.DiffDirs(storePath, stagedPath)
 	if err != nil {
-		markPlanError(plan, exitCodeRuntime, fmt.Sprintf("diff skill %q: %v", plan.skill, err))
+		markPlanError(plan, UpdateOutcomeRuntime, fmt.Sprintf("diff skill %q: %v", plan.skill, err))
 
 		return
 	}
@@ -870,7 +879,7 @@ func classifyEvaluatedPlan(opts UpdateOptions, plan *updatePlan, readOnly bool) 
 		}
 
 		plan.item.Status = UpdateStatusSkippedEdited
-		plan.item.ExitCode = exitCodeFindings
+		plan.item.Outcome = UpdateOutcomeFindings
 		plan.item.Reason = "local edits detected in store"
 		plan.item.Hint = fmt.Sprintf(
 			"Run 'ars update %s --diff' to inspect, or 'ars update %s --force' to back up and overwrite",
@@ -959,7 +968,7 @@ func runExecChangeGate(opts UpdateOptions, plans []updatePlan) error {
 	for _, idx := range execPlanIndices {
 		plans[idx].readyToCommit = false
 		plans[idx].item.Status = UpdateStatusSkippedExec
-		plans[idx].item.ExitCode = exitCodeFindings
+		plans[idx].item.Outcome = UpdateOutcomeFindings
 		plans[idx].item.Reason = "executable file changes declined"
 	}
 
@@ -981,7 +990,7 @@ func handleNonTTYExecGate(plans []updatePlan, execItems []ExecChangeItem, execPl
 
 	for _, idx := range execPlanIndices {
 		plans[idx].item.Status = UpdateStatusSkippedExec
-		plans[idx].item.ExitCode = exitCodeUsage
+		plans[idx].item.Outcome = UpdateOutcomeUsage
 		plans[idx].item.Reason = execErr.Error()
 	}
 
@@ -992,7 +1001,7 @@ func handleNonTTYExecGate(plans []updatePlan, execItems []ExecChangeItem, execPl
 // failure (exit 1) during staging.
 func hasRuntimePlanError(plans []updatePlan) bool {
 	for i := range plans {
-		if plans[i].item.ExitCode == exitCodeRuntime {
+		if plans[i].item.Outcome == UpdateOutcomeRuntime {
 			return true
 		}
 	}
@@ -1028,7 +1037,7 @@ func commitUpdatePlans(
 		}
 	}
 
-	lock, err := AcquireLibraryLock(ctx, opts.HomeDir, "update")
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "update")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1052,7 +1061,7 @@ func commitUpdatePlans(
 
 		ok, swapErr := commitSingleUpdatePlan(opts.HomeDir, &plans[i], lockedLF, now, opts.Force)
 		if swapErr != nil {
-			markPlanError(&plans[i], exitCodeRuntime, swapErr.Error())
+			markPlanError(&plans[i], UpdateOutcomeRuntime, swapErr.Error())
 
 			continue
 		}
@@ -1077,7 +1086,7 @@ func commitSingleUpdatePlan(
 	if err := VerifyStoreSnapshot(homeDir, lockedLF, plan.snapshot); err != nil {
 		if _, isDrift := errors.AsType[*LockDriftError](err); isDrift {
 			plan.item.Status = UpdateStatusSkippedDrift
-			plan.item.ExitCode = exitCodeFindings
+			plan.item.Outcome = UpdateOutcomeFindings
 			plan.item.Reason = err.Error()
 
 			return false, nil
@@ -1130,46 +1139,56 @@ func buildUpdatedLockEntry(plan *updatePlan, now time.Time) schema.LockEntry {
 	return updated
 }
 
-// enrichCommittedUpdates computes affected registered projects and non-blocking
-// lint warnings for each committed skill.
+// enrichCommittedUpdates computes affected registered projects for each
+// committed skill, returning a non-blocking warning if projects.json cannot be
+// read.
 func enrichCommittedUpdates(
-	ctx context.Context,
 	opts UpdateOptions,
 	cfg *schema.Config,
-	lockedLF *schema.LockFile,
 	plans []updatePlan,
 	committedIndices []int,
-) []string {
+) ([]string, []string) {
 	staleSeen := make(map[string]struct{})
 	staleAll := make([]string, 0)
+	warnings := make([]string, 0)
+	registryWarned := false
 
 	for _, idx := range committedIndices {
 		skill := plans[idx].skill
 
 		refs, stale, err := project.ReferencingProjectsWithStale(opts.HomeDir, skill, cfg)
-		if err == nil {
-			plans[idx].item.AffectedProjects = refs
-
-			for _, s := range stale {
-				if _, dup := staleSeen[s]; dup {
-					continue
-				}
-
-				staleSeen[s] = struct{}{}
-				staleAll = append(staleAll, s)
+		if err != nil {
+			if !registryWarned {
+				warnings = append(
+					warnings,
+					fmt.Sprintf("could not inspect projects.json for affected-project counts: %v", err),
+				)
+				registryWarned = true
 			}
+
+			continue
 		}
 
+		plans[idx].item.AffectedProjects = refs
+
+		for _, s := range stale {
+			if _, dup := staleSeen[s]; dup {
+				continue
+			}
+
+			staleSeen[s] = struct{}{}
+			staleAll = append(staleAll, s)
+		}
 	}
 
 	slices.Sort(staleAll)
 
-	return staleAll
+	return staleAll, warnings
 }
 
 // finalizeUpdateResult assembles UpdateResult with non-nil slices, actions,
 // warnings, errors, and exit-code precedence (1 > 2 > 3 > 0).
-func finalizeUpdateResult(plans []updatePlan, opts UpdateOptions, staleProjects []string) UpdateResult {
+func finalizeUpdateResult(plans []updatePlan, opts UpdateOptions, staleProjects, extraWarnings []string) UpdateResult {
 	res := UpdateResult{
 		DryRun:        opts.DryRun || opts.Diff,
 		Diff:          opts.Diff,
@@ -1178,7 +1197,7 @@ func finalizeUpdateResult(plans []updatePlan, opts UpdateOptions, staleProjects 
 		Warnings:      make([]string, 0),
 		Errors:        make([]string, 0),
 		StaleProjects: staleProjects,
-		ExitCode:      exitCodeOK,
+		Outcome:       UpdateOutcomeOK,
 	}
 
 	if res.StaleProjects == nil {
@@ -1188,7 +1207,7 @@ func finalizeUpdateResult(plans []updatePlan, opts UpdateOptions, staleProjects 
 	for i := range plans {
 		item := plans[i].item
 		res.Items = append(res.Items, item)
-		res.ExitCode = mergeExitCode(res.ExitCode, item.ExitCode)
+		res.Outcome = mergeUpdateOutcome(res.Outcome, item.Outcome)
 		appendPlanDiagnostics(&res, item, opts.DryRun || opts.Diff)
 	}
 
@@ -1219,7 +1238,7 @@ func appendPlanDiagnostics(res *UpdateResult, item UpdatedSkillItem, readOnly bo
 		res.Warnings = append(res.Warnings, msg)
 	case UpdateStatusSkippedError:
 		msg := fmt.Sprintf("%s: %s", item.Skill, item.Reason)
-		if item.ExitCode == exitCodeRuntime {
+		if item.Outcome == UpdateOutcomeRuntime {
 			res.Errors = append(res.Errors, msg)
 		} else {
 			res.Warnings = append(res.Warnings, msg)
@@ -1274,8 +1293,8 @@ func shortRefCommit(ref, commit string) string {
 }
 
 // mergeExitCode combines two exit codes according to precedence 1 > 2 > 3 > 0.
-func mergeExitCode(cur, next int) int {
-	if exitCodeRank(next) > exitCodeRank(cur) {
+func mergeUpdateOutcome(cur, next UpdateOutcome) UpdateOutcome {
+	if updateOutcomeRank(next) > updateOutcomeRank(cur) {
 		return next
 	}
 
@@ -1283,13 +1302,13 @@ func mergeExitCode(cur, next int) int {
 }
 
 // exitCodeRank returns the precedence rank of an exit code (higher wins).
-func exitCodeRank(code int) int {
-	switch code {
-	case exitCodeRuntime:
+func updateOutcomeRank(outcome UpdateOutcome) int {
+	switch outcome {
+	case UpdateOutcomeRuntime:
 		return 3
-	case exitCodeUsage:
+	case UpdateOutcomeUsage:
 		return 2
-	case exitCodeFindings:
+	case UpdateOutcomeFindings:
 		return 1
 	default:
 		return 0
@@ -1297,9 +1316,9 @@ func exitCodeRank(code int) int {
 }
 
 // markPlanError records a per-skill failure status and exit code.
-func markPlanError(plan *updatePlan, code int, reason string) {
+func markPlanError(plan *updatePlan, outcome UpdateOutcome, reason string) {
 	plan.item.Status = UpdateStatusSkippedError
-	plan.item.ExitCode = code
+	plan.item.Outcome = outcome
 	plan.item.Reason = reason
 }
 

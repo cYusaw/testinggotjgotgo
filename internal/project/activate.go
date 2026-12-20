@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -401,12 +400,12 @@ func loadActivateState(opts ActivateOptions) (*activateState, error) {
 		return nil, fmt.Errorf("load manifest: %w", err)
 	}
 
-	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(opts.HomeDir, schema.ConfigFilename))
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	lockFile, err := schema.LoadLockFile(filepath.Join(opts.HomeDir, "lock.json"))
+	lockFile, err := schema.LoadLockFile(filepath.Join(opts.HomeDir, schema.LockFilename))
 	if err != nil {
 		return nil, fmt.Errorf("load lockfile: %w", err)
 	}
@@ -840,9 +839,7 @@ func cloneSourceEntries(sources map[string]schema.SourceEntry) map[string]schema
 	}
 
 	out := make(map[string]schema.SourceEntry, len(sources))
-	for k, v := range sources {
-		out[k] = v
-	}
+	maps.Copy(out, sources)
 
 	return out
 }
@@ -986,31 +983,99 @@ func profileNamesFromConfig(cfg *schema.Config) []string {
 	return slices.Sorted(maps.Keys(cfg.Profiles))
 }
 
-// formatCommaInt formats a non-negative integer with thousands separators.
-func formatCommaInt(n int) string {
-	if n < 0 {
-		return "-" + formatCommaInt(-n)
+// ImportedProjectResult holds the project-side updates applied after importing
+// and moving local skills into the library store.
+type ImportedProjectResult struct {
+	SymlinkActions      []SymlinkAction
+	Conflicts           []SymlinkConflict
+	WorktreeWarning     string
+	ExcludeSkippedNoGit bool
+}
+
+// ActivateImportedSkills activates imported skills in manifest (unmuting
+// profile-provided skills rather than redundantly adding them to enabled),
+// syncs manifest sources, persists ars.json, creates target symlinks, refreshes
+// Git hygiene, and registers the project.
+func ActivateImportedSkills(
+	ctx context.Context,
+	projectRoot, manifestPath, homeDir string,
+	manifest *schema.Manifest,
+	cfg *schema.Config,
+	lf *schema.LockFile,
+	skills []string,
+	now time.Time,
+) (ImportedProjectResult, error) {
+	activateSkillsInManifest(manifest, cfg, skills)
+
+	resolved := ResolveActive(manifest, cfg)
+	if err := SyncManifestSources(manifest, resolved.Active, lf); err != nil {
+		return ImportedProjectResult{}, err
 	}
 
-	raw := strconv.Itoa(n)
-	if len(raw) <= 3 {
-		return raw
+	if err := schema.SaveManifest(manifestPath, homeDir, manifest); err != nil {
+		return ImportedProjectResult{}, fmt.Errorf("save manifest: %w", err)
 	}
 
-	var b strings.Builder
-
-	rem := len(raw) % 3
-	if rem > 0 {
-		b.WriteString(raw[:rem])
+	linkRes, err := LinkSkillsToTargets(
+		projectRoot,
+		homeDir,
+		manifest.Targets,
+		resolved.Active,
+		false,
+	)
+	if err != nil {
+		return ImportedProjectResult{}, err
 	}
 
-	for i := rem; i < len(raw); i += 3 {
-		if b.Len() > 0 {
-			b.WriteByte(',')
+	effectiveMode, _ := ResolveIgnoreMode(manifest, cfg)
+
+	hygieneRes, err := RefreshGitHygiene(
+		ctx,
+		projectRoot,
+		manifest.Targets,
+		resolved.Active,
+		effectiveMode,
+		false,
+	)
+	if err != nil {
+		return ImportedProjectResult{}, err
+	}
+
+	if err := RegisterProject(homeDir, projectRoot, now); err != nil {
+		return ImportedProjectResult{}, err
+	}
+
+	actions := make([]SymlinkAction, 0, len(linkRes.Actions)+len(hygieneRes.Actions))
+	actions = append(actions, linkRes.Actions...)
+	actions = append(actions, hygieneRes.Actions...)
+
+	return ImportedProjectResult{
+		SymlinkActions:      actions,
+		Conflicts:           linkRes.Conflicts,
+		WorktreeWarning:     hygieneRes.WorktreeWarning,
+		ExcludeSkippedNoGit: hygieneRes.ExcludeSkippedNoGit,
+	}, nil
+}
+
+// activateSkillsInManifest activates skills in m, unmuting profile-provided
+// skills instead of redundantly adding them to enabled.
+func activateSkillsInManifest(m *schema.Manifest, cfg *schema.Config, skills []string) {
+	prov := SkillProfileProvenance(m, cfg)
+
+	for _, name := range skills {
+		if idx := slices.Index(m.Disabled, name); idx >= 0 {
+			m.Disabled = slices.Delete(m.Disabled, idx, idx+1)
 		}
 
-		b.WriteString(raw[i : i+3])
+		if len(prov[name]) > 0 {
+			continue
+		}
+
+		if !slices.Contains(m.Enabled, name) {
+			m.Enabled = append(m.Enabled, name)
+		}
 	}
 
-	return b.String()
+	slices.Sort(m.Enabled)
+	slices.Sort(m.Disabled)
 }

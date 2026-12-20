@@ -457,7 +457,7 @@ func executeActivateLocked(
 	if !opts.DryRun {
 		var err error
 
-		lock, err = acquireConfigLock(ctx, opts.HomeDir, cmd.name)
+		lock, err = acquireLibraryLockRuntime(ctx, opts.HomeDir, cmd.name)
 		if err != nil {
 			return project.ActivateResult{}, err
 		}

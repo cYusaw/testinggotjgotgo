@@ -336,3 +336,81 @@ func TestCopyDirContainedRejectsEscapeAndSkipsGitFile(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckSkillManifest_SymlinkSemantics(t *testing.T) {
+	t.Parallel()
+
+	externalTarget := filepath.Join(t.TempDir(), "external.md")
+	if err := os.WriteFile(externalTarget, []byte("# ext"), 0o600); err != nil {
+		t.Fatalf("write external: %v", err)
+	}
+
+	makeCaseDir := func(t *testing.T, setup func(dir string)) string {
+		t.Helper()
+		dir := t.TempDir()
+		setup(dir)
+
+		return dir
+	}
+
+	regularDir := makeCaseDir(t, func(dir string) {
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("# ok"), 0o600); err != nil {
+			t.Fatalf("write SKILL.md: %v", err)
+		}
+	})
+	symlinkValidDir := makeCaseDir(t, func(dir string) {
+		if err := os.Symlink(externalTarget, filepath.Join(dir, "SKILL.md")); err != nil {
+			t.Fatalf("symlink SKILL.md: %v", err)
+		}
+	})
+	symlinkDanglingDir := makeCaseDir(t, func(dir string) {
+		if err := os.Symlink(filepath.Join(dir, "missing.md"), filepath.Join(dir, "SKILL.md")); err != nil {
+			t.Fatalf("dangling symlink SKILL.md: %v", err)
+		}
+	})
+	missingDir := t.TempDir()
+
+	tests := []struct {
+		name    string
+		dir     string
+		mode    fsx.SkillManifestMode
+		wantOK  bool
+		wantErr bool
+	}{
+		{name: "regular/follow", dir: regularDir, mode: fsx.SkillManifestFollowSymlink, wantOK: true},
+		{name: "regular/allow", dir: regularDir, mode: fsx.SkillManifestAllowSymlink, wantOK: true},
+		{name: "regular/contained", dir: regularDir, mode: fsx.SkillManifestRegularContained, wantOK: true},
+		{name: "valid-symlink/follow", dir: symlinkValidDir, mode: fsx.SkillManifestFollowSymlink, wantOK: true},
+		{name: "valid-symlink/allow", dir: symlinkValidDir, mode: fsx.SkillManifestAllowSymlink, wantOK: true},
+		{name: "valid-symlink/contained", dir: symlinkValidDir, mode: fsx.SkillManifestRegularContained, wantErr: true},
+		{name: "dangling-symlink/follow", dir: symlinkDanglingDir, mode: fsx.SkillManifestFollowSymlink, wantOK: false},
+		{name: "dangling-symlink/allow", dir: symlinkDanglingDir, mode: fsx.SkillManifestAllowSymlink, wantOK: true},
+		{name: "dangling-symlink/contained", dir: symlinkDanglingDir, mode: fsx.SkillManifestRegularContained, wantErr: true},
+		{name: "missing/follow", dir: missingDir, mode: fsx.SkillManifestFollowSymlink, wantOK: false},
+		{name: "missing/allow", dir: missingDir, mode: fsx.SkillManifestAllowSymlink, wantOK: false},
+		{name: "missing/contained", dir: missingDir, mode: fsx.SkillManifestRegularContained, wantOK: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ok, err := fsx.CheckSkillManifest(tc.dir, tc.mode)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("fsx.CheckSkillManifest(%s) succeeded, want error", tc.name)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("fsx.CheckSkillManifest(%s) err = %v", tc.name, err)
+			}
+
+			if ok != tc.wantOK {
+				t.Fatalf("fsx.CheckSkillManifest(%s) = %v, want %v", tc.name, ok, tc.wantOK)
+			}
+		})
+	}
+}

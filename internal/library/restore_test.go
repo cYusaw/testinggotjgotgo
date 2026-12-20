@@ -13,6 +13,7 @@ import (
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/storelock"
 )
 
 func TestRestore_OverExistingStoreCreatesPreRestoreBackup(t *testing.T) {
@@ -737,7 +738,7 @@ func TestRestore_MissingLinkedTargetNoDuplicateLintWarningAndLockGuard(t *testin
 		t.Fatalf("symlink .lock: %v", err)
 	}
 
-	if _, err := AcquireLibraryLock(t.Context(), homeLock, "test"); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
+	if _, err := storelock.Acquire(t.Context(), homeLock, "test"); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
 		t.Fatalf("expected symlinked .lock rejection, got %v", err)
 	}
 

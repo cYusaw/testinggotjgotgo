@@ -13,6 +13,7 @@ import (
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/skillssh"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 const (
@@ -312,7 +313,6 @@ func addSelectedSkill(
 		Cwd:         workDir,
 		ProjectRoot: projectRoot,
 		Enable:      enable,
-		ProjectRefs: libraryProjectRefs(),
 		Yes:         env.global.Yes,
 		DryRun:      env.global.DryRun,
 		ReviewRemote: func(review library.RemoteReviewSummary) error {
@@ -325,7 +325,7 @@ func addSelectedSkill(
 		Bools:       map[string]bool{flagEnable: enable},
 	}
 
-	addRes, addErr := library.Add(ctx, addOpts)
+	addRes, addErr := syncer.Add(ctx, addOpts)
 	if addErr != nil {
 		if _, ok := errors.AsType[*AbortError](addErr); ok {
 			return ExitFindings, true

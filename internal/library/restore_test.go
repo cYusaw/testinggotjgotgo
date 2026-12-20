@@ -359,20 +359,15 @@ func TestRestore_AffectedProjectsAndLintWarning(t *testing.T) {
 	}
 
 	res, err := Restore(t.Context(), RestoreOptions{
-		HomeDir:     homeDir,
-		Skill:       skill,
-		ProjectRefs: testProjectRefs(),
+		HomeDir: homeDir,
+		Skill:   skill,
 	})
 	if err != nil {
 		t.Fatalf("Restore should succeed with non-blocking lint warning, got: %v", err)
 	}
 
-	if len(res.AffectedProjects) != 1 {
-		t.Fatalf("expected 1 affected project, got %v", res.AffectedProjects)
-	}
-
-	if len(res.AffectedProjects) != 1 {
-		t.Fatalf("expected 1 affected project, got %v", res.AffectedProjects)
+	if res.Skill != skill {
+		t.Fatalf("res.Skill = %q, want %q", res.Skill, skill)
 	}
 }
 

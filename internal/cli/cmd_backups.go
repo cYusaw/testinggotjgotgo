@@ -13,6 +13,7 @@ import (
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 const (
@@ -131,13 +132,12 @@ func runRestore(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	diffOnly := parsed.Bools[flagDiff]
 	force := parsed.Bools[flagForce]
 
-	res, err := library.Restore(ctx, library.RestoreOptions{
+	res, err := syncer.Restore(ctx, library.RestoreOptions{
 		HomeDir:        homeDir,
 		Skill:          skill,
 		BackupSelector: selector,
 		DiffOnly:       diffOnly,
 		DryRun:         env.global.DryRun,
-		ProjectRefs:    libraryProjectRefs(),
 		ConfirmOverwrite: func(resolvedSkill string, storeExists bool) error {
 			return confirmRestoreOverwrite(env, resolvedSkill, selector, storeExists, force)
 		},

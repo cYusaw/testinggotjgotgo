@@ -38,8 +38,6 @@ type RestoreOptions struct {
 	// staging but immediately before acquiring the library lock. Tests use it
 	// to simulate concurrent lock drift deterministically.
 	BeforeLockHook func() error
-
-	ProjectRefs ProjectRefs
 }
 
 // RestoreResult summarizes a completed, diff-only, or dry-run restore.
@@ -98,13 +96,12 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 		return buildRestoreDiff(opts.HomeDir, selected, preSnap)
 	}
 
-	cfg, err := preflightWithRegistry(opts.HomeDir, opts.ProjectRefs)
-	if err != nil {
+	if _, err := preflightLibraryConfig(opts.HomeDir); err != nil {
 		return RestoreResult{}, err
 	}
 
 	if opts.DryRun {
-		return buildRestoreDryRun(opts.HomeDir, selected, preSnap, cfg, opts.ProjectRefs)
+		return buildRestoreDryRun(selected, preSnap), nil
 	}
 
 	if opts.ConfirmOverwrite != nil {
@@ -113,7 +110,7 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 		}
 	}
 
-	return executeRestore(ctx, opts, selected, preSnap, cfg)
+	return executeRestore(ctx, opts, selected, preSnap)
 }
 
 // preflightLibraryConfig validates config.json before dry-run reporting or
@@ -286,17 +283,9 @@ func formatLinkedDiffSummary(
 // buildRestoreDryRun produces a read-only preview of restore actions without
 // prompting, locking, or writing to disk.
 func buildRestoreDryRun(
-	homeDir string,
 	selected BackupRecord,
 	cur StoreSnapshot,
-	cfg *schema.Config,
-	refs ProjectRefs,
-) (RestoreResult, error) {
-	affected, err := affectedProjectsStrict(homeDir, selected.Skill, cfg, refs)
-	if err != nil {
-		return RestoreResult{}, err
-	}
-
+) RestoreResult {
 	actions := make([]Action, 0, 2)
 	warnings := []string{}
 
@@ -312,11 +301,10 @@ func buildRestoreDryRun(
 		Kind:   "restore",
 		Target: selected.Skill,
 		Detail: fmt.Sprintf(
-			"would restore %s from backup %s (%s); affected projects: %d",
+			"would restore %s from backup %s (%s)",
 			selected.Skill,
 			selected.Timestamp,
 			selected.Kind,
-			len(affected),
 		),
 	})
 
@@ -331,10 +319,10 @@ func buildRestoreDryRun(
 		BackupTimestamp:  selected.Timestamp,
 		BackupKind:       selected.Kind,
 		DryRun:           true,
-		AffectedProjects: affected,
+		AffectedProjects: []string{},
 		Warnings:         warnings,
 		Actions:          actions,
-	}, nil
+	}
 }
 
 // stagedRestore holds the pre-lock staged content directory and its verified
@@ -346,13 +334,12 @@ type stagedRestore struct {
 }
 
 // executeRestore performs the stage-then-lock restoration, pre-restore backup,
-// two-step swap, lock commit, affected project count, and post-restore lint.
+// two-step store swap, and lock.json commit.
 func executeRestore(
 	ctx context.Context,
 	opts RestoreOptions,
 	selected BackupRecord,
 	preSnap StoreSnapshot,
-	cfg *schema.Config,
 ) (RestoreResult, error) {
 	staged, err := stageRestoreContent(ctx, opts.HomeDir, selected)
 	if err != nil {
@@ -387,20 +374,14 @@ func executeRestore(
 		return RestoreResult{}, fmt.Errorf("release library lock: %w", unlockErr)
 	}
 
-	affected, projErr := affectedProjectsStrict(opts.HomeDir, selected.Skill, cfg, opts.ProjectRefs)
-	if projErr != nil {
-		warnings = append(warnings, fmt.Sprintf("could not inspect registered projects: %v", projErr))
-		affected = []string{}
-	}
-
-	actions := buildAppliedRestoreActions(selected, swapRes, len(affected))
+	actions := buildAppliedRestoreActions(selected, swapRes)
 
 	return RestoreResult{
 		Skill:            selected.Skill,
 		BackupTimestamp:  selected.Timestamp,
 		BackupKind:       selected.Kind,
 		PreRestoreBackup: swapRes.BackupTimestamp,
-		AffectedProjects: affected,
+		AffectedProjects: []string{},
 		Warnings:         warnings,
 		Actions:          actions,
 	}, nil
@@ -625,7 +606,7 @@ func verifyBackupContentUnderLock(selected BackupRecord, stagedHash string) erro
 }
 
 // buildAppliedRestoreActions constructs the Action list for a completed restore.
-func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult, affectedCount int) []Action {
+func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult) []Action {
 	actions := make([]Action, 0, 2+len(swapRes.PrunedBackups))
 
 	if swapRes.BackupTimestamp != "" {
@@ -640,11 +621,10 @@ func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult, affec
 		Kind:   "restore",
 		Target: selected.Skill,
 		Detail: fmt.Sprintf(
-			"restored %s from backup %s (%s); affected projects: %d",
+			"restored %s from backup %s (%s)",
 			selected.Skill,
 			selected.Timestamp,
 			selected.Kind,
-			affectedCount,
 		),
 	})
 
@@ -657,21 +637,6 @@ func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult, affec
 	}
 
 	return actions
-}
-
-// affectedProjectsStrict returns registered projects referencing skill,
-// propagating corrupt or unsupported-version projects.json errors.
-func affectedProjectsStrict(homeDir, skill string, cfg *schema.Config, refs ProjectRefs) ([]string, error) {
-	roots, err := refs.referencing(homeDir, skill, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("read registered projects: %w", err)
-	}
-
-	if roots == nil {
-		return []string{}, nil
-	}
-
-	return roots, nil
 }
 
 // linkedTargetWarning inspects a linked skill's external target path and

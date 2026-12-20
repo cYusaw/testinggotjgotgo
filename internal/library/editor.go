@@ -53,8 +53,6 @@ type EditOptions struct {
 	// re-acquiring the library lock. Tests use it to simulate concurrent
 	// skill removal or replacement deterministically.
 	BeforeRelockHook func() error
-
-	ProjectRefs ProjectRefs
 }
 
 // EditResult summarizes a completed or dry-run edit operation.
@@ -422,10 +420,10 @@ func finalizeEdit(
 		return EditResult{}, err
 	}
 
+	_ = cfg
+
 	if res.Changed || entry.Kind == schema.KindLinked {
-		if err := populatePostEditMetrics(opts.HomeDir, opts.Skill, cfg, &res, opts.ProjectRefs); err != nil {
-			return EditResult{}, err
-		}
+		populatePostEditMetrics(opts.HomeDir, opts.Skill, &res)
 	}
 
 	return res, nil
@@ -523,29 +521,15 @@ func applyPostEditHashPolicy(
 	return nil
 }
 
-// populatePostEditMetrics collects single-skill lint counts, SKILL.md metadata
-// token estimate, and affected registered project paths.
-func populatePostEditMetrics(
-	homeDir, skillName string,
-	cfg *schema.Config,
-	res *EditResult,
-	refs ProjectRefs,
-) error {
+// populatePostEditMetrics collects the SKILL.md metadata token estimate after
+// editing a skill.
+func populatePostEditMetrics(homeDir, skillName string, res *EditResult) {
 	skillDir := SkillStorePath(homeDir, skillName)
 	if data, readErr := fsx.ReadFileContained(skillDir, skillMDFilename); readErr == nil {
 		if parsed, parseErr := skill.ParseSkillMD(data); parseErr == nil {
 			res.MetadataTokens = skill.EstimateMetadataTokens(parsed.Name, parsed.Description)
 		}
 	}
-
-	affected, err := affectedProjectsStrict(homeDir, skillName, cfg, refs)
-	if err != nil {
-		return err
-	}
-
-	res.AffectedProjects = affected
-
-	return nil
 }
 
 // resolveOrCreateEditTarget validates targetRel inside skillRootDir via

@@ -14,6 +14,7 @@ import (
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/storelock"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 const (
@@ -194,12 +195,11 @@ func TestLinkNormalizationIdempotenceForceBackupAndRestoreRoundTrip(t *testing.T
 	}
 
 	// Linking with --force creates a link-replace backup, swaps to symlink, and reports affected project.
-	linkRes, err := library.Link(t.Context(), library.LinkOptions{
-		HomeDir:     homeDir,
-		SourcePath:  extDir,
-		Force:       true,
-		Now:         func() time.Time { return now.Add(2 * time.Minute) },
-		ProjectRefs: library.ProjectRefs{PreflightRegistry: project.PreflightRegistry, ReferencingProjects: project.ReferencingProjects, ReferencingProjectsWithStale: project.ReferencingProjectsWithStale},
+	linkRes, err := syncer.Link(t.Context(), library.LinkOptions{
+		HomeDir:    homeDir,
+		SourcePath: extDir,
+		Force:      true,
+		Now:        func() time.Time { return now.Add(2 * time.Minute) },
 	})
 	if err != nil {
 		t.Fatalf("Link(--force) error = %v", err)
@@ -666,13 +666,12 @@ func TestLinkDryRunFreshAndForceReplace(t *testing.T) {
 		t.Fatalf("project.Enable(dry-link) error = %v", err)
 	}
 
-	replaceRes, err := library.Link(t.Context(), library.LinkOptions{
-		HomeDir:     homeDir,
-		SourcePath:  extA,
-		Force:       true,
-		DryRun:      true,
-		Now:         func() time.Time { return now },
-		ProjectRefs: library.ProjectRefs{PreflightRegistry: project.PreflightRegistry, ReferencingProjects: project.ReferencingProjects, ReferencingProjectsWithStale: project.ReferencingProjectsWithStale},
+	replaceRes, err := syncer.Link(t.Context(), library.LinkOptions{
+		HomeDir:    homeDir,
+		SourcePath: extA,
+		Force:      true,
+		DryRun:     true,
+		Now:        func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("Link(force dry-run) error = %v", err)

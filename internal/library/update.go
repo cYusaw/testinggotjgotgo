@@ -136,7 +136,6 @@ type UpdateOptions struct {
 	// neither Yes nor Force nor DryRun/Diff is set. Nil signals non-interactive
 	// mode and causes Update to return *ExecChangeApprovalError before mutating
 	// any skill.
-	ProjectRefs        ProjectRefs
 	ConfirmExecChanges func(items []ExecChangeItem) (bool, error)
 
 	// FetchFunc optionally overrides gitx.Fetch for testing.
@@ -250,14 +249,13 @@ func Update(ctx context.Context, opts UpdateOptions) (UpdateResult, error) {
 		return UpdateResult{}, err
 	}
 
-	committedIndices, err := commitUpdatePlans(ctx, opts, plans)
-	if err != nil {
+	_ = cfg
+
+	if _, err := commitUpdatePlans(ctx, opts, plans); err != nil {
 		return UpdateResult{}, err
 	}
 
-	stale, registryWarnings := enrichCommittedUpdates(opts, cfg, plans, committedIndices)
-
-	return finalizeUpdateResult(plans, opts, stale, registryWarnings), nil
+	return finalizeUpdateResult(plans, opts, nil, nil), nil
 }
 
 // validateUpdateFlags checks flag-level constraints before inspecting the store.
@@ -1136,53 +1134,6 @@ func buildUpdatedLockEntry(plan *updatePlan, now time.Time) schema.LockEntry {
 	}
 
 	return updated
-}
-
-// enrichCommittedUpdates computes affected registered projects for each
-// committed skill, returning a non-blocking warning if projects.json cannot be
-// read.
-func enrichCommittedUpdates(
-	opts UpdateOptions,
-	cfg *schema.Config,
-	plans []updatePlan,
-	committedIndices []int,
-) ([]string, []string) {
-	staleSeen := make(map[string]struct{})
-	staleAll := make([]string, 0)
-	warnings := make([]string, 0)
-	registryWarned := false
-
-	for _, idx := range committedIndices {
-		skill := plans[idx].skill
-
-		refs, stale, err := opts.ProjectRefs.referencingWithStale(opts.HomeDir, skill, cfg)
-		if err != nil {
-			if !registryWarned {
-				warnings = append(
-					warnings,
-					fmt.Sprintf("could not inspect projects.json for affected-project counts: %v", err),
-				)
-				registryWarned = true
-			}
-
-			continue
-		}
-
-		plans[idx].item.AffectedProjects = refs
-
-		for _, s := range stale {
-			if _, dup := staleSeen[s]; dup {
-				continue
-			}
-
-			staleSeen[s] = struct{}{}
-			staleAll = append(staleAll, s)
-		}
-	}
-
-	slices.Sort(staleAll)
-
-	return staleAll, warnings
 }
 
 // finalizeUpdateResult assembles UpdateResult with non-nil slices, actions,

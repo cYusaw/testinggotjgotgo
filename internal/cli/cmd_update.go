@@ -17,6 +17,7 @@ import (
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 const (
@@ -91,15 +92,14 @@ func runUpdate(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 
 	opts := library.UpdateOptions{
-		HomeDir:     homeDir,
-		Skills:      skills,
-		Ref:         refFlag,
-		Unpin:       unpinFlag,
-		Force:       parsed.Bools[flagForce],
-		Yes:         env.global.Yes,
-		Diff:        diffFlag,
-		DryRun:      env.global.DryRun,
-		ProjectRefs: libraryProjectRefs(),
+		HomeDir: homeDir,
+		Skills:  skills,
+		Ref:     refFlag,
+		Unpin:   unpinFlag,
+		Force:   parsed.Bools[flagForce],
+		Yes:     env.global.Yes,
+		Diff:    diffFlag,
+		DryRun:  env.global.DryRun,
 	}
 
 	if env.stdinIsTTY && !env.global.JSON {
@@ -108,7 +108,7 @@ func runUpdate(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		}
 	}
 
-	res, err := library.Update(ctx, opts)
+	res, err := syncer.Update(ctx, opts)
 	if err != nil {
 		return handleUpdateError(env, parsed, opts, err)
 	}

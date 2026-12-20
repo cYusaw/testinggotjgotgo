@@ -17,6 +17,7 @@ import (
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 const (
@@ -121,7 +122,6 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		Skills:       skillFlags,
 		All:          parsed.Bools[flagAll],
 		Enable:       parsed.Bools[flagEnable],
-		ProjectRefs:  libraryProjectRefs(),
 		Force:        parsed.Bools[flagForce],
 		Yes:          env.global.Yes,
 		DryRun:       env.global.DryRun,
@@ -136,7 +136,7 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		}
 	}
 
-	res, err := library.Add(ctx, opts)
+	res, err := syncer.Add(ctx, opts)
 	if err != nil {
 		if hasPartialAddResult(res) {
 			return handlePartialAddError(env, parsed, homeDir, res, err)

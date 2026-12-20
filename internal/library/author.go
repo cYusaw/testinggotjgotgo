@@ -66,7 +66,6 @@ type LinkOptions struct {
 	Force        bool
 	DryRun       bool
 	Now          func() time.Time
-	ProjectRefs  ProjectRefs
 }
 
 // LinkResult summarizes a completed, idempotent, or dry-run link operation.
@@ -524,17 +523,9 @@ func buildLinkDryRun(
 	replacing bool,
 	cfg *schema.Config,
 ) (LinkResult, error) {
+	_ = cfg
 	storePath := SkillStorePath(opts.HomeDir, storeName)
 	affected := []string{}
-
-	if replacing {
-		var err error
-
-		affected, err = affectedProjectsStrict(opts.HomeDir, storeName, cfg, opts.ProjectRefs)
-		if err != nil {
-			return LinkResult{}, err
-		}
-	}
 
 	res := LinkResult{
 		Skill:            storeName,
@@ -582,13 +573,8 @@ func executeLink(
 	replacing := preSnap.OnDisk || preSnap.InLock
 	now := resolveNow(opts.Now)
 
+	_ = cfg
 	affected := []string{}
-	if replacing {
-		affected, err = affectedProjectsStrict(opts.HomeDir, storeName, cfg, opts.ProjectRefs)
-		if err != nil {
-			return LinkResult{}, err
-		}
-	}
 
 	swapRes, err := swapLinkedEntry(opts.HomeDir, storeName, originalName, canonicalTarget, preSnap, replacing, now, lf)
 	if err != nil {

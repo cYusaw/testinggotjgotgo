@@ -73,7 +73,6 @@ type AddOptions struct {
 	Yes              bool
 	DryRun           bool
 	Now              func() time.Time
-	ProjectRefs      ProjectRefs
 	SelectCandidates func(candidates []DiscoveredSkill, existingNames map[string]struct{}) ([]SelectedCandidate, error)
 	ReviewRemote     func(review RemoteReviewSummary) error
 	BeforeLockHook   func() error
@@ -728,21 +727,12 @@ func buildAddDryRun(
 ) (AddResult, error) {
 	res := newAddResult(opts.DryRun, src)
 
+	_ = cfg
+
 	for _, p := range plans {
 		kind := lockKindForSource(src.parsed.Kind)
 
-		affected := []string{}
-
-		if p.overwrite {
-			var err error
-
-			affected, err = affectedProjectsStrict(opts.HomeDir, p.storeName, cfg, opts.ProjectRefs)
-			if err != nil {
-				return AddResult{}, err
-			}
-		}
-
-		res.Skills = append(res.Skills, buildAddSkillResult(opts.HomeDir, src, p, kind, "", affected))
+		res.Skills = append(res.Skills, buildAddSkillResult(opts.HomeDir, src, p, kind, "", []string{}))
 		res.Actions = append(res.Actions, buildAddItemActions(opts.HomeDir, p, "", true)...)
 	}
 
@@ -787,25 +777,7 @@ func executeAdd(
 	now := resolveNow(opts.Now)
 	res := newAddResult(false, src)
 
-	cfg, err := schema.LoadConfig(ConfigFilePath(opts.HomeDir))
-	if err != nil {
-		return AddResult{}, fmt.Errorf("reload config.json: %w", err)
-	}
-
 	affectedBySkill := make(map[string][]string, len(plans))
-
-	for _, p := range plans {
-		if !p.overwrite {
-			continue
-		}
-
-		affected, affErr := affectedProjectsStrict(opts.HomeDir, p.storeName, cfg, opts.ProjectRefs)
-		if affErr != nil {
-			return AddResult{}, affErr
-		}
-
-		affectedBySkill[p.storeName] = affected
-	}
 
 	for _, p := range plans {
 		kind := lockKindForSource(src.parsed.Kind)

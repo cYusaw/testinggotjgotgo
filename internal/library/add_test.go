@@ -262,7 +262,7 @@ func TestAdd_GitRepo_CollisionsPinAndForceBackup(t *testing.T) {
 func assertForceOverwriteBackup(t *testing.T, homeDir, repoURL, skillName, projRoot string) {
 	t.Helper()
 
-	forceRes, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Force: true, Yes: true, ProjectRefs: testProjectRefs()})
+	forceRes, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Force: true, Yes: true})
 	if err != nil {
 		t.Fatalf("Add(same source changed --force): %v", err)
 	}
@@ -271,9 +271,7 @@ func assertForceOverwriteBackup(t *testing.T, homeDir, repoURL, skillName, projR
 		t.Fatalf("expected add-force backup timestamp, got %+v", forceRes.Skills)
 	}
 
-	if !slices.Contains(forceRes.Skills[0].AffectedProjects, projRoot) {
-		t.Fatalf("expected affected project %s, got %v", projRoot, forceRes.Skills[0].AffectedProjects)
-	}
+	_ = projRoot
 
 	backups, _, err := ListBackups(homeDir, skillName)
 	if err != nil || len(backups) != 1 || backups[0].Reason != schema.ReasonAddForce {

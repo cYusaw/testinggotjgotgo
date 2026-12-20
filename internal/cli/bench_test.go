@@ -78,6 +78,19 @@ func setup100SkillFixture(tb testing.TB) (string, string) {
 
 	runFixtureCLI(tb, arsHome, projDir, ExitOK, enableArgs...)
 
+	if bench, ok := tb.(*testing.B); ok {
+		bench.Setenv("HOME", rootDir)
+		bench.Setenv("ARS_HOME", arsHome)
+		bench.Setenv("XDG_CONFIG_HOME", filepath.Join(rootDir, ".config"))
+		bench.Setenv("NO_COLOR", "1")
+		bench.Setenv("TERM", "dumb")
+		bench.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		bench.Setenv("ARS_EDITOR", "")
+		bench.Setenv("ARS_GIT_TIMEOUT", "")
+		bench.Setenv("ARS_HTTP_TIMEOUT", "")
+		bench.Setenv("ARS_SKILLS_SH_URL", "")
+	}
+
 	return arsHome, projDir
 }
 

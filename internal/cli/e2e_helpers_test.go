@@ -40,6 +40,9 @@ func TestMain(m *testing.M) {
 	}
 
 	arsTestBin = binPath
+	// Prevent host ARS_EDITOR from overriding config.json in parallel in-process TTY tests.
+	_ = os.Unsetenv("ARS_EDITOR")
+
 	code := m.Run()
 	_ = os.RemoveAll(tmpDir)
 

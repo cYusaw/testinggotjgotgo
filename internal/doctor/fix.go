@@ -5,22 +5,16 @@ package doctor
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/project"
-	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/storelock"
 )
 
 // tempLinkRandomBytes is the entropy length (16 hex chars) for atomic symlink
 // replacement temporary names.
-const tempLinkRandomBytes = 8
-
 // fixKind identifies a safe local doctor mutation.
 type fixKind int
 
@@ -183,93 +177,46 @@ func applySingleFix(ctx context.Context, st *runState, fx *pendingFix) (bool, st
 // applyUnlinkManaged re-verifies that fx.path is still a managed symlink
 // before unlinking it so unmanaged entries are never touched.
 func applyUnlinkManaged(storeDir string, fx *pendingFix) (bool, string, error) {
-	kind, _, err := fsx.ClassifyTargetEntry(fx.path, storeDir)
+	ok, detail, err := project.UnlinkManagedSymlink(storeDir, fx.path)
 	if err != nil {
-		return false, "", fmt.Errorf("re-classify %s: %w", fx.path, err)
+		return false, "", err
 	}
 
-	if kind == fsx.EntryMissing {
-		return true, "already removed " + fx.path, nil
+	if detail != "" {
+		return ok, detail, nil
 	}
 
-	if kind != fsx.EntryManaged && kind != fsx.EntryManagedDangling && kind != fsx.EntryManagedWrongDest {
-		return false, fmt.Sprintf("skipped %s (no longer a managed symlink)", fx.path), nil
-	}
-
-	if err := fsx.UnlinkOnly(fx.path); err != nil {
-		return false, "", fmt.Errorf("unlink %s: %w", fx.path, err)
-	}
-
-	return true, fx.description, nil
+	return ok, fx.description, nil
 }
 
 // applyCreateTargetSymlink re-verifies target containment under projectRoot
 // and creates a missing target symlink only if the entry is still absent.
 func applyCreateTargetSymlink(st *runState, fx *pendingFix) (bool, string, error) {
-	_, targetDir, err := project.ResolveContainedTargetDir(st.projectRoot, fx.target)
+	ok, detail, err := project.CreateTargetSymlink(st.projectRoot, fx.target, st.storeDir, fx.path, fx.dest)
 	if err != nil {
-		return false, "", fmt.Errorf("re-verify target %q: %w", fx.target, err)
+		return false, "", err
 	}
 
-	if err := os.MkdirAll(targetDir, 0o750); err != nil {
-		return false, "", fmt.Errorf("create target directory %s: %w", targetDir, err)
+	if detail != "" {
+		return ok, detail, nil
 	}
 
-	kind, _, err := fsx.ClassifyTargetEntry(fx.path, st.storeDir)
-	if err != nil {
-		return false, "", fmt.Errorf("re-classify %s: %w", fx.path, err)
-	}
-
-	if kind != fsx.EntryMissing {
-		return false, fmt.Sprintf("skipped %s (entry already exists as %s)", fx.path, kind), nil
-	}
-
-	if err := os.Symlink(fx.dest, fx.path); err != nil {
-		return false, "", fmt.Errorf("create symlink %s -> %s: %w", fx.path, fx.dest, err)
-	}
-
-	return true, fx.description, nil
+	return ok, fx.description, nil
 }
 
 // applyRepairManagedSymlink atomically replaces a mispointed managed symlink
 // via a sibling temporary symlink + rename after re-verifying it is managed.
 func applyRepairManagedSymlink(storeDir string, fx *pendingFix) (bool, string, error) {
-	kind, _, err := fsx.ClassifyTargetEntry(fx.path, storeDir)
+	ok, detail, err := project.RepairManagedSymlink(storeDir, fx.path, fx.dest)
 	if err != nil {
-		return false, "", fmt.Errorf("re-classify %s: %w", fx.path, err)
-	}
-
-	if kind != fsx.EntryManagedWrongDest {
-		return false, fmt.Sprintf("skipped %s (no longer a mispointed managed symlink)", fx.path), nil
-	}
-
-	if err := atomicReplaceSymlink(fx.path, fx.dest); err != nil {
 		return false, "", err
 	}
 
-	return true, fx.description, nil
-}
-
-// atomicReplaceSymlink creates a temporary sibling symlink pointing to dest
-// and renames it over linkPath so failure never leaves linkPath deleted.
-func atomicReplaceSymlink(linkPath, dest string) error {
-	var raw [tempLinkRandomBytes]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return fmt.Errorf("generate temporary symlink name: %w", err)
+	if detail != "" {
+		return ok, detail, nil
 	}
 
-	tmpPath := filepath.Join(filepath.Dir(linkPath), ".ars-link-tmp-"+hex.EncodeToString(raw[:]))
-	if err := os.Symlink(dest, tmpPath); err != nil {
-		return fmt.Errorf("create temporary symlink %s -> %s: %w", tmpPath, dest, err)
-	}
-
-	if err := os.Rename(tmpPath, linkPath); err != nil {
-		_ = os.Remove(tmpPath)
-
-		return fmt.Errorf("replace symlink %s -> %s: %w", linkPath, dest, err)
-	}
-
-	return nil
+	return ok, fx.description, nil
 }
 
 // applyRefreshGitHygiene rewrites the managed Git ignore block for the project
@@ -333,26 +280,21 @@ func applyRemoveOrphanedStaging(fx *pendingFix) (bool, string, error) {
 // applyStaleProjectFixes reloads projects.json under ~/.ars/.lock, removes all
 // stale project entries, and writes the updated registry atomically.
 func applyStaleProjectFixes(st *runState, indices []int) ([]string, error) {
-	projectsPath := filepath.Join(st.homeDir, project.ProjectsFilename)
-
-	pf, err := schema.LoadProjectsFile(projectsPath)
-	if err != nil {
-		return nil, fmt.Errorf("reload projects registry: %w", err)
+	keys := make([]string, 0, len(indices))
+	for _, idx := range indices {
+		keys = append(keys, st.findings[idx].fix.projectKey)
 	}
 
-	logs := make([]string, 0, len(indices))
+	removed, err := project.PruneStaleProjects(st.homeDir, keys)
+	if err != nil {
+		return nil, err
+	}
 
-	for _, idx := range indices {
-		key := st.findings[idx].fix.projectKey
-		delete(pf.Projects, key)
-
-		st.findings[idx].finding.Fixed = true
+	logs := make([]string, 0, len(removed))
+	for i, key := range removed {
+		st.findings[indices[i]].finding.Fixed = true
 
 		logs = append(logs, fmt.Sprintf("removed stale project %s from projects.json", key))
-	}
-
-	if err := schema.SaveProjectsFile(projectsPath, pf); err != nil {
-		return nil, fmt.Errorf("save projects registry: %w", err)
 	}
 
 	return logs, nil

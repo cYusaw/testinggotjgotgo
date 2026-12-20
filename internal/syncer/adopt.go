@@ -18,7 +18,6 @@ import (
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/gitx"
 	"github.com/not-lucky/ars/internal/library"
-	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/storelock"
@@ -455,7 +454,7 @@ func handleDryRunIntraBatchConflict(
 		return true
 
 	case library.ConflictRename:
-		renamed := nextDryRunRename(u.Name, dryRunReserved)
+		renamed := library.NextAvailableRename(u.Name, dryRunReserved)
 		dryRunReserved[renamed] = struct{}{}
 		dryRunNames[renamed] = hash
 
@@ -515,22 +514,6 @@ func handleDryRunIntraBatchConflict(
 }
 
 // nextDryRunRename picks the first free valid <base>-N suffix not in reserved,
-// truncating base as needed to stay within the 64-character store-name limit.
-func nextDryRunRename(base string, reserved map[string]struct{}) string {
-	for n := 2; ; n++ {
-		suffix := fmt.Sprintf("-%d", n)
-		prefix := base
-
-		if len(prefix)+len(suffix) > naming.MaxIdentifierLength {
-			prefix = strings.TrimRight(prefix[:naming.MaxIdentifierLength-len(suffix)], "-")
-		}
-
-		cand := prefix + suffix
-		if _, taken := reserved[cand]; !taken && naming.ValidateSkillName(cand) == nil {
-			return cand
-		}
-	}
-}
 
 // loadDryRunReservedStoreNames pre-populates the reserved skill-name set from
 // the store and lockfile when --dry-run is active.

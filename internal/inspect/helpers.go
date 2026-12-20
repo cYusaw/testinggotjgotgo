@@ -206,66 +206,18 @@ func formatVersion(entry schema.LockEntry, hasEntry, locallyEdited bool) string 
 // differs from the contentHash recorded in lock.json. Missing or non-directory
 // entries return (false, nil); unexpected stat or hashing errors are returned.
 func isLocallyEdited(storePath string, entry schema.LockEntry) (bool, error) {
-	if entry.Kind != schema.KindGit || entry.ContentHash == "" {
-		return false, nil
-	}
-
-	info, err := os.Lstat(storePath)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		}
-
-		return false, fmt.Errorf("lstat %s: %w", storePath, err)
-	}
-
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return false, nil
-	}
-
-	actual, err := fsx.HashSkillDir(storePath)
-	if err != nil {
-		return false, fmt.Errorf("hash skill directory %s: %w", storePath, err)
-	}
-
-	return actual != entry.ContentHash, nil
+	return project.IsGitSkillLocallyEdited(storePath, entry)
 }
 
 // isDanglingLinked reports whether a linked skill's store symlink points to a
 // missing or non-directory external path, along with its raw link target.
 func isDanglingLinked(storePath string, entry schema.LockEntry) (bool, string, error) {
-	if entry.Kind != schema.KindLinked {
-		return false, "", nil
-	}
-
-	info, err := os.Lstat(storePath)
+	broken, rawTarget, _, err := project.CheckLinkedSkillStatus(storePath, entry)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, "", nil
-		}
-
-		return false, "", fmt.Errorf("lstat linked skill %s: %w", storePath, err)
+		return false, "", err
 	}
 
-	if info.Mode()&os.ModeSymlink == 0 {
-		return false, "", nil
-	}
-
-	rawTarget, err := os.Readlink(storePath)
-	if err != nil {
-		return false, "", fmt.Errorf("readlink %s: %w", storePath, err)
-	}
-
-	targetInfo, statErr := os.Stat(storePath)
-	if statErr != nil {
-		if errors.Is(statErr, fs.ErrNotExist) {
-			return true, cmp.Or(rawTarget, entry.Path), nil
-		}
-
-		return false, "", fmt.Errorf("stat linked target %s: %w", storePath, statErr)
-	}
-
-	if !targetInfo.IsDir() {
+	if broken {
 		return true, cmp.Or(rawTarget, entry.Path), nil
 	}
 

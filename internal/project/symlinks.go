@@ -5,6 +5,8 @@
 package project
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -333,12 +335,8 @@ func repairManagedSymlink(
 	res *LinkResult,
 ) error {
 	if !dryRun {
-		if err := fsx.UnlinkOnly(linkPath); err != nil {
-			return fmt.Errorf("unlink mispointed symlink %s: %w", linkPath, err)
-		}
-
-		if err := os.Symlink(wantDest, linkPath); err != nil {
-			return fmt.Errorf("recreate symlink %s -> %s: %w", linkPath, wantDest, err)
+		if err := atomicReplaceSymlink(linkPath, wantDest); err != nil {
+			return err
 		}
 	}
 
@@ -923,4 +921,99 @@ func PreviewSkillLinksForManifest(
 	}
 
 	return PreviewSkillLinks(projectRoot, homeDir, m.Targets, skillName)
+}
+
+const tempLinkRandomBytes = 8
+
+// atomicReplaceSymlink creates a temporary sibling symlink pointing to dest
+// and renames it over linkPath so failure never leaves linkPath deleted.
+func atomicReplaceSymlink(linkPath, dest string) error {
+	var raw [tempLinkRandomBytes]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Errorf("generate temporary symlink name: %w", err)
+	}
+
+	tmpPath := filepath.Join(filepath.Dir(linkPath), ".ars-link-tmp-"+hex.EncodeToString(raw[:]))
+	if err := os.Symlink(dest, tmpPath); err != nil {
+		return fmt.Errorf("create temporary symlink %s -> %s: %w", tmpPath, dest, err)
+	}
+
+	if err := os.Rename(tmpPath, linkPath); err != nil {
+		_ = os.Remove(tmpPath)
+
+		return fmt.Errorf("replace symlink %s -> %s: %w", linkPath, dest, err)
+	}
+
+	return nil
+}
+
+// CreateTargetSymlink verifies target containment under projectRoot, ensures
+// the target directory exists, and creates linkPath -> destPath only if the
+// entry is currently absent.
+func CreateTargetSymlink(projectRoot, target, storeDir, linkPath, destPath string) (bool, string, error) {
+	_, targetDir, err := ResolveContainedTargetDir(projectRoot, target)
+	if err != nil {
+		return false, "", fmt.Errorf("re-verify target %q: %w", target, err)
+	}
+
+	if err := os.MkdirAll(targetDir, 0o750); err != nil {
+		return false, "", fmt.Errorf("create target directory %s: %w", targetDir, err)
+	}
+
+	kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
+	if err != nil {
+		return false, "", fmt.Errorf("re-classify %s: %w", linkPath, err)
+	}
+
+	if kind != fsx.EntryMissing {
+		return false, fmt.Sprintf("skipped %s (entry already exists as %s)", linkPath, kind), nil
+	}
+
+	if err := os.Symlink(destPath, linkPath); err != nil {
+		return false, "", fmt.Errorf("create symlink %s -> %s: %w", linkPath, destPath, err)
+	}
+
+	return true, "", nil
+}
+
+// RepairManagedSymlink atomically replaces a mispointed managed symlink via a
+// sibling temporary symlink + rename after re-verifying it is still mispointed.
+func RepairManagedSymlink(storeDir, linkPath, destPath string) (bool, string, error) {
+	kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
+	if err != nil {
+		return false, "", fmt.Errorf("re-classify %s: %w", linkPath, err)
+	}
+
+	if kind != fsx.EntryManagedWrongDest {
+		return false, fmt.Sprintf("skipped %s (no longer a mispointed managed symlink)", linkPath), nil
+	}
+
+	if err := atomicReplaceSymlink(linkPath, destPath); err != nil {
+		return false, "", err
+	}
+
+	return true, "", nil
+}
+
+// UnlinkManagedSymlink re-verifies that linkPath is an ars-managed symlink
+// before unlinking it via fsx.UnlinkOnly. Missing entries return (true, detail, nil).
+func UnlinkManagedSymlink(storeDir, linkPath string) (bool, string, error) {
+	kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
+	if err != nil {
+		return false, "", fmt.Errorf("re-classify %s: %w", linkPath, err)
+	}
+
+	if kind == fsx.EntryMissing {
+		return true, "already removed " + linkPath, nil
+	}
+
+	if !isManagedKind(kind) {
+		return false, fmt.Sprintf("skipped %s (no longer a managed symlink)", linkPath), nil
+	}
+
+	if err := fsx.UnlinkOnly(linkPath); err != nil {
+		return false, "", fmt.Errorf("unlink %s: %w", linkPath, err)
+	}
+
+	return true, "", nil
 }

@@ -87,30 +87,16 @@ func checkBrokenLinkedSkills(st *runState, storeEntries map[string]os.DirEntry) 
 
 		storePath := filepath.Join(st.storeDir, name)
 
-		info, err := os.Lstat(storePath)
+		broken, target, targetNonDir, err := project.CheckLinkedSkillStatus(storePath, entry)
 		if err != nil {
-			if isNotExist(err) {
-				continue
-			}
-
-			return fmt.Errorf("lstat store entry %s: %w", storePath, err)
+			return err
 		}
 
-		if info.Mode()&os.ModeSymlink == 0 {
+		if !broken {
 			continue
 		}
 
-		targetInfo, statErr := os.Stat(storePath)
-		if statErr == nil && targetInfo.IsDir() {
-			continue
-		}
-
-		if statErr != nil && !isNotExist(statErr) {
-			return fmt.Errorf("stat linked skill %s: %w", storePath, statErr)
-		}
-
-		target, _ := os.Readlink(storePath)
-		msg := formatBrokenLinkedMessage(name, target, statErr == nil)
+		msg := formatBrokenLinkedMessage(name, target, targetNonDir)
 
 		st.addFinding(CheckFinding{
 			Check:    CheckBrokenLinkedSkill,
@@ -198,25 +184,12 @@ func checkLocallyEditedGitSkills(ctx context.Context, st *runState, storeEntries
 
 		storePath := filepath.Join(st.storeDir, name)
 
-		info, err := os.Lstat(storePath)
+		edited, err := project.IsGitSkillLocallyEdited(storePath, entry)
 		if err != nil {
-			if isNotExist(err) {
-				continue
-			}
-
-			return fmt.Errorf("lstat git skill %s: %w", storePath, err)
+			return err
 		}
 
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			continue
-		}
-
-		actualHash, err := fsx.HashSkillDir(storePath)
-		if err != nil {
-			return fmt.Errorf("hash git skill %q: %w", name, err)
-		}
-
-		if actualHash != entry.ContentHash {
+		if edited {
 			st.addFinding(CheckFinding{
 				Check:    CheckLocallyEditedGitSkill,
 				Severity: SeverityInfo,
@@ -325,54 +298,33 @@ func checkRegisteredProjects(st *runState) {
 // root/manifest (stale-project-entry) or unreadable/corrupt ars.json
 // (corrupt-registered-manifest).
 func inspectRegisteredProject(st *runState, root string) {
-	rootInfo, rootErr := os.Stat(root)
-	if rootErr != nil {
-		if isNotExist(rootErr) {
-			recordStaleProjectEntry(st, root)
+	insp := project.InspectRegisteredProject(root)
 
-			return
-		}
-
+	switch insp.Status {
+	case project.ProjectStatusValid:
+		return
+	case project.ProjectStatusStale:
+		recordStaleProjectEntry(st, root)
+	case project.ProjectStatusRootUnreadable:
 		st.addFinding(CheckFinding{
 			Check:    CheckCorruptRegisteredManifest,
 			Severity: SeverityWarning,
-			Message:  fmt.Sprintf("registered project %s is unreadable: %v", root, rootErr),
+			Message:  fmt.Sprintf("registered project %s is unreadable: %v", root, insp.Err),
 			Hint:     fmt.Sprintf("Fix permissions on %s.", root),
 		}, nil)
-
-		return
-	}
-
-	if !rootInfo.IsDir() {
-		recordStaleProjectEntry(st, root)
-
-		return
-	}
-
-	manifestPath := filepath.Join(root, project.ManifestFilename)
-	if _, err := os.Lstat(manifestPath); err != nil {
-		if isNotExist(err) {
-			recordStaleProjectEntry(st, root)
-
-			return
-		}
-
+	case project.ProjectStatusManifestUnreadable:
 		st.addFinding(CheckFinding{
 			Check:    CheckCorruptRegisteredManifest,
 			Severity: SeverityWarning,
-			Message:  fmt.Sprintf("registered project manifest %s is unreadable: %v", manifestPath, err),
-			Hint:     fmt.Sprintf("Fix permissions or repair %s.", manifestPath),
+			Message:  fmt.Sprintf("registered project manifest %s is unreadable: %v", insp.ManifestPath, insp.Err),
+			Hint:     fmt.Sprintf("Fix permissions or repair %s.", insp.ManifestPath),
 		}, nil)
-
-		return
-	}
-
-	if _, err := schema.LoadManifest(manifestPath); err != nil {
+	case project.ProjectStatusManifestCorrupt:
 		st.addFinding(CheckFinding{
 			Check:    CheckCorruptRegisteredManifest,
 			Severity: SeverityWarning,
-			Message:  fmt.Sprintf("registered project manifest %s is corrupt: %v", manifestPath, err),
-			Hint:     fmt.Sprintf("Inspect and repair %s.", manifestPath),
+			Message:  fmt.Sprintf("registered project manifest %s is corrupt: %v", insp.ManifestPath, insp.Err),
+			Hint:     fmt.Sprintf("Inspect and repair %s.", insp.ManifestPath),
 		}, nil)
 	}
 }

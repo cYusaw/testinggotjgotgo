@@ -788,7 +788,7 @@ func buildImportPlan(
 	selectedTargets map[string]string,
 ) ([]importPlanItem, error) {
 	liveByName, liveByHash := computeLiveStoreHashes(opts.HomeDir, lf)
-	reserved := buildReservedStoreNames(opts.HomeDir, lf)
+	reserved := BuildReservedStoreNames(opts.HomeDir, lf)
 
 	if err := checkDuplicateImportNames(selected, opts.NameOverride); err != nil {
 		return nil, err
@@ -973,7 +973,7 @@ func resolveImportConflictItem(
 
 	if mode == ConflictModeUnset {
 		if opts.ResolveConflict != nil && !opts.DryRun {
-			suggested := nextAvailableRename(item.finalName, reserved)
+			suggested := NextAvailableRename(item.finalName, reserved)
 			existingKind := lf.Skills[item.finalName].Kind
 
 			var err error
@@ -1034,7 +1034,7 @@ func applyImportRename(
 	reserved map[string]struct{},
 ) (importPlanItem, error) {
 	if chosenName == "" {
-		chosenName = nextAvailableRename(item.finalName, reserved)
+		chosenName = NextAvailableRename(item.finalName, reserved)
 	}
 
 	if err := naming.ValidateSkillName(chosenName); err != nil {
@@ -1066,7 +1066,7 @@ func applyImportRename(
 func computeLiveStoreHashes(homeDir string, lf *schema.LockFile) (map[string]string, map[string]string) {
 	byName := make(map[string]string)
 	byHash := make(map[string]string)
-	names := buildReservedStoreNames(homeDir, lf)
+	names := BuildReservedStoreNames(homeDir, lf)
 
 	for _, name := range slices.Sorted(maps.Keys(names)) {
 		storePath := SkillStorePath(homeDir, name)
@@ -1090,9 +1090,9 @@ func computeLiveStoreHashes(homeDir string, lf *schema.LockFile) (map[string]str
 	return byName, byHash
 }
 
-// buildReservedStoreNames returns the set of all store names currently present
+// BuildReservedStoreNames returns the set of all store names currently present
 // in lock.json or on disk under ~/.ars/store/.
-func buildReservedStoreNames(homeDir string, lf *schema.LockFile) map[string]struct{} {
+func BuildReservedStoreNames(homeDir string, lf *schema.LockFile) map[string]struct{} {
 	reserved := make(map[string]struct{})
 
 	if lf != nil {
@@ -1111,8 +1111,8 @@ func buildReservedStoreNames(homeDir string, lf *schema.LockFile) map[string]str
 	return reserved
 }
 
-// nextAvailableRename returns the first unused <base>-2, <base>-3, ... name.
-func nextAvailableRename(base string, reserved map[string]struct{}) string {
+// NextAvailableRename returns the first unused <base>-2, <base>-3, ... name.
+func NextAvailableRename(base string, reserved map[string]struct{}) string {
 	for n := 2; ; n++ {
 		suffix := fmt.Sprintf("-%d", n)
 		prefix := base

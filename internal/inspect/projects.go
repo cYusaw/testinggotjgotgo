@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 
@@ -100,24 +99,21 @@ func inspectRegisteredProject(
 		LastSynced: lastSynced,
 	}
 
-	dirInfo, dirErr := os.Stat(root)
-	if dirErr != nil || !dirInfo.IsDir() {
-		return status, nil //nolint:nilerr // missing project directory is reported as Exists=false
-	}
-
-	manifestPath := filepath.Join(root, project.ManifestFilename)
-	if _, statErr := os.Lstat(manifestPath); statErr != nil {
-		return status, nil //nolint:nilerr // missing ars.json is reported as Exists=false
+	insp := project.InspectRegisteredProject(root)
+	if insp.Status == project.ProjectStatusStale ||
+		insp.Status == project.ProjectStatusRootUnreadable ||
+		insp.Status == project.ProjectStatusManifestUnreadable {
+		return status, nil
 	}
 
 	status.Exists = true
 
-	manifest, err := schema.LoadManifest(manifestPath)
-	if err != nil {
-		return status, nil //nolint:nilerr // corrupt ars.json is reported as Valid=false
+	if insp.Status != project.ProjectStatusValid {
+		return status, nil
 	}
 
 	status.Valid = true
+	manifest := insp.Manifest
 
 	res := project.ResolveActive(manifest, cfg)
 	status.ActiveCount = len(res.Active)

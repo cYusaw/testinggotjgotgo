@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 )
 
@@ -68,6 +70,7 @@ func runImport(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		Force:        parsed.Bools[flagForce],
 		DryRun:       env.global.DryRun,
 		ProjectRefs:  libraryProjectRefs(),
+		ProjectOps:   libraryImportProjectOps(),
 		OnConflict:   library.ConflictMode(parsed.Strings[flagOnConflict]),
 	}
 
@@ -89,7 +92,21 @@ func runImport(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return mapImportError(env, err)
 	}
 
-	return writeImportOutput(env, res)
+	var enableOut enableOutcome
+
+	if opts.Enable && !opts.Move && !opts.SkipProjectUpdate {
+		projectRoot, _ := findOptionalProjectRootForCLI(env.global)
+		skillNames, skillKinds := importSkillNamesAndKinds(res)
+
+		var enErr error
+
+		enableOut, enErr = applyAddEnableForCLI(ctx, homeDir, projectRoot, true, env.global.DryRun, skillNames, skillKinds)
+		if enErr != nil {
+			return mapImportError(env, enErr)
+		}
+	}
+
+	return writeImportOutput(env, res, enableOut)
 }
 
 // validateImportFlags checks positional arguments and flag combinations for
@@ -336,9 +353,9 @@ func mapImportUsageError(err error) error {
 }
 
 // writeImportOutput renders JSON or human-readable output for "ars import".
-func writeImportOutput(env *runEnv, res library.ImportResult) error {
+func writeImportOutput(env *runEnv, res library.ImportResult, enableOut enableOutcome) error {
 	emitVerboseLibraryActions(env, res.Actions, res.DryRun)
-	emitVerboseSymlinkActions(env, res.SymlinkActions)
+	emitVerboseSymlinkActions(env, toProjectSymlinkActions(res.SymlinkActions))
 	emitVerboseExcludeSkippedNoGit(env, res.ExcludeSkippedNoGit)
 
 	errMsgs := collectImportErrors(res)
@@ -346,15 +363,15 @@ func writeImportOutput(env *runEnv, res library.ImportResult) error {
 
 	if env.global.JSON {
 		envelope := NewMutatingEnvelope("import", res.DryRun)
-		envelope.Actions = append(toLibraryActionItems(res.Actions), toActionItems(res.SymlinkActions)...)
+		envelope.Actions = append(toLibraryActionItems(res.Actions), toActionItems(toProjectSymlinkActions(res.SymlinkActions))...)
 		envelope.Warnings = append(envelope.Warnings, res.Warnings...)
 
-		if res.OutsideProjectHint != "" {
-			envelope.Warnings = append(envelope.Warnings, res.OutsideProjectHint)
+		if enableOut.OutsideProjectHint != "" {
+			envelope.Warnings = append(envelope.Warnings, enableOut.OutsideProjectHint)
 		}
 
-		if res.EnableResult != nil {
-			for _, note := range res.EnableResult.PortabilityNotes {
+		if enableOut.Result != nil {
+			for _, note := range enableOut.Result.PortabilityNotes {
 				envelope.Warnings = append(
 					envelope.Warnings,
 					fmt.Sprintf(
@@ -382,7 +399,7 @@ func writeImportOutput(env *runEnv, res library.ImportResult) error {
 	emitWorktreeWarning(env, res.WorktreeWarning)
 
 	if !env.global.Quiet {
-		if err := writeImportHumanSummary(env, res); err != nil {
+		if err := writeImportHumanSummary(env, res, enableOut); err != nil {
 			return err
 		}
 	}
@@ -416,7 +433,7 @@ func collectImportErrors(res library.ImportResult) []string {
 
 // writeImportHumanSummary writes human-readable per-skill import results and
 // warnings.
-func writeImportHumanSummary(env *runEnv, res library.ImportResult) error {
+func writeImportHumanSummary(env *runEnv, res library.ImportResult, enableOut enableOutcome) error {
 	prefix := ""
 	if res.DryRun {
 		prefix = dryRunPrefix
@@ -433,14 +450,14 @@ func writeImportHumanSummary(env *runEnv, res library.ImportResult) error {
 		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 	}
 
-	if res.OutsideProjectHint != "" {
-		if _, err := fmt.Fprintf(env.stdout, "Hint: %s\n", res.OutsideProjectHint); err != nil {
+	if enableOut.OutsideProjectHint != "" {
+		if _, err := fmt.Fprintf(env.stdout, "Hint: %s\n", enableOut.OutsideProjectHint); err != nil {
 			return fmt.Errorf("write outside-project hint: %w", err)
 		}
 	}
 
-	if res.EnableResult != nil {
-		for _, note := range res.EnableResult.PortabilityNotes {
+	if enableOut.Result != nil {
+		for _, note := range enableOut.Result.PortabilityNotes {
 			_, _ = fmt.Fprintf(
 				env.stderr,
 				"Note: '%s' is %s (no remote source); teammates cannot install it via 'ars sync --fetch'.\n",
@@ -475,4 +492,68 @@ func formatImportSkillLine(prefix string, s library.ImportSkillResult) string {
 	default:
 		return fmt.Sprintf("%sImported %s", prefix, s.Skill)
 	}
+}
+
+func libraryImportProjectOps() library.ImportProjectOps {
+	return library.ImportProjectOps{
+		FindProjectRoot:           project.FindProjectRoot,
+		IsNotInProject:            func(err error) bool { return errors.Is(err, project.ErrNotInProject) },
+		ResolveContainedTargetDir: project.ResolveContainedTargetDir,
+		ActivateImportedSkills: func(
+			ctx context.Context,
+			projectRoot, manifestPath, homeDir string,
+			manifest *schema.Manifest,
+			cfg *schema.Config,
+			lf *schema.LockFile,
+			skills []string,
+			now time.Time,
+		) (library.MoveActivationResult, error) {
+			projRes, err := project.ActivateImportedSkills(ctx, projectRoot, manifestPath, homeDir, manifest, cfg, lf, skills, now)
+			if err != nil {
+				return library.MoveActivationResult{}, err
+			}
+
+			actions := make([]library.MoveSymlinkAction, len(projRes.SymlinkActions))
+			for i, a := range projRes.SymlinkActions {
+				actions[i] = library.MoveSymlinkAction{Kind: a.Kind, Target: a.Target, Skill: a.Skill, LinkPath: a.LinkPath, Detail: a.Detail}
+			}
+
+			conflicts := make([]library.MoveSymlinkConflict, len(projRes.Conflicts))
+			for i, c := range projRes.Conflicts {
+				conflicts[i] = library.MoveSymlinkConflict{Target: c.Target, Skill: c.Skill, LinkPath: c.LinkPath, EntryKind: c.EntryKind, Hint: c.Hint}
+			}
+
+			return library.MoveActivationResult{
+				SymlinkActions:      actions,
+				Conflicts:           conflicts,
+				WorktreeWarning:     projRes.WorktreeWarning,
+				ExcludeSkippedNoGit: projRes.ExcludeSkippedNoGit,
+			}, nil
+		},
+	}
+}
+
+func toProjectSymlinkActions(in []library.MoveSymlinkAction) []project.SymlinkAction {
+	out := make([]project.SymlinkAction, len(in))
+	for i, a := range in {
+		out[i] = project.SymlinkAction{Kind: a.Kind, Target: a.Target, Skill: a.Skill, LinkPath: a.LinkPath, Detail: a.Detail}
+	}
+
+	return out
+}
+
+func importSkillNamesAndKinds(res library.ImportResult) ([]string, map[string]schema.SkillKind) {
+	names := make([]string, 0, len(res.Skills))
+	kinds := make(map[string]schema.SkillKind, len(res.Skills))
+
+	for _, s := range res.Skills {
+		if s.Status == library.ImportStatusSkipped {
+			continue
+		}
+
+		names = append(names, s.Skill)
+		kinds[s.Skill] = s.Kind
+	}
+
+	return names, kinds
 }

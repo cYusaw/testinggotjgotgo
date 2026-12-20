@@ -1,6 +1,7 @@
 package library_test
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -93,8 +94,8 @@ func TestImportCopyModeAndEnable(t *testing.T) {
 		t.Fatalf("unexpected skills result: %+v", res.Skills)
 	}
 
-	if res.OutsideProjectHint == "" {
-		t.Fatal("expected OutsideProjectHint when --enable runs outside a project")
+	if res.OutsideProjectHint != "" {
+		t.Fatalf("library.Import must not set OutsideProjectHint directly, got %q", res.OutsideProjectHint)
 	}
 
 	lf, err := schema.LoadLockFile(library.LockFilePath(homeDir))
@@ -153,8 +154,8 @@ func TestImportLiveHashDeduplication(t *testing.T) {
 			t.Fatalf("expected deduplication to alpha, got %+v", res.Skills)
 		}
 
-		if !res.Enabled {
-			t.Fatal("expected --enable to activate deduplicated skill in project")
+		if res.Enabled {
+			t.Fatal("library.Import must not enable directly")
 		}
 	})
 
@@ -168,6 +169,7 @@ func TestImportLiveHashDeduplication(t *testing.T) {
 			HomeDir:     homeDir,
 			Path:        gammaDir,
 			Move:        true,
+			ProjectOps:  testImportProjectOps(),
 			ProjectRoot: projDir,
 			Yes:         true,
 		})
@@ -219,6 +221,7 @@ func TestImportMoveGitTrackedGuardAndOmitSourcePath(t *testing.T) {
 		HomeDir:     homeDir,
 		Path:        targetPath,
 		Move:        true,
+		ProjectOps:  testImportProjectOps(),
 		ProjectRoot: projDir,
 	})
 
@@ -236,6 +239,7 @@ func TestImportMoveGitTrackedGuardAndOmitSourcePath(t *testing.T) {
 		HomeDir:     homeDir,
 		Path:        targetPath,
 		Move:        true,
+		ProjectOps:  testImportProjectOps(),
 		Yes:         true,
 		ProjectRoot: projDir,
 	})
@@ -254,6 +258,7 @@ func TestImportMoveGitTrackedGuardAndOmitSourcePath(t *testing.T) {
 		HomeDir:     homeDir,
 		Path:        targetPath,
 		Move:        true,
+		ProjectOps:  testImportProjectOps(),
 		Yes:         true,
 		ProjectRoot: projDir,
 	})
@@ -384,6 +389,7 @@ func TestImportMoveOutsideTargetRejected(t *testing.T) {
 		HomeDir:     homeDir,
 		Path:        outsideSkill,
 		Move:        true,
+		ProjectOps:  testImportProjectOps(),
 		ProjectRoot: projDir,
 	})
 	if _, ok := errors.AsType[*library.ImportMoveOutsideTargetError](err); !ok {
@@ -495,6 +501,7 @@ func TestImportMoveDryRunMultiTargetLinksAndPreservesDedupKind(t *testing.T) {
 		HomeDir:     homeDir,
 		Path:        skillDir,
 		Move:        true,
+		ProjectOps:  testImportProjectOps(),
 		DryRun:      true,
 		ProjectRoot: projDir,
 	})
@@ -532,6 +539,7 @@ func TestImportMovePreflightUnwritableManifestPreservesStoreAndOriginal(t *testi
 		HomeDir:     homeDir,
 		Path:        skillDir,
 		Move:        true,
+		ProjectOps:  testImportProjectOps(),
 		Yes:         true,
 		ProjectRoot: projDir,
 	})
@@ -545,5 +553,44 @@ func TestImportMovePreflightUnwritableManifestPreservesStoreAndOriginal(t *testi
 
 	if _, statErr := os.Lstat(library.SkillStorePath(homeDir, "ro-skill")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatal("store must not be mutated when move preflight fails")
+	}
+}
+
+func testImportProjectOps() library.ImportProjectOps {
+	return library.ImportProjectOps{
+		FindProjectRoot:           project.FindProjectRoot,
+		IsNotInProject:            func(err error) bool { return errors.Is(err, project.ErrNotInProject) },
+		ResolveContainedTargetDir: project.ResolveContainedTargetDir,
+		ActivateImportedSkills: func(
+			ctx context.Context,
+			projectRoot, manifestPath, homeDir string,
+			manifest *schema.Manifest,
+			cfg *schema.Config,
+			lf *schema.LockFile,
+			skills []string,
+			now time.Time,
+		) (library.MoveActivationResult, error) {
+			projRes, err := project.ActivateImportedSkills(ctx, projectRoot, manifestPath, homeDir, manifest, cfg, lf, skills, now)
+			if err != nil {
+				return library.MoveActivationResult{}, err
+			}
+
+			actions := make([]library.MoveSymlinkAction, len(projRes.SymlinkActions))
+			for i, a := range projRes.SymlinkActions {
+				actions[i] = library.MoveSymlinkAction{Kind: a.Kind, Target: a.Target, Skill: a.Skill, LinkPath: a.LinkPath, Detail: a.Detail}
+			}
+
+			conflicts := make([]library.MoveSymlinkConflict, len(projRes.Conflicts))
+			for i, c := range projRes.Conflicts {
+				conflicts[i] = library.MoveSymlinkConflict{Target: c.Target, Skill: c.Skill, LinkPath: c.LinkPath, EntryKind: c.EntryKind, Hint: c.Hint}
+			}
+
+			return library.MoveActivationResult{
+				SymlinkActions:      actions,
+				Conflicts:           conflicts,
+				WorktreeWarning:     projRes.WorktreeWarning,
+				ExcludeSkippedNoGit: projRes.ExcludeSkippedNoGit,
+			}, nil
+		},
 	}
 }

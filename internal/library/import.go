@@ -21,7 +21,6 @@ import (
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/gitx"
 	"github.com/not-lucky/ars/internal/naming"
-	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/storelock"
 )
@@ -145,6 +144,52 @@ type ConflictResolverFunc func(
 	reserved map[string]struct{},
 ) (ConflictMode, string, error)
 
+// MoveSymlinkAction records one planned or applied symlink mutation during
+// import --move.
+type MoveSymlinkAction struct {
+	Kind     string
+	Target   string
+	Skill    string
+	LinkPath string
+	Detail   string
+}
+
+// MoveSymlinkConflict records an unmanaged entry blocking symlink creation
+// during import --move.
+type MoveSymlinkConflict struct {
+	Target    string
+	Skill     string
+	LinkPath  string
+	EntryKind fsx.EntryKind
+	Hint      string
+}
+
+// MoveActivationResult holds the project-side outcome of activating imported
+// skills during import --move.
+type MoveActivationResult struct {
+	SymlinkActions      []MoveSymlinkAction
+	Conflicts           []MoveSymlinkConflict
+	WorktreeWarning     string
+	ExcludeSkippedNoGit bool
+}
+
+// ImportProjectOps supplies optional project-level callbacks for import --move
+// so internal/library does not import internal/project.
+type ImportProjectOps struct {
+	FindProjectRoot           func(startDir string) (string, error)
+	IsNotInProject            func(err error) bool
+	ResolveContainedTargetDir func(projectRoot, rawTarget string) (norm, absTarget string, err error)
+	ActivateImportedSkills    func(
+		ctx context.Context,
+		projectRoot, manifestPath, homeDir string,
+		manifest *schema.Manifest,
+		cfg *schema.Config,
+		lf *schema.LockFile,
+		skills []string,
+		now time.Time,
+	) (MoveActivationResult, error)
+}
+
 // ImportOptions configures an Import operation.
 type ImportOptions struct {
 	HomeDir           string
@@ -163,6 +208,7 @@ type ImportOptions struct {
 	OmitSourcePath    bool
 	SkipProjectUpdate bool
 	ProjectRefs       ProjectRefs
+	ProjectOps        ImportProjectOps
 	Now               func() time.Time
 	ConfirmGitTracked func(trackedPaths []string) error
 	ResolveConflict   ConflictResolverFunc
@@ -190,13 +236,12 @@ type ImportResult struct {
 	Enabled             bool
 	Skills              []ImportSkillResult
 	SkippedCount        int
-	EnableResult        *project.ActivateResult
 	OutsideProjectHint  string
 	WorktreeWarning     string
 	ExcludeSkippedNoGit bool
 	Actions             []Action
-	SymlinkActions      []project.SymlinkAction
-	Conflicts           []project.SymlinkConflict
+	SymlinkActions      []MoveSymlinkAction
+	Conflicts           []MoveSymlinkConflict
 	Warnings            []string
 	Errors              []string
 }
@@ -268,8 +313,8 @@ func newImportResult(opts ImportOptions) ImportResult {
 		Moved:          opts.Move,
 		Skills:         make([]ImportSkillResult, 0),
 		Actions:        make([]Action, 0),
-		SymlinkActions: make([]project.SymlinkAction, 0),
-		Conflicts:      make([]project.SymlinkConflict, 0),
+		SymlinkActions: make([]MoveSymlinkAction, 0),
+		Conflicts:      make([]MoveSymlinkConflict, 0),
 		Warnings:       make([]string, 0),
 		Errors:         make([]string, 0),
 	}
@@ -405,7 +450,7 @@ func prepareMoveContext(opts ImportOptions, absPath string) (*moveProjectContext
 
 	targetDirs := make(map[string]string, len(manifest.Targets))
 	for _, t := range manifest.Targets {
-		norm, absTarget, err := project.ResolveContainedTargetDir(root, t)
+		norm, absTarget, err := opts.ProjectOps.ResolveContainedTargetDir(root, t)
 		if err != nil {
 			return nil, err
 		}
@@ -448,9 +493,9 @@ func resolveMoveProjectRoot(opts ImportOptions) (string, error) {
 		base = wd
 	}
 
-	found, err := project.FindProjectRoot(base)
+	found, err := opts.ProjectOps.FindProjectRoot(base)
 	if err != nil {
-		if errors.Is(err, project.ErrNotInProject) {
+		if opts.ProjectOps.IsNotInProject != nil && opts.ProjectOps.IsNotInProject(err) {
 			return "", &ImportMoveOutsideTargetError{Path: opts.Path, InProject: false}
 		}
 
@@ -1176,7 +1221,7 @@ func finishImportDryRun(
 			}
 
 			for _, target := range moveCtx.targets {
-				res.SymlinkActions = append(res.SymlinkActions, project.SymlinkAction{
+				res.SymlinkActions = append(res.SymlinkActions, MoveSymlinkAction{
 					Kind:     "link",
 					Target:   target + "/" + item.finalName,
 					Skill:    item.finalName,
@@ -1187,42 +1232,9 @@ func finishImportDryRun(
 		}
 
 		res.Enabled = true
-	} else if opts.Enable && !opts.Move && len(importedNames) > 0 {
-		res = applyImportEnableDryRun(opts, importedNames, res)
 	}
 
 	return res, nil
-}
-
-// applyImportEnableDryRun previews --enable activation for dry-run imports.
-func applyImportEnableDryRun(
-	opts ImportOptions,
-	skills []string,
-	res ImportResult,
-) ImportResult {
-	root := opts.ProjectRoot
-	if root == "" {
-		found, err := project.FindProjectRoot(cmp.Or(opts.Cwd, "."))
-		if err != nil {
-			res.OutsideProjectHint = fmt.Sprintf(
-				"Run 'ars init && ars enable %s' inside a project to enable imported skills",
-				strings.Join(skills, " "),
-			)
-
-			return res
-		}
-
-		root = found
-	}
-
-	res.Enabled = true
-	res.Actions = append(res.Actions, Action{
-		Kind:   "enable",
-		Target: root,
-		Detail: fmt.Sprintf("enable %s in %s", strings.Join(skills, ", "), root),
-	})
-
-	return res
 }
 
 // buildImportAction returns a descriptive Action for a single planned item.
@@ -1297,15 +1309,9 @@ func commitImportPlan(
 		}
 	}
 
-	res, importedNames, err := executeImportLocked(ctx, opts, moveCtx, plan, res, nowFn())
+	res, _, err = executeImportLocked(ctx, opts, moveCtx, plan, res, nowFn())
 	if err != nil {
 		return ImportResult{}, err
-	}
-
-	if opts.Enable && !opts.Move && !opts.SkipProjectUpdate && len(importedNames) > 0 {
-		if err := applyImportEnable(ctx, opts, importedNames, &res, nowFn()); err != nil {
-			return ImportResult{}, err
-		}
 	}
 
 	return res, nil
@@ -1615,7 +1621,7 @@ func applyImportMoveUpdates(
 		}
 	}()
 
-	projRes, err := project.ActivateImportedSkills(
+	projRes, err := opts.ProjectOps.ActivateImportedSkills(
 		ctx,
 		moveCtx.projectRoot,
 		moveCtx.manifestPath,
@@ -1796,60 +1802,4 @@ func cleanupStashedOriginals(stashed []stashedOriginal) []string {
 	}
 
 	return warnings
-}
-
-// applyImportEnable enables imported skills in the current project when
-// --enable is passed without --move.
-func applyImportEnable(
-	ctx context.Context,
-	opts ImportOptions,
-	skills []string,
-	res *ImportResult,
-	now time.Time,
-) error {
-	root := opts.ProjectRoot
-	if root == "" {
-		found, err := project.FindProjectRoot(cmp.Or(opts.Cwd, "."))
-		if err != nil {
-			if errors.Is(err, project.ErrNotInProject) {
-				res.OutsideProjectHint = fmt.Sprintf(
-					"Run 'ars init && ars enable %s' inside a project to enable imported skills",
-					strings.Join(skills, " "),
-				)
-
-				return nil
-			}
-
-			return err
-		}
-
-		root = found
-	}
-
-	lock, err := storelock.Acquire(ctx, opts.HomeDir, "import")
-	if err != nil {
-		return err
-	}
-
-	defer func() { _ = lock.Unlock() }()
-
-	actRes, err := project.Enable(ctx, project.ActivateOptions{
-		HomeDir:     opts.HomeDir,
-		ProjectRoot: root,
-		Skills:      skills,
-		DryRun:      opts.DryRun,
-		Now:         now,
-	})
-	if err != nil {
-		return err
-	}
-
-	res.Enabled = true
-	res.EnableResult = &actRes
-	res.SymlinkActions = append(res.SymlinkActions, actRes.Actions...)
-	res.Conflicts = append(res.Conflicts, actRes.Conflicts...)
-	res.WorktreeWarning = actRes.WorktreeWarning
-	res.ExcludeSkippedNoGit = actRes.ExcludeSkippedNoGit
-
-	return nil
 }

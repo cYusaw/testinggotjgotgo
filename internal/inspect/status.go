@@ -77,6 +77,7 @@ type driftDetails struct {
 	drift              StatusDrift
 	hasStaleOrDangling bool
 	hasMispointed      bool
+	gitHygieneCorrupt  bool
 	fetchableMissing   []string
 	unfetchableMissing []string
 }
@@ -275,6 +276,8 @@ func evaluateProjectDrift(
 
 	effectiveMode, _ := project.ResolveIgnoreMode(manifest, cfg)
 
+	gitHygieneCorrupt := false
+
 	gitHygieneStale, _, err := project.IsGitHygieneStale(ctx, projectRoot, manifest, activeSkills, effectiveMode)
 	if err != nil {
 		if !errors.Is(err, project.ErrCorruptIgnoreBlock) {
@@ -282,6 +285,7 @@ func evaluateProjectDrift(
 		}
 
 		gitHygieneStale = true
+		gitHygieneCorrupt = true
 	}
 
 	locallyEdited, err := collectLocallyEditedActive(ctx, storeDir, activeSkills, lockFile)
@@ -310,6 +314,7 @@ func evaluateProjectDrift(
 		},
 		hasStaleOrDangling: hasStaleOrDangling,
 		hasMispointed:      hasMispointed,
+		gitHygieneCorrupt:  gitHygieneCorrupt,
 		fetchableMissing:   fetchableMissing,
 		unfetchableMissing: unfetchableMissing,
 	}, nil
@@ -503,6 +508,8 @@ func selectNextAction(d driftDetails, hasDriftedProfiles bool) string {
 		return "ars sync --prune"
 	case len(d.drift.MissingSymlinks) > 0 || d.hasMispointed:
 		return "ars sync"
+	case d.gitHygieneCorrupt:
+		return "ars doctor"
 	case d.drift.GitHygieneStale:
 		return "ars doctor --fix"
 	case hasDriftedProfiles:

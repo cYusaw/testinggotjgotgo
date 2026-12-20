@@ -331,3 +331,24 @@ func TestStatusNextActionTiers5To8(t *testing.T) {
 		}
 	})
 }
+
+func TestStatusNextAction_CorruptIgnoreBlock(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projRoot := setupSyncedProject(t)
+
+	ignoreMode := schema.IgnoreModeGitignore
+	m, _ := schema.LoadManifest(filepath.Join(projRoot, project.ManifestFilename))
+	m.IgnoreMode = &ignoreMode
+	saveTestManifest(t, homeDir, projRoot, m)
+
+	corrupt := "# >>> ars managed (root: .) >>>\n.agents/skills/alpha\n"
+	if err := os.WriteFile(filepath.Join(projRoot, ".gitignore"), []byte(corrupt), 0o600); err != nil {
+		t.Fatalf("write corrupt .gitignore: %v", err)
+	}
+
+	res := assertStatusNextAction(t, homeDir, projRoot, "ars doctor")
+	if !res.Drift.GitHygieneStale {
+		t.Fatalf("expected GitHygieneStale=true on corrupt ignore block")
+	}
+}

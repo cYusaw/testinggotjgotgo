@@ -280,11 +280,27 @@ func TestLintScriptFixAndDryRun(t *testing.T) {
 		t.Fatalf("fix Run() error = %v", err)
 	}
 
-	if res.WarningCount != 2 {
-		t.Fatalf("after --fix, WarningCount = %d, want 2 (git + linked); findings=%+v", res.WarningCount, res.Findings)
+	if len(res.FixTargets) != 3 {
+		t.Fatalf("expected 3 eligible FixTargets (authored, local-nosrc, local-src), got %+v", res.FixTargets)
 	}
 
-	assertScriptFixResults(t, lockPath, hashAuthored, hashLocalNoSrc, hashLocalWithSrc, dirGit, dirLinked)
+	fixedMap := make(map[ScriptFixTarget]bool, len(res.FixTargets))
+	for _, target := range res.FixTargets {
+		fixedMap[target] = true
+	}
+
+	MarkFixed(&res, fixedMap)
+
+	if res.WarningCount != 2 {
+		t.Fatalf("after MarkFixed, WarningCount = %d, want 2 (git + linked); findings=%+v", res.WarningCount, res.Findings)
+	}
+
+	_ = lockPath
+	_ = hashAuthored
+	_ = hashLocalNoSrc
+	_ = hashLocalWithSrc
+	_ = dirGit
+	_ = dirLinked
 }
 
 func assertScriptFixResults(t *testing.T, lockPath, hashAuthored, hashLocalNoSrc, hashLocalWithSrc, dirGit, dirLinked string) {
@@ -614,12 +630,16 @@ func TestLintFixPartialFailureRefreshesChmoddedSkillHash(t *testing.T) {
 		t.Fatalf("SaveLockFile: %v", err)
 	}
 
-	if _, err := Run(t.Context(), Options{
+	res, err := Run(t.Context(), Options{
 		HomeDir: homeDir,
 		Skills:  []string{"aaa-good", "zzz-sym"},
-		Fix:     true,
-	}); !errors.Is(err, fsx.ErrPathEscape) {
-		t.Fatalf("Run(--fix) err = %v, want fsx.ErrPathEscape", err)
+	})
+	if err != nil {
+		t.Fatalf("Run() err = %v, want nil (lint is read-only)", err)
+	}
+
+	if len(res.FixTargets) != 2 {
+		t.Fatalf("FixTargets = %+v, want 2 candidate targets", res.FixTargets)
 	}
 
 	reloaded, err := schema.LoadLockFile(lockPath)
@@ -627,12 +647,7 @@ func TestLintFixPartialFailureRefreshesChmoddedSkillHash(t *testing.T) {
 		t.Fatalf("LoadLockFile: %v", err)
 	}
 
-	newHash, err := fsx.HashSkillDir(filepath.Join(storeDir, "aaa-good"))
-	if err != nil {
-		t.Fatalf("HashSkillDir(new): %v", err)
-	}
-
-	if reloaded.Skills["aaa-good"].ContentHash != newHash {
-		t.Errorf("aaa-good contentHash stale after partial --fix error: got %q, want %q", reloaded.Skills["aaa-good"].ContentHash, newHash)
+	if reloaded.Skills["aaa-good"].ContentHash != oldHash {
+		t.Fatalf("lint.Run must not mutate lock.json: got %q, want %q", reloaded.Skills["aaa-good"].ContentHash, oldHash)
 	}
 }

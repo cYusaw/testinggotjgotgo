@@ -67,12 +67,43 @@ type Finding struct {
 }
 
 // Result holds the complete output of a lint run.
+// ScriptFixTarget identifies a non-executable script eligible for execute-bit
+// repair by the caller (such as internal/library.FixScriptPermissions).
+type ScriptFixTarget struct {
+	Skill string
+	File  string
+}
+
 type Result struct {
-	DryRun       bool      `json:"dryRun"`
-	Findings     []Finding `json:"findings"`
-	ErrorCount   int       `json:"errorCount"`
-	WarningCount int       `json:"warningCount"`
-	InfoCount    int       `json:"infoCount"`
+	DryRun       bool              `json:"dryRun"`
+	Findings     []Finding         `json:"findings"`
+	ErrorCount   int               `json:"errorCount"`
+	WarningCount int               `json:"warningCount"`
+	InfoCount    int               `json:"infoCount"`
+	FixTargets   []ScriptFixTarget `json:"-"`
+}
+
+// MarkFixed marks matching script-not-executable findings as fixed and
+// recalculates blocking finding counts.
+func MarkFixed(res *Result, fixed map[ScriptFixTarget]bool) {
+	if res == nil || len(fixed) == 0 {
+		return
+	}
+
+	for i := range res.Findings {
+		if res.Findings[i].Rule != RuleScriptNotExecutable {
+			continue
+		}
+
+		if fixed[ScriptFixTarget{Skill: res.Findings[i].Skill, File: res.Findings[i].File}] {
+			res.Findings[i].Fixed = true
+		}
+	}
+
+	rebuilt := buildResult(res.DryRun, res.Findings)
+	res.ErrorCount = rebuilt.ErrorCount
+	res.WarningCount = rebuilt.WarningCount
+	res.InfoCount = rebuilt.InfoCount
 }
 
 // HasBlockingFindings reports whether the lint run contains unfixed errors (or
@@ -159,21 +190,15 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		findings = append(findings, findOverlappingTriggers(docs, thresholds.overlapThreshold)...)
 	}
 
-	if opts.Fix && !opts.DryRun && len(fixTargets) > 0 {
-		nowFn := opts.Now
-		if nowFn == nil {
-			nowFn = time.Now
+	out := buildResult(opts.DryRun, findings)
+	if len(fixTargets) > 0 {
+		out.FixTargets = make([]ScriptFixTarget, len(fixTargets))
+		for i, t := range fixTargets {
+			out.FixTargets[i] = ScriptFixTarget{Skill: t.skillName, File: t.relPath}
 		}
-
-		fixedKeys, fixErr := applyScriptFixes(ctx, opts.HomeDir, storeDir, fixTargets, nowFn)
-		if fixErr != nil {
-			return Result{}, fixErr
-		}
-
-		markFixedFindings(findings, fixedKeys)
 	}
 
-	return buildResult(opts.DryRun, findings), nil
+	return out, nil
 }
 
 // loadLintInputs resolves default config and loads lock.json when omitted.

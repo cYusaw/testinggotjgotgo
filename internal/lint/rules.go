@@ -5,7 +5,6 @@ package lint
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +13,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/not-lucky/ars/internal/fsx"
@@ -52,11 +50,6 @@ type scriptFixTarget struct {
 	kind      schema.SkillKind
 }
 
-// fixKey uniquely identifies a fixed script finding for marking Fixed: true.
-type fixKey struct {
-	skill string
-	file  string
-}
 
 // lintSingleSkill runs all applicable single-skill rules for in.skillName.
 func lintSingleSkill(in skillLintInput) (skillLintOutcome, error) {
@@ -447,169 +440,6 @@ func scriptExecHint(relPath string, kind schema.SkillKind, hasLock bool) string 
 	return fmt.Sprintf("Run 'ars lint --fix' or 'chmod +x %s'.", relPath)
 }
 
-// applyScriptFixes acquires ~/.ars/.lock, sets execute bits on eligible
-// authored/local scripts, and refreshes lock.json contentHash for authored and
-// sourcePath-less local skills.
-func applyScriptFixes(
-	ctx context.Context,
-	homeDir, storeDir string,
-	targets []scriptFixTarget,
-	nowFn func() time.Time,
-) (fixed map[fixKey]bool, retErr error) {
-	if err := os.MkdirAll(homeDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create home directory %s: %w", homeDir, err)
-	}
-
-	lockPath := filepath.Join(homeDir, ".lock")
-
-	lock, err := fsx.AcquireLock(ctx, lockPath, "lint --fix", fsx.DefaultLockTimeout)
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() {
-		if unlockErr := lock.Unlock(); unlockErr != nil && retErr == nil {
-			retErr = unlockErr
-		}
-	}()
-
-	lockFilePath := filepath.Join(homeDir, "lock.json")
-
-	lockFile, err := schema.LoadLockFile(lockFilePath)
-	if err != nil {
-		return nil, fmt.Errorf("reload lockfile: %w", err)
-	}
-
-	fixed, rehashSkills, chmodErr := chmodEligibleTargets(storeDir, lockFile, targets)
-	if len(rehashSkills) > 0 {
-		if refreshErr := refreshLockHashes(lockFilePath, storeDir, lockFile, rehashSkills, nowFn); refreshErr != nil {
-			return nil, errors.Join(chmodErr, refreshErr)
-		}
-	}
-
-	if chmodErr != nil {
-		return nil, chmodErr
-	}
-
-	return fixed, nil
-}
-
-// chmodEligibleTargets applies chmod +x to eligible authored and local targets
-// and returns the set of fixed keys and skills whose lock hashes must refresh.
-func chmodEligibleTargets(
-	storeDir string,
-	lockFile *schema.LockFile,
-	targets []scriptFixTarget,
-) (map[fixKey]bool, map[string]bool, error) {
-	fixed := make(map[fixKey]bool)
-	rehashSkills := make(map[string]bool)
-
-	for _, target := range targets {
-		entry, ok := lockFile.Skills[target.skillName]
-		if !ok || !isFixableKind(entry.Kind) {
-			continue
-		}
-
-		if !isSafeStoreEntryName(target.skillName) {
-			return fixed, rehashSkills, fmt.Errorf("invalid skill name %q: %w", target.skillName, fsx.ErrPathEscape)
-		}
-
-		skillDir := filepath.Join(storeDir, target.skillName)
-		if linfo, lerr := os.Lstat(skillDir); lerr != nil {
-			return fixed, rehashSkills, fmt.Errorf("lstat skill %q: %w", target.skillName, lerr)
-		} else if linfo.Mode()&os.ModeSymlink != 0 {
-			return fixed, rehashSkills, fmt.Errorf("refusing to chmod symlinked skill %q: %w", target.skillName, fsx.ErrPathEscape)
-		}
-
-		if err := chmodScriptContained(skillDir, target.relPath); err != nil {
-			return fixed, rehashSkills, fmt.Errorf("chmod %s in %q: %w", target.relPath, target.skillName, err)
-		}
-
-		fixed[fixKey{skill: target.skillName, file: target.relPath}] = true
-
-		// Refresh contentHash for authored skills and sourcePath-less local
-		// skills, leaving local skills with sourcePath untouched so local-edit
-		// detection against the upstream source stays accurate.
-		if entry.Kind == schema.KindAuthored || (entry.Kind == schema.KindLocal && entry.SourcePath == "") {
-			rehashSkills[target.skillName] = true
-		}
-	}
-
-	return fixed, rehashSkills, nil
-}
-
-// isFixableKind reports whether a skill kind is eligible for --fix chmod +x.
-func isFixableKind(kind schema.SkillKind) bool {
-	return kind == schema.KindAuthored || kind == schema.KindLocal
-}
-
-// chmodScriptContained verifies relPath is a regular file contained in
-// skillDir and adds execute bits for classes that already have read permission
-// (always setting user execute).
-func chmodScriptContained(skillDir, relPath string) error {
-	root, err := os.OpenRoot(skillDir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Close() }()
-
-	info, err := root.Lstat(relPath)
-	if err != nil {
-		return err
-	}
-
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", relPath)
-	}
-
-	mode := info.Mode().Perm()
-	newMode := mode | ((mode & 0o444) >> 2) | 0o100
-
-	return root.Chmod(relPath, newMode)
-}
-
-// refreshLockHashes recomputes contentHash and updatedAt for each skill in
-// rehashSkills and atomically writes lock.json.
-func refreshLockHashes(
-	lockFilePath, storeDir string,
-	lockFile *schema.LockFile,
-	rehashSkills map[string]bool,
-	nowFn func() time.Time,
-) error {
-	stamp := nowFn().UTC().Format(time.RFC3339)
-
-	for skillName := range rehashSkills {
-		hash, err := fsx.HashSkillDir(filepath.Join(storeDir, skillName))
-		if err != nil {
-			return fmt.Errorf("rehash skill %q: %w", skillName, err)
-		}
-
-		entry := lockFile.Skills[skillName]
-		entry.ContentHash = hash
-		entry.UpdatedAt = stamp
-		lockFile.Skills[skillName] = entry
-	}
-
-	if err := schema.SaveLockFile(lockFilePath, lockFile); err != nil {
-		return fmt.Errorf("save lockfile: %w", err)
-	}
-
-	return nil
-}
-
-// markFixedFindings sets Fixed = true on script-not-executable findings whose
-// (skill, file) key is present in fixedKeys.
-func markFixedFindings(findings []Finding, fixedKeys map[fixKey]bool) {
-	for i := range findings {
-		if findings[i].Rule != RuleScriptNotExecutable {
-			continue
-		}
-
-		if fixedKeys[fixKey{skill: findings[i].Skill, file: findings[i].File}] {
-			findings[i].Fixed = true
-		}
-	}
-}
 
 // isSafeStoreEntryName reports whether name is a single non-traversal path
 // segment safe to join under storeDir.

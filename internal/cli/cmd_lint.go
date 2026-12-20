@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/lint"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
@@ -103,6 +104,25 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	})
 	if err != nil {
 		return mapLintError(err)
+	}
+
+	if fixFlag && !env.global.DryRun && len(res.FixTargets) > 0 {
+		libTargets := make([]library.ScriptFixTarget, len(res.FixTargets))
+		for i, t := range res.FixTargets {
+			libTargets[i] = library.ScriptFixTarget{Skill: t.Skill, File: t.File}
+		}
+
+		fixedLib, fixErr := library.FixScriptPermissions(ctx, homeDir, libTargets, nil)
+		if fixErr != nil {
+			return mapLintError(fixErr)
+		}
+
+		fixed := make(map[lint.ScriptFixTarget]bool, len(fixedLib))
+		for k, v := range fixedLib {
+			fixed[lint.ScriptFixTarget{Skill: k.Skill, File: k.File}] = v
+		}
+
+		lint.MarkFixed(&res, fixed)
 	}
 
 	if fixFlag && env.global.Verbose && !env.global.Quiet {

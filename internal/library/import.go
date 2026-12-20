@@ -164,30 +164,19 @@ type MoveSymlinkConflict struct {
 	Hint      string
 }
 
-// MoveActivationResult holds the project-side outcome of activating imported
-// skills during import --move.
-type MoveActivationResult struct {
-	SymlinkActions      []MoveSymlinkAction
-	Conflicts           []MoveSymlinkConflict
-	WorktreeWarning     string
-	ExcludeSkippedNoGit bool
+// ImportMoveTargets supplies optional validated target metadata when --move
+// is coordinated by a higher-level package (such as internal/syncer).
+type ImportMoveTargets struct {
+	ProjectRoot string
+	Targets     []string
+	TargetDirs  map[string]string // normTarget -> canonical abs path
 }
 
-// ImportProjectOps supplies optional project-level callbacks for import --move
-// so internal/library does not import internal/project.
-type ImportProjectOps struct {
-	FindProjectRoot           func(startDir string) (string, error)
-	IsNotInProject            func(err error) bool
-	ResolveContainedTargetDir func(projectRoot, rawTarget string) (norm, absTarget string, err error)
-	ActivateImportedSkills    func(
-		ctx context.Context,
-		projectRoot, manifestPath, homeDir string,
-		manifest *schema.Manifest,
-		cfg *schema.Config,
-		lf *schema.LockFile,
-		skills []string,
-		now time.Time,
-	) (MoveActivationResult, error)
+// ImportMovedSource identifies one original directory or symlink to replace
+// during --move activation.
+type ImportMovedSource struct {
+	AbsDir string
+	IsLink bool
 }
 
 // ImportOptions configures an Import operation.
@@ -207,8 +196,7 @@ type ImportOptions struct {
 	OnConflict        ConflictMode
 	OmitSourcePath    bool
 	SkipProjectUpdate bool
-	ProjectRefs       ProjectRefs
-	ProjectOps        ImportProjectOps
+	MoveTargets       *ImportMoveTargets
 	Now               func() time.Time
 	ConfirmGitTracked func(trackedPaths []string) error
 	ResolveConflict   ConflictResolverFunc
@@ -262,48 +250,217 @@ type importPlanItem struct {
 	existingKind schema.SkillKind
 }
 
-// moveProjectContext carries validated project metadata when --move is active.
-type moveProjectContext struct {
-	projectRoot  string
-	manifestPath string
-	manifest     *schema.Manifest
-	targetDirs   map[string]string // normTarget -> canonical abs path
-	targets      []string
+// PreparedImport holds pre-lock discovery, validation, staged skill copies,
+// and store snapshots ready for atomic execution under storelock.
+type PreparedImport struct {
+	opts     ImportOptions
+	plan     []importPlanItem
+	res      ImportResult
+	stageDir *StageDir
+	done     bool
+}
+
+// Cleanup removes any temporary staging directory created by PrepareImport.
+func (p *PreparedImport) Cleanup() {
+	if p == nil || p.stageDir == nil {
+		return
+	}
+
+	_ = p.stageDir.Cleanup()
+	p.stageDir = nil
+}
+
+// Done reports whether the import already completed during preparation (for
+// example, a dry-run or a no-op where only managed symlinks were found).
+func (p *PreparedImport) Done() bool {
+	return p != nil && p.done
+}
+
+// Result returns the prepared ImportResult (populated for dry-run or no-op).
+func (p *PreparedImport) Result() ImportResult {
+	if p == nil {
+		return ImportResult{}
+	}
+
+	return p.res
+}
+
+// HasNonSkipped reports whether at least one planned item will be imported,
+// deduplicated, renamed, or replaced.
+func (p *PreparedImport) HasNonSkipped() bool {
+	if p == nil {
+		return false
+	}
+
+	for _, item := range p.plan {
+		if item.status != ImportStatusSkipped {
+			return true
+		}
+	}
+
+	return false
+}
+
+// MovedSources returns the original source paths for all non-skipped items in
+// the prepared plan.
+func (p *PreparedImport) MovedSources() []ImportMovedSource {
+	if p == nil {
+		return nil
+	}
+
+	sources := make([]ImportMovedSource, 0, len(p.plan))
+	for _, item := range p.plan {
+		if item.status == ImportStatusSkipped {
+			continue
+		}
+
+		sources = append(sources, ImportMovedSource{
+			AbsDir: item.candidate.AbsDir,
+			IsLink: item.sourceIsLink,
+		})
+	}
+
+	return sources
+}
+
+// PrepareImport runs pre-lock validation, discovery, conflict resolution,
+// staging, and store-snapshot capture for an import operation.
+func PrepareImport(ctx context.Context, opts ImportOptions) (*PreparedImport, error) {
+	if err := ValidateImportOptions(opts); err != nil {
+		return nil, err
+	}
+
+	absPath, err := ResolveImportInputPath(opts.Path, opts.Cwd)
+	if err != nil {
+		return nil, err
+	}
+
+	var moveTargets *ImportMoveTargets
+	if opts.Move && !opts.SkipProjectUpdate && opts.MoveTargets != nil {
+		moveTargets = opts.MoveTargets
+		if _, ok := MatchPathInTargets(absPath, moveTargets.TargetDirs); !ok {
+			return nil, &ImportMoveOutsideTargetError{
+				Path:      opts.Path,
+				InProject: true,
+				Targets:   moveTargets.Targets,
+			}
+		}
+	}
+
+	res := newImportResult(opts)
+
+	plan, done, err := prepareImportPlan(ctx, opts, absPath, moveTargets, &res)
+	if err != nil {
+		return nil, err
+	}
+
+	if done {
+		return &PreparedImport{opts: opts, res: res, done: true}, nil
+	}
+
+	if opts.DryRun {
+		dryRes, dryErr := finishImportDryRun(opts, moveTargets, plan, res)
+		if dryErr != nil {
+			return nil, dryErr
+		}
+
+		return &PreparedImport{opts: opts, plan: plan, res: dryRes, done: true}, nil
+	}
+
+	stageDir, err := stageAndSnapshotImport(opts, plan)
+	if err != nil {
+		return nil, err
+	}
+
+	return &PreparedImport{
+		opts:     opts,
+		plan:     plan,
+		res:      res,
+		stageDir: stageDir,
+	}, nil
+}
+
+// stageAndSnapshotImport stages copies outside ~/.ars/.lock, captures pre-lock
+// store snapshots, and runs any BeforeLockHook, cleaning up on error.
+func stageAndSnapshotImport(opts ImportOptions, plan []importPlanItem) (*StageDir, error) {
+	stageDir, err := stageImportPlan(opts.HomeDir, plan)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := captureImportSnapshots(opts.HomeDir, plan); err != nil {
+		cleanupStageDir(stageDir)
+
+		return nil, err
+	}
+
+	if opts.BeforeLockHook != nil {
+		if err := opts.BeforeLockHook(); err != nil {
+			cleanupStageDir(stageDir)
+
+			return nil, err
+		}
+	}
+
+	return stageDir, nil
+}
+
+// cleanupStageDir removes stageDir when non-nil.
+func cleanupStageDir(stageDir *StageDir) {
+	if stageDir != nil {
+		_ = stageDir.Cleanup()
+	}
+}
+
+// CommitImportLocked verifies pre-lock snapshots and swaps staged skills into
+// the store. The caller must hold ~/.ars/.lock.
+func CommitImportLocked(prep *PreparedImport, now time.Time) (ImportResult, []string, error) {
+	return commitImportUnderLock(prep.opts, prep.plan, prep.res, now)
 }
 
 // Import discovers and imports local skills from opts.Path into the ars store.
 func Import(ctx context.Context, opts ImportOptions) (ImportResult, error) {
-	if err := validateImportOptions(opts); err != nil {
-		return ImportResult{}, err
-	}
-
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 
-	absPath, err := resolveImportInputPath(opts.Path, opts.Cwd)
+	prep, err := PrepareImport(ctx, opts)
 	if err != nil {
 		return ImportResult{}, err
 	}
 
-	moveCtx, err := prepareMoveContext(opts, absPath)
+	defer prep.Cleanup()
+
+	if prep.Done() {
+		return prep.Result(), nil
+	}
+
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "import")
 	if err != nil {
 		return ImportResult{}, err
 	}
 
-	res := newImportResult(opts)
+	unlocked := false
 
-	plan, done, err := prepareImportPlan(ctx, opts, absPath, moveCtx, &res)
-	if err != nil || done {
-		return res, err
+	defer func() {
+		if !unlocked {
+			_ = lock.Unlock()
+		}
+	}()
+
+	res, _, err := CommitImportLocked(prep, nowFn())
+	if err != nil {
+		return ImportResult{}, err
 	}
 
-	if opts.DryRun {
-		return finishImportDryRun(opts, moveCtx, plan, res)
+	if err := lock.Unlock(); err != nil {
+		return ImportResult{}, fmt.Errorf("unlock library: %w", err)
 	}
 
-	return commitImportPlan(ctx, opts, moveCtx, plan, res, nowFn)
+	unlocked = true
+
+	return res, nil
 }
 
 // newImportResult constructs an initialized ImportResult with non-nil slices.
@@ -326,7 +483,7 @@ func prepareImportPlan(
 	ctx context.Context,
 	opts ImportOptions,
 	absPath string,
-	moveCtx *moveProjectContext,
+	moveTargets *ImportMoveTargets,
 	res *ImportResult,
 ) ([]importPlanItem, bool, error) {
 	lf, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
@@ -361,7 +518,7 @@ func prepareImportPlan(
 		return nil, false, &NameOverrideMultipleError{Count: len(selected)}
 	}
 
-	selectedTargets, err := validateMoveTargetsForSelected(selected, moveCtx, opts.Path)
+	selectedTargets, err := validateMoveTargetsForSelected(selected, moveTargets, opts.Path)
 	if err != nil {
 		return nil, false, err
 	}
@@ -370,7 +527,7 @@ func prepareImportPlan(
 		return nil, false, err
 	}
 
-	if err := confirmMoveGitTracked(ctx, opts, moveCtx, selected); err != nil {
+	if err := confirmMoveGitTracked(ctx, opts, moveTargets, selected); err != nil {
 		return nil, false, err
 	}
 
@@ -382,8 +539,8 @@ func prepareImportPlan(
 	return plan, false, nil
 }
 
-// validateImportOptions checks upfront flag validity for Import.
-func validateImportOptions(opts ImportOptions) error {
+// ValidateImportOptions checks upfront flag validity for Import.
+func ValidateImportOptions(opts ImportOptions) error {
 	if opts.HomeDir == "" {
 		return errors.New("home directory must not be empty")
 	}
@@ -409,9 +566,9 @@ func validateImportOptions(opts ImportOptions) error {
 	return nil
 }
 
-// resolveImportInputPath resolves opts.Path relative to cwd and verifies it
+// ResolveImportInputPath resolves opts.Path relative to cwd and verifies it
 // exists.
-func resolveImportInputPath(rawPath, cwd string) (string, error) {
+func ResolveImportInputPath(rawPath, cwd string) (string, error) {
 	p := rawPath
 	if !filepath.IsAbs(p) && cwd != "" {
 		p = filepath.Join(cwd, p)
@@ -429,85 +586,9 @@ func resolveImportInputPath(rawPath, cwd string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
-// prepareMoveContext resolves project root and target directories when --move
-// is active and project updates are not delegated to a caller.
-func prepareMoveContext(opts ImportOptions, absPath string) (*moveProjectContext, error) {
-	if !opts.Move || opts.SkipProjectUpdate {
-		return nil, nil
-	}
-
-	root, err := resolveMoveProjectRoot(opts)
-	if err != nil {
-		return nil, err
-	}
-
-	manifestPath := filepath.Join(root, schema.ManifestFilename)
-
-	manifest, err := schema.LoadManifest(manifestPath)
-	if err != nil {
-		return nil, fmt.Errorf("load manifest: %w", err)
-	}
-
-	targetDirs := make(map[string]string, len(manifest.Targets))
-	for _, t := range manifest.Targets {
-		norm, absTarget, err := opts.ProjectOps.ResolveContainedTargetDir(root, t)
-		if err != nil {
-			return nil, err
-		}
-
-		targetDirs[norm] = fsx.CanonicalPath(absTarget)
-	}
-
-	mctx := &moveProjectContext{
-		projectRoot:  root,
-		manifestPath: manifestPath,
-		manifest:     manifest,
-		targetDirs:   targetDirs,
-		targets:      slices.Clone(manifest.Targets),
-	}
-
-	if _, ok := matchPathInTargets(absPath, mctx.targetDirs); !ok {
-		return nil, &ImportMoveOutsideTargetError{
-			Path:      opts.Path,
-			InProject: true,
-			Targets:   mctx.targets,
-		}
-	}
-
-	return mctx, nil
-}
-
-// resolveMoveProjectRoot finds the enclosing project root for --move imports.
-func resolveMoveProjectRoot(opts ImportOptions) (string, error) {
-	if opts.ProjectRoot != "" {
-		return opts.ProjectRoot, nil
-	}
-
-	base := opts.Cwd
-	if base == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", fmt.Errorf("get working directory: %w", err)
-		}
-
-		base = wd
-	}
-
-	found, err := opts.ProjectOps.FindProjectRoot(base)
-	if err != nil {
-		if opts.ProjectOps.IsNotInProject != nil && opts.ProjectOps.IsNotInProject(err) {
-			return "", &ImportMoveOutsideTargetError{Path: opts.Path, InProject: false}
-		}
-
-		return "", err
-	}
-
-	return found, nil
-}
-
-// matchPathInTargets reports which normalized target directory contains absPath
+// MatchPathInTargets reports which normalized target directory contains absPath
 // (either equal to the target directory or strictly nested within it).
-func matchPathInTargets(absPath string, targetDirs map[string]string) (string, bool) {
+func MatchPathInTargets(absPath string, targetDirs map[string]string) (string, bool) {
 	cand := fsx.CanonicalParentPath(absPath)
 
 	for _, target := range slices.Sorted(maps.Keys(targetDirs)) {
@@ -722,21 +803,21 @@ func selectImportCandidates(
 // inside a configured project target when --move is enabled.
 func validateMoveTargetsForSelected(
 	selected []DiscoveredSkill,
-	moveCtx *moveProjectContext,
+	moveTargets *ImportMoveTargets,
 	rawPath string,
 ) (map[string]string, error) {
 	targets := make(map[string]string, len(selected))
-	if moveCtx == nil {
+	if moveTargets == nil {
 		return targets, nil
 	}
 
 	for _, cand := range selected {
-		target, ok := matchPathInTargets(cand.AbsDir, moveCtx.targetDirs)
+		target, ok := MatchPathInTargets(cand.AbsDir, moveTargets.TargetDirs)
 		if !ok {
 			return nil, &ImportMoveOutsideTargetError{
 				Path:      rawPath,
 				InProject: true,
-				Targets:   moveCtx.targets,
+				Targets:   moveTargets.Targets,
 			}
 		}
 
@@ -768,15 +849,15 @@ func validateImportTrees(selected []DiscoveredSkill) error {
 func confirmMoveGitTracked(
 	ctx context.Context,
 	opts ImportOptions,
-	moveCtx *moveProjectContext,
+	moveTargets *ImportMoveTargets,
 	selected []DiscoveredSkill,
 ) error {
-	skipCheck := !opts.Move || opts.SkipProjectUpdate || moveCtx == nil || opts.DryRun || opts.Yes || opts.Force
+	skipCheck := !opts.Move || opts.SkipProjectUpdate || moveTargets == nil || opts.DryRun || opts.Yes || opts.Force
 	if skipCheck {
 		return nil
 	}
 
-	tracked, err := findTrackedSkillPaths(ctx, moveCtx.projectRoot, selected)
+	tracked, err := findTrackedSkillPaths(ctx, moveTargets.ProjectRoot, selected)
 	if err != nil || len(tracked) == 0 {
 		return err
 	}
@@ -1177,7 +1258,7 @@ func NextAvailableRename(base string, reserved map[string]struct{}) string {
 // finishImportDryRun populates planned actions and results without writing to disk.
 func finishImportDryRun(
 	opts ImportOptions,
-	moveCtx *moveProjectContext,
+	moveTargets *ImportMoveTargets,
 	plan []importPlanItem,
 	res ImportResult,
 ) (ImportResult, error) {
@@ -1214,18 +1295,18 @@ func finishImportDryRun(
 		res.Actions = append(res.Actions, buildImportAction(item))
 	}
 
-	if opts.Move && moveCtx != nil && len(importedNames) > 0 {
+	if opts.Move && moveTargets != nil && len(importedNames) > 0 {
 		for _, item := range plan {
 			if item.status == ImportStatusSkipped {
 				continue
 			}
 
-			for _, target := range moveCtx.targets {
+			for _, target := range moveTargets.Targets {
 				res.SymlinkActions = append(res.SymlinkActions, MoveSymlinkAction{
 					Kind:     "link",
 					Target:   target + "/" + item.finalName,
 					Skill:    item.finalName,
-					LinkPath: filepath.Join(moveCtx.projectRoot, target, item.finalName),
+					LinkPath: filepath.Join(moveTargets.ProjectRoot, target, item.finalName),
 					Detail:   fmt.Sprintf("link %s into %s", item.finalName, target),
 				})
 			}
@@ -1277,94 +1358,6 @@ func buildImportAction(item importPlanItem) Action {
 			Detail: fmt.Sprintf("imported %q from %s", item.finalName, item.candidate.AbsDir),
 		}
 	}
-}
-
-// commitImportPlan stages copies outside ~/.ars/.lock, acquires the lock,
-// verifies snapshots, swaps entries into the store, and performs --move or
-// --enable project updates.
-func commitImportPlan(
-	ctx context.Context,
-	opts ImportOptions,
-	moveCtx *moveProjectContext,
-	plan []importPlanItem,
-	res ImportResult,
-	nowFn func() time.Time,
-) (ImportResult, error) {
-	stageDir, err := stageImportPlan(opts.HomeDir, plan)
-	if err != nil {
-		return ImportResult{}, err
-	}
-
-	if stageDir != nil {
-		defer func() { _ = stageDir.Cleanup() }()
-	}
-
-	if err := captureImportSnapshots(opts.HomeDir, plan); err != nil {
-		return ImportResult{}, err
-	}
-
-	if opts.BeforeLockHook != nil {
-		if err := opts.BeforeLockHook(); err != nil {
-			return ImportResult{}, err
-		}
-	}
-
-	res, _, err = executeImportLocked(ctx, opts, moveCtx, plan, res, nowFn())
-	if err != nil {
-		return ImportResult{}, err
-	}
-
-	return res, nil
-}
-
-// executeImportLocked acquires the library lock, commits staged store entries,
-// applies --move project updates when active, and releases the lock.
-func executeImportLocked(
-	ctx context.Context,
-	opts ImportOptions,
-	moveCtx *moveProjectContext,
-	plan []importPlanItem,
-	res ImportResult,
-	now time.Time,
-) (ImportResult, []string, error) {
-	lock, err := storelock.Acquire(ctx, opts.HomeDir, "import")
-	if err != nil {
-		return ImportResult{}, nil, err
-	}
-
-	unlocked := false
-
-	defer func() {
-		if !unlocked {
-			_ = lock.Unlock()
-		}
-	}()
-
-	moveActive := shouldApplyImportMoveUpdates(opts, moveCtx)
-	if moveActive && hasNonSkippedPlanItems(plan) {
-		if err := preflightMoveWritableAndSymlinks(moveCtx); err != nil {
-			return ImportResult{}, nil, err
-		}
-	}
-
-	res, importedNames, err := commitImportUnderLock(opts, plan, res, now)
-	if err != nil {
-		return ImportResult{}, nil, err
-	}
-
-	if moveActive {
-		if err := applyImportMoveUpdates(ctx, opts, moveCtx, plan, importedNames, &res, now); err != nil {
-			return ImportResult{}, nil, err
-		}
-	}
-
-	if err := lock.Unlock(); err != nil {
-		return ImportResult{}, nil, fmt.Errorf("unlock library: %w", err)
-	}
-
-	unlocked = true
-
-	return res, importedNames, nil
 }
 
 // captureImportSnapshots captures pre-lock store snapshots for every mutated
@@ -1451,11 +1444,6 @@ func commitImportUnderLock(
 		return ImportResult{}, nil, fmt.Errorf("reload lockfile: %w", err)
 	}
 
-	cfg, err := schema.LoadConfig(ConfigFilePath(opts.HomeDir))
-	if err != nil {
-		return ImportResult{}, nil, fmt.Errorf("load config: %w", err)
-	}
-
 	for _, item := range plan {
 		if item.status == ImportStatusSkipped || item.status == ImportStatusDeduplicated {
 			continue
@@ -1502,7 +1490,7 @@ func commitImportUnderLock(
 			continue
 		}
 
-		skillRes, swapWarnings, err := swapImportedSkill(opts.HomeDir, item, lf, cfg, opts.ProjectRefs, now, nowStr)
+		skillRes, swapWarnings, err := swapImportedSkill(opts.HomeDir, item, lf, now, nowStr)
 		if err != nil {
 			return ImportResult{}, nil, err
 		}
@@ -1521,8 +1509,6 @@ func swapImportedSkill(
 	homeDir string,
 	item importPlanItem,
 	lf *schema.LockFile,
-	cfg *schema.Config,
-	refs ProjectRefs,
 	now time.Time,
 	nowStr string,
 ) (ImportSkillResult, []string, error) {
@@ -1559,247 +1545,15 @@ func swapImportedSkill(
 		return ImportSkillResult{}, nil, err
 	}
 
-	var affected []string
-
-	if item.isReplace {
-		var refErr error
-
-		affected, refErr = refs.referencing(homeDir, item.finalName, cfg)
-		if refErr != nil {
-			swapRes.Warnings = append(
-				swapRes.Warnings,
-				fmt.Sprintf("Could not check projects referencing %q: %v", item.finalName, refErr),
-			)
-		}
-	}
-
 	return ImportSkillResult{
-		Skill:            item.finalName,
-		OriginalName:     item.originalName,
-		SourceDir:        item.candidate.AbsDir,
-		Target:           item.target,
-		Kind:             schema.KindLocal,
-		Status:           item.status,
-		BackupTimestamp:  swapRes.BackupTimestamp,
-		ContentHash:      item.contentHash,
-		SourcePath:       item.sourcePath,
-		AffectedProjects: affected,
+		Skill:           item.finalName,
+		OriginalName:    item.originalName,
+		SourceDir:       item.candidate.AbsDir,
+		Target:          item.target,
+		Kind:            schema.KindLocal,
+		Status:          item.status,
+		BackupTimestamp: swapRes.BackupTimestamp,
+		ContentHash:     item.contentHash,
+		SourcePath:      item.sourcePath,
 	}, swapRes.Warnings, nil
-}
-
-// applyImportMoveUpdates removes original moved directories, updates ars.json,
-// links skills across all project targets, refreshes Git hygiene, and updates
-// projects.json while holding ~/.ars/.lock.
-func applyImportMoveUpdates(
-	ctx context.Context,
-	opts ImportOptions,
-	moveCtx *moveProjectContext,
-	plan []importPlanItem,
-	importedNames []string,
-	res *ImportResult,
-	now time.Time,
-) error {
-	if len(importedNames) == 0 {
-		return nil
-	}
-
-	cfg, lf, manifest, err := preflightMoveUpdateState(opts.HomeDir, moveCtx)
-	if err != nil {
-		return err
-	}
-
-	stashed, err := stashMovedOriginals(plan)
-	if err != nil {
-		return err
-	}
-
-	committed := false
-
-	defer func() {
-		if !committed {
-			restoreStashedOriginals(stashed)
-		}
-	}()
-
-	projRes, err := opts.ProjectOps.ActivateImportedSkills(
-		ctx,
-		moveCtx.projectRoot,
-		moveCtx.manifestPath,
-		opts.HomeDir,
-		manifest,
-		cfg,
-		lf,
-		importedNames,
-		now,
-	)
-	if err != nil {
-		return err
-	}
-
-	res.SymlinkActions = append(res.SymlinkActions, projRes.SymlinkActions...)
-	res.Conflicts = append(res.Conflicts, projRes.Conflicts...)
-	res.Enabled = true
-	res.WorktreeWarning = projRes.WorktreeWarning
-	res.ExcludeSkippedNoGit = projRes.ExcludeSkippedNoGit
-
-	committed = true
-
-	res.Warnings = append(res.Warnings, cleanupStashedOriginals(stashed)...)
-
-	return nil
-}
-
-// shouldApplyImportMoveUpdates reports whether --move project updates should run.
-func shouldApplyImportMoveUpdates(opts ImportOptions, moveCtx *moveProjectContext) bool {
-	return opts.Move && moveCtx != nil && !opts.SkipProjectUpdate
-}
-
-// hasNonSkippedPlanItems reports whether at least one item in plan will be
-// imported, deduplicated, renamed, or replaced.
-func hasNonSkippedPlanItems(plan []importPlanItem) bool {
-	for _, item := range plan {
-		if item.status != ImportStatusSkipped {
-			return true
-		}
-	}
-
-	return false
-}
-
-// preflightMoveWritableAndSymlinks checks manifest writability and symlink
-// capability before mutating the store during --move.
-func preflightMoveWritableAndSymlinks(moveCtx *moveProjectContext) error {
-	if err := schema.CheckManifestWritable(moveCtx.manifestPath); err != nil {
-		return fmt.Errorf("check manifest writable: %w", err)
-	}
-
-	if err := fsx.CheckSymlinkCapability(moveCtx.projectRoot); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// preflightMoveUpdateState checks manifest writability and symlink capability
-// and reloads config, lockfile, and manifest before removing moved originals.
-func preflightMoveUpdateState(
-	homeDir string,
-	moveCtx *moveProjectContext,
-) (*schema.Config, *schema.LockFile, *schema.Manifest, error) {
-	if err := preflightMoveWritableAndSymlinks(moveCtx); err != nil {
-		return nil, nil, nil, err
-	}
-
-	cfg, err := schema.LoadConfig(ConfigFilePath(homeDir))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("load config: %w", err)
-	}
-
-	lf, err := schema.LoadLockFile(LockFilePath(homeDir))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("load lockfile: %w", err)
-	}
-
-	manifest, err := schema.LoadManifest(moveCtx.manifestPath)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("reload manifest: %w", err)
-	}
-
-	return cfg, lf, manifest, nil
-}
-
-// stashedOriginal records a moved-aside skill directory or unlinked symlink
-// so it can be restored if post-swap project updates fail.
-type stashedOriginal struct {
-	origPath   string
-	backupPath string
-	isLink     bool
-	linkTarget string
-}
-
-// stashMovedOriginals moves each non-skipped original directory aside on the
-// same filesystem (or records and unlinks symlinks) so failures can restore them.
-func stashMovedOriginals(plan []importPlanItem) ([]stashedOriginal, error) {
-	stashed := make([]stashedOriginal, 0, len(plan))
-
-	for _, item := range plan {
-		if item.status == ImportStatusSkipped {
-			continue
-		}
-
-		entry, err := stashSingleOriginal(item.candidate.AbsDir, item.sourceIsLink)
-		if err != nil {
-			restoreStashedOriginals(stashed)
-
-			return nil, err
-		}
-
-		stashed = append(stashed, entry)
-	}
-
-	return stashed, nil
-}
-
-// stashSingleOriginal reversibly moves aside one directory or unlinks one symlink.
-func stashSingleOriginal(absDir string, isLink bool) (stashedOriginal, error) {
-	if isLink {
-		target, err := os.Readlink(absDir)
-		if err != nil {
-			return stashedOriginal{}, fmt.Errorf("read moved skill symlink %q: %w", absDir, err)
-		}
-
-		if err := fsx.UnlinkOnly(absDir); err != nil {
-			return stashedOriginal{}, fmt.Errorf("unlink moved skill symlink %q: %w", absDir, err)
-		}
-
-		return stashedOriginal{origPath: absDir, isLink: true, linkTarget: target}, nil
-	}
-
-	backupDir, err := os.MkdirTemp(filepath.Dir(absDir), fsx.TempMoveBackupPrefix+"*")
-	if err != nil {
-		return stashedOriginal{}, fmt.Errorf("create move backup dir for %q: %w", absDir, err)
-	}
-
-	backupPath := filepath.Join(backupDir, filepath.Base(absDir))
-	if err := os.Rename(absDir, backupPath); err != nil {
-		_ = os.RemoveAll(backupDir)
-
-		return stashedOriginal{}, fmt.Errorf("move aside original skill directory %q: %w", absDir, err)
-	}
-
-	return stashedOriginal{origPath: absDir, backupPath: backupPath}, nil
-}
-
-// restoreStashedOriginals best-effort restores previously stashed originals.
-func restoreStashedOriginals(stashed []stashedOriginal) {
-	for _, s := range slices.Backward(stashed) {
-		if s.isLink {
-			_ = os.Symlink(s.linkTarget, s.origPath)
-
-			continue
-		}
-
-		if err := os.Rename(s.backupPath, s.origPath); err == nil {
-			_ = os.RemoveAll(filepath.Dir(s.backupPath))
-		}
-	}
-}
-
-// cleanupStashedOriginals permanently deletes backed-up originals after commit
-// and returns warnings for any backup directories that could not be removed.
-func cleanupStashedOriginals(stashed []stashedOriginal) []string {
-	var warnings []string
-
-	for _, s := range stashed {
-		if s.isLink || s.backupPath == "" {
-			continue
-		}
-
-		bakDir := filepath.Dir(s.backupPath)
-		if err := os.RemoveAll(bakDir); err != nil {
-			warnings = append(warnings, fmt.Sprintf("could not remove temporary move backup %s: %v", bakDir, err))
-		}
-	}
-
-	return warnings
 }

@@ -8,12 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 const (
@@ -69,8 +69,6 @@ func runImport(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		Yes:          env.global.Yes,
 		Force:        parsed.Bools[flagForce],
 		DryRun:       env.global.DryRun,
-		ProjectRefs:  libraryProjectRefs(),
-		ProjectOps:   libraryImportProjectOps(),
 		OnConflict:   library.ConflictMode(parsed.Strings[flagOnConflict]),
 	}
 
@@ -87,7 +85,7 @@ func runImport(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		}
 	}
 
-	res, err := library.Import(ctx, opts)
+	res, err := syncer.Import(ctx, opts)
 	if err != nil {
 		return mapImportError(env, err)
 	}
@@ -491,45 +489,6 @@ func formatImportSkillLine(prefix string, s library.ImportSkillResult) string {
 		return fmt.Sprintf("%sImported %s", prefix, s.Skill)
 	default:
 		return fmt.Sprintf("%sImported %s", prefix, s.Skill)
-	}
-}
-
-func libraryImportProjectOps() library.ImportProjectOps {
-	return library.ImportProjectOps{
-		FindProjectRoot:           project.FindProjectRoot,
-		IsNotInProject:            func(err error) bool { return errors.Is(err, project.ErrNotInProject) },
-		ResolveContainedTargetDir: project.ResolveContainedTargetDir,
-		ActivateImportedSkills: func(
-			ctx context.Context,
-			projectRoot, manifestPath, homeDir string,
-			manifest *schema.Manifest,
-			cfg *schema.Config,
-			lf *schema.LockFile,
-			skills []string,
-			now time.Time,
-		) (library.MoveActivationResult, error) {
-			projRes, err := project.ActivateImportedSkills(ctx, projectRoot, manifestPath, homeDir, manifest, cfg, lf, skills, now)
-			if err != nil {
-				return library.MoveActivationResult{}, err
-			}
-
-			actions := make([]library.MoveSymlinkAction, len(projRes.SymlinkActions))
-			for i, a := range projRes.SymlinkActions {
-				actions[i] = library.MoveSymlinkAction{Kind: a.Kind, Target: a.Target, Skill: a.Skill, LinkPath: a.LinkPath, Detail: a.Detail}
-			}
-
-			conflicts := make([]library.MoveSymlinkConflict, len(projRes.Conflicts))
-			for i, c := range projRes.Conflicts {
-				conflicts[i] = library.MoveSymlinkConflict{Target: c.Target, Skill: c.Skill, LinkPath: c.LinkPath, EntryKind: c.EntryKind, Hint: c.Hint}
-			}
-
-			return library.MoveActivationResult{
-				SymlinkActions:      actions,
-				Conflicts:           conflicts,
-				WorktreeWarning:     projRes.WorktreeWarning,
-				ExcludeSkippedNoGit: projRes.ExcludeSkippedNoGit,
-			}, nil
-		},
 	}
 }
 

@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/project"
 )
 
@@ -236,14 +235,4 @@ func mapAllUnknownActivateError(allUnk *project.AllUnknownActivateError) *UsageE
 	}
 
 	return usage
-}
-
-// libraryProjectRefs returns read-only project-registry callbacks backed by
-// internal/project for library operations.
-func libraryProjectRefs() library.ProjectRefs {
-	return library.ProjectRefs{
-		PreflightRegistry:            project.PreflightRegistry,
-		ReferencingProjects:          project.ReferencingProjects,
-		ReferencingProjectsWithStale: project.ReferencingProjectsWithStale,
-	}
 }

@@ -7,7 +7,6 @@ package syncer
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -361,17 +360,7 @@ func importAdoptedSkills(
 			continue
 		}
 
-		impRes, err := library.Import(ctx, library.ImportOptions{
-			ProjectOps: library.ImportProjectOps{
-				FindProjectRoot:           project.FindProjectRoot,
-				IsNotInProject:            func(err error) bool { return errors.Is(err, project.ErrNotInProject) },
-				ResolveContainedTargetDir: project.ResolveContainedTargetDir,
-			},
-			ProjectRefs: library.ProjectRefs{
-				PreflightRegistry:            project.PreflightRegistry,
-				ReferencingProjects:          project.ReferencingProjects,
-				ReferencingProjectsWithStale: project.ReferencingProjectsWithStale,
-			},
+		impRes, err := Import(ctx, library.ImportOptions{
 			HomeDir:           opts.HomeDir,
 			Path:              u.AbsPath,
 			Move:              true,

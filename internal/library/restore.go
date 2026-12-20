@@ -125,22 +125,6 @@ func preflightLibraryConfig(homeDir string) (*schema.Config, error) {
 	return cfg, nil
 }
 
-// preflightWithRegistry validates both config.json and projects.json for
-// operations that strictly depend on project registry integrity (remove and
-// restore).
-func preflightWithRegistry(homeDir string, refs ProjectRefs) (*schema.Config, error) {
-	cfg, err := preflightLibraryConfig(homeDir)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := refs.preflight(homeDir); err != nil {
-		return nil, fmt.Errorf("validate projects.json: %w", err)
-	}
-
-	return cfg, nil
-}
-
 // validateRestoreTarget verifies that a linked backup specifies a valid
 // absolute target path before previewing or mutating the store.
 func validateRestoreTarget(selected BackupRecord) error {

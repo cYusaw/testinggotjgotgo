@@ -1,13 +1,12 @@
-// File project_refs.go defines optional read-only project-registry callbacks so
-// library operations can enforce reference guards and report affected projects
-// without importing internal/project.
+// File project_refs.go defines optional read-only project-registry callbacks
+// temporarily retained for import.go until import project coordination moves
+// into internal/syncer.
 
 package library
 
 import "github.com/not-lucky/ars/internal/schema"
 
-// ProjectRefs supplies optional read-only project-registry queries to library
-// operations. Nil callbacks are treated as no project references.
+// ProjectRefs supplies optional read-only project-registry queries.
 type ProjectRefs struct {
 	// PreflightRegistry validates projects.json readability and schemaVersion.
 	PreflightRegistry func(homeDir string) error
@@ -18,26 +17,10 @@ type ProjectRefs struct {
 	ReferencingProjectsWithStale func(homeDir, skill string, cfg *schema.Config) (refs, stale []string, err error)
 }
 
-func (p ProjectRefs) preflight(homeDir string) error {
-	if p.PreflightRegistry == nil {
-		return nil
-	}
-
-	return p.PreflightRegistry(homeDir)
-}
-
 func (p ProjectRefs) referencing(homeDir, skill string, cfg *schema.Config) ([]string, error) {
 	if p.ReferencingProjects == nil {
 		return nil, nil
 	}
 
 	return p.ReferencingProjects(homeDir, skill, cfg)
-}
-
-func (p ProjectRefs) referencingWithStale(homeDir, skill string, cfg *schema.Config) ([]string, []string, error) {
-	if p.ReferencingProjectsWithStale == nil {
-		return nil, nil, nil
-	}
-
-	return p.ReferencingProjectsWithStale(homeDir, skill, cfg)
 }

@@ -35,7 +35,6 @@ type RemoveOptions struct {
 	DryRun         bool
 	Now            func() time.Time
 	BeforeLockHook func() error
-	ProjectRefs    ProjectRefs
 }
 
 // UnknownRemoveItem reports a requested skill that does not exist in the store.
@@ -83,14 +82,22 @@ func (r RemoveResult) HasFindings() bool {
 	return len(r.Blocked) > 0 || len(r.Unknown) > 0 || len(r.Errors) > 0
 }
 
-// plannedRemoveItem holds pre-lock state and backup plan for one skill.
-type plannedRemoveItem struct {
-	skill            string
-	kind             schema.SkillKind
-	preSnap          StoreSnapshot
-	backupReason     schema.BackupReason
-	affectedProjects []string
-	affectedProfiles []string
+// PlannedRemoveItem holds pre-lock state and backup plan for one skill.
+type PlannedRemoveItem struct {
+	Skill            string
+	Kind             schema.SkillKind
+	PreSnap          StoreSnapshot
+	BackupReason     schema.BackupReason
+	AffectedProjects []string
+	AffectedProfiles []string
+}
+
+// PreparedRemove holds validated pre-lock removal inputs for cross-domain
+// coordinators.
+type PreparedRemove struct {
+	Config  *schema.Config
+	Items   []PlannedRemoveItem
+	Unknown []UnknownRemoveItem
 }
 
 // Remove deletes one or more skills from <homeDir>/store and lock.json.
@@ -99,7 +106,7 @@ type plannedRemoveItem struct {
 // before deletion unless NoBackup is true. Linked skills unlink only the store
 // symlink and never modify the external target directory.
 func Remove(ctx context.Context, opts RemoveOptions) (RemoveResult, error) {
-	skills, cfg, lf, knownNames, err := preflightRemove(ctx, opts)
+	prep, err := PrepareRemove(ctx, opts)
 	if err != nil {
 		return RemoveResult{}, err
 	}
@@ -108,26 +115,38 @@ func Remove(ctx context.Context, opts RemoveOptions) (RemoveResult, error) {
 		DryRun:        opts.DryRun,
 		Removed:       []RemovedSkillItem{},
 		Blocked:       []BlockedRemoveItem{},
-		Unknown:       []UnknownRemoveItem{},
+		Unknown:       prep.Unknown,
 		StaleProjects: []string{},
 		Actions:       []Action{},
 		Warnings:      []string{},
 		Errors:        []string{},
 	}
 
-	toRemove, staleSet, err := planRemovals(opts, skills, knownNames, cfg, lf, &res)
-	if err != nil {
-		return RemoveResult{}, err
-	}
+	toRemove := make([]PlannedRemoveItem, 0, len(prep.Items))
+	for _, item := range prep.Items {
+		refProfiles := ProfilesContainingSkill(prep.Config, item.Skill)
+		if len(refProfiles) > 0 && !opts.Force {
+			res.Blocked = append(res.Blocked, BlockedRemoveItem{
+				Skill:    item.Skill,
+				Projects: []string{},
+				Profiles: refProfiles,
+				Hints:    BuildDetachHints(item.Skill, nil, refProfiles),
+			})
 
-	res.StaleProjects = slices.Sorted(maps.Keys(staleSet))
+			continue
+		}
+
+		item.AffectedProjects = []string{}
+		item.AffectedProfiles = refProfiles
+		toRemove = append(toRemove, item)
+	}
 
 	if len(toRemove) == 0 && len(res.Blocked) == 0 && len(res.Unknown) > 0 {
 		return RemoveResult{}, &AllUnknownRemoveError{Unknown: res.Unknown}
 	}
 
 	if opts.DryRun || len(toRemove) == 0 {
-		populateDryRunRemovals(opts.HomeDir, toRemove, &res)
+		PopulateDryRunRemovals(opts.HomeDir, toRemove, &res)
 
 		return res, nil
 	}
@@ -143,6 +162,60 @@ func Remove(ctx context.Context, opts RemoveOptions) (RemoveResult, error) {
 	}
 
 	return res, nil
+}
+
+// PrepareRemove validates remove options, loads config.json and lock.json,
+// captures pre-lock store snapshots, and separates unknown skills from
+// removable candidates with their computed backup reasons.
+func PrepareRemove(ctx context.Context, opts RemoveOptions) (PreparedRemove, error) {
+	skills, cfg, lf, knownNames, err := preflightRemove(ctx, opts)
+	if err != nil {
+		return PreparedRemove{}, err
+	}
+
+	unknown := []UnknownRemoveItem{}
+	items := make([]PlannedRemoveItem, 0, len(skills))
+
+	for _, name := range skills {
+		snap, snapErr := CaptureStoreSnapshot(opts.HomeDir, name, lf, false)
+		if snapErr != nil {
+			return PreparedRemove{}, snapErr
+		}
+
+		if !snap.OnDisk && !snap.InLock {
+			unknown = append(unknown, UnknownRemoveItem{
+				Name:        name,
+				Suggestions: suggestOtherSkills(name, knownNames),
+			})
+
+			continue
+		}
+
+		reason, liveHash, reasonErr := resolveRemoveBackupReason(opts.HomeDir, opts.NoBackup, snap)
+		if reasonErr != nil {
+			return PreparedRemove{}, reasonErr
+		}
+
+		if liveHash != "" {
+			snap.CheckDiskHash = true
+			snap.DiskHash = liveHash
+		}
+
+		items = append(items, PlannedRemoveItem{
+			Skill:            name,
+			Kind:             effectiveRemoveKind(snap),
+			PreSnap:          snap,
+			BackupReason:     reason,
+			AffectedProjects: []string{},
+			AffectedProfiles: []string{},
+		})
+	}
+
+	return PreparedRemove{
+		Config:  cfg,
+		Items:   items,
+		Unknown: unknown,
+	}, nil
 }
 
 // preflightRemove validates remove options and loads config, lockfile, and
@@ -164,7 +237,7 @@ func preflightRemove(
 		return nil, nil, nil, nil, err
 	}
 
-	cfg, err := preflightWithRegistry(opts.HomeDir, opts.ProjectRefs)
+	cfg, err := preflightLibraryConfig(opts.HomeDir)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -204,80 +277,9 @@ func validateAndDedupeSkillNames(raw []string) ([]string, error) {
 	return out, nil
 }
 
-// planRemovals inspects each requested skill, classifying it as unknown,
-// blocked by references, or ready for removal with an optional backup reason.
-func planRemovals(
-	opts RemoveOptions,
-	skills, knownNames []string,
-	cfg *schema.Config,
-	lf *schema.LockFile,
-	res *RemoveResult,
-) ([]plannedRemoveItem, map[string]struct{}, error) {
-	staleSet := make(map[string]struct{})
-	toRemove := make([]plannedRemoveItem, 0, len(skills))
-
-	for _, name := range skills {
-		snap, err := CaptureStoreSnapshot(opts.HomeDir, name, lf, false)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		if !snap.OnDisk && !snap.InLock {
-			res.Unknown = append(res.Unknown, UnknownRemoveItem{
-				Name:        name,
-				Suggestions: suggestOtherSkills(name, knownNames),
-			})
-
-			continue
-		}
-
-		refProjects, stale, err := opts.ProjectRefs.referencingWithStale(opts.HomeDir, name, cfg)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		for _, s := range stale {
-			staleSet[s] = struct{}{}
-		}
-
-		refProfiles := profilesContainingSkill(cfg, name)
-		if (len(refProjects) > 0 || len(refProfiles) > 0) && !opts.Force {
-			res.Blocked = append(res.Blocked, BlockedRemoveItem{
-				Skill:    name,
-				Projects: refProjects,
-				Profiles: refProfiles,
-				Hints:    buildDetachHints(name, refProjects, refProfiles),
-			})
-
-			continue
-		}
-
-		reason, liveHash, err := resolveRemoveBackupReason(opts.HomeDir, opts.NoBackup, snap)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		if liveHash != "" {
-			snap.CheckDiskHash = true
-			snap.DiskHash = liveHash
-		}
-
-		toRemove = append(toRemove, plannedRemoveItem{
-			skill:            name,
-			kind:             effectiveRemoveKind(snap),
-			preSnap:          snap,
-			backupReason:     reason,
-			affectedProjects: refProjects,
-			affectedProfiles: refProfiles,
-		})
-	}
-
-	return toRemove, staleSet, nil
-}
-
-// profilesContainingSkill returns the sorted names of profiles in cfg that
+// ProfilesContainingSkill returns the sorted names of profiles in cfg that
 // contain skill.
-func profilesContainingSkill(cfg *schema.Config, skill string) []string {
+func ProfilesContainingSkill(cfg *schema.Config, skill string) []string {
 	if cfg == nil || len(cfg.Profiles) == 0 {
 		return []string{}
 	}
@@ -293,9 +295,9 @@ func profilesContainingSkill(cfg *schema.Config, skill string) []string {
 	return out
 }
 
-// buildDetachHints builds concrete detach commands for each referencing
+// BuildDetachHints builds concrete detach commands for each referencing
 // project and profile.
-func buildDetachHints(skill string, projects, profiles []string) []string {
+func BuildDetachHints(skill string, projects, profiles []string) []string {
 	hints := make([]string, 0, len(projects)+len(profiles))
 	for _, p := range projects {
 		hints = append(hints, fmt.Sprintf("ars -C %s disable %s", ShellQuoteArg(p), skill))
@@ -358,17 +360,17 @@ func effectiveRemoveKind(snap StoreSnapshot) schema.SkillKind {
 	return schema.KindLocal
 }
 
-// populateDryRunRemovals fills Removed and Actions for dry-run previews.
-func populateDryRunRemovals(homeDir string, toRemove []plannedRemoveItem, res *RemoveResult) {
+// PopulateDryRunRemovals fills Removed and Actions for dry-run previews.
+func PopulateDryRunRemovals(homeDir string, toRemove []PlannedRemoveItem, res *RemoveResult) {
 	for _, p := range toRemove {
-		storePath := SkillStorePath(homeDir, p.skill)
+		storePath := SkillStorePath(homeDir, p.Skill)
 		res.Removed = append(res.Removed, RemovedSkillItem{
-			Skill:            p.skill,
-			Kind:             p.kind,
+			Skill:            p.Skill,
+			Kind:             p.Kind,
 			StorePath:        storePath,
-			BackupReason:     p.backupReason,
-			AffectedProjects: slices.Clone(p.affectedProjects),
-			AffectedProfiles: slices.Clone(p.affectedProfiles),
+			BackupReason:     p.BackupReason,
+			AffectedProjects: slices.Clone(p.AffectedProjects),
+			AffectedProfiles: slices.Clone(p.AffectedProfiles),
 		})
 		res.Actions = append(res.Actions, buildRemoveItemActions(homeDir, p, "", true)...)
 	}
@@ -380,7 +382,7 @@ func populateDryRunRemovals(homeDir string, toRemove []plannedRemoveItem, res *R
 func executeRemovals(
 	ctx context.Context,
 	opts RemoveOptions,
-	toRemove []plannedRemoveItem,
+	toRemove []PlannedRemoveItem,
 	res *RemoveResult,
 ) error {
 	lock, err := storelock.Acquire(ctx, opts.HomeDir, "remove")
@@ -397,21 +399,34 @@ func executeRemovals(
 		return fmt.Errorf("reload lock.json: %w", err)
 	}
 
+	if err := recheckRemoveProfilesLocked(opts.HomeDir, opts.Force, toRemove); err != nil {
+		return err
+	}
+
+	return CommitRemoveLocked(opts.HomeDir, lf, toRemove, opts.Now, res)
+}
+
+// CommitRemoveLocked verifies every planned snapshot under the caller-held
+// library lock and removes each skill without rolling back earlier succeeded
+// removals if a later skill fails.
+func CommitRemoveLocked(
+	homeDir string,
+	lf *schema.LockFile,
+	toRemove []PlannedRemoveItem,
+	nowFn func() time.Time,
+	res *RemoveResult,
+) error {
 	for _, p := range toRemove {
-		if err := VerifyStoreSnapshot(opts.HomeDir, lf, p.preSnap); err != nil {
+		if err := VerifyStoreSnapshot(homeDir, lf, p.PreSnap); err != nil {
 			return err
 		}
 	}
 
-	if err := recheckRemoveReferencesLocked(opts.HomeDir, opts.Force, toRemove, res, opts.ProjectRefs); err != nil {
-		return err
-	}
-
-	now := resolveNow(opts.Now)
+	now := resolveNow(nowFn)
 	for _, p := range toRemove {
-		item, actions, warnings, rmErr := removeOneLocked(opts.HomeDir, p, now, lf)
+		item, actions, warnings, rmErr := removeOneLocked(homeDir, p, now, lf)
 		if rmErr != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", p.skill, rmErr))
+			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", p.Skill, rmErr))
 
 			continue
 		}
@@ -429,20 +444,20 @@ func executeRemovals(
 // lock.json commit fails.
 func removeOneLocked(
 	homeDir string,
-	p plannedRemoveItem,
+	p PlannedRemoveItem,
 	now time.Time,
 	lf *schema.LockFile,
 ) (RemovedSkillItem, []Action, []string, error) {
-	storePath := SkillStorePath(homeDir, p.skill)
+	storePath := SkillStorePath(homeDir, p.Skill)
 
 	req := SwapRequest{
 		HomeDir:      homeDir,
-		Skill:        p.skill,
-		BackupReason: p.backupReason,
+		Skill:        p.Skill,
+		BackupReason: p.BackupReason,
 		Now:          now,
 	}
-	if p.preSnap.InLock {
-		existing := p.preSnap.LockEntry
+	if p.PreSnap.InLock {
+		existing := p.PreSnap.LockEntry
 		req.ExistingEntry = &existing
 	}
 
@@ -451,12 +466,12 @@ func removeOneLocked(
 		return RemovedSkillItem{}, nil, nil, err
 	}
 
-	prevEntry, hadPrev := lf.Skills[p.skill]
+	prevEntry, hadPrev := lf.Skills[p.Skill]
 	if hadPrev {
-		delete(lf.Skills, p.skill)
+		delete(lf.Skills, p.Skill)
 
 		if saveErr := schema.SaveLockFile(LockFilePath(homeDir), lf); saveErr != nil {
-			lf.Skills[p.skill] = prevEntry
+			lf.Skills[p.Skill] = prevEntry
 			rbErr := rollbackVacated(storePath, vacated)
 
 			return RemovedSkillItem{}, nil, nil, errors.Join(fmt.Errorf("commit lock.json: %w", saveErr), rbErr)
@@ -470,20 +485,20 @@ func removeOneLocked(
 	var warnings []string
 
 	if vacated.backupDir != "" {
-		if _, _, pruneErr := pruneSkillBackupsLocked(homeDir, p.skill, DefaultBackupRetention, vacated.backupDir); pruneErr != nil {
-			warnings = append(warnings, fmt.Sprintf("auto-prune backups for %q failed: %v", p.skill, pruneErr))
+		if _, _, pruneErr := pruneSkillBackupsLocked(homeDir, p.Skill, DefaultBackupRetention, vacated.backupDir); pruneErr != nil {
+			warnings = append(warnings, fmt.Sprintf("auto-prune backups for %q failed: %v", p.Skill, pruneErr))
 		}
 	}
 
 	item := RemovedSkillItem{
-		Skill:            p.skill,
-		Kind:             p.kind,
+		Skill:            p.Skill,
+		Kind:             p.Kind,
 		StorePath:        storePath,
 		BackupDir:        vacated.backupDir,
 		BackupTimestamp:  vacated.backupTS,
-		BackupReason:     p.backupReason,
-		AffectedProjects: slices.Clone(p.affectedProjects),
-		AffectedProfiles: slices.Clone(p.affectedProfiles),
+		BackupReason:     p.BackupReason,
+		AffectedProjects: slices.Clone(p.AffectedProjects),
+		AffectedProfiles: slices.Clone(p.AffectedProfiles),
 	}
 
 	return item, buildRemoveItemActions(homeDir, p, vacated.backupTS, false), warnings, nil
@@ -491,49 +506,49 @@ func removeOneLocked(
 
 // buildRemoveItemActions builds planned or applied Action entries for one
 // removed skill.
-func buildRemoveItemActions(homeDir string, p plannedRemoveItem, backupTS string, dryRun bool) []Action {
-	storePath := SkillStorePath(homeDir, p.skill)
+func buildRemoveItemActions(homeDir string, p PlannedRemoveItem, backupTS string, dryRun bool) []Action {
+	storePath := SkillStorePath(homeDir, p.Skill)
 	actions := make([]Action, 0, 3)
 
-	if dryRun && p.backupReason != "" {
+	if dryRun && p.BackupReason != "" {
 		actions = append(actions, Action{
 			Kind:   actionKindBackup,
-			Target: p.skill,
-			Detail: fmt.Sprintf("back up %q (reason: %s)", p.skill, p.backupReason),
+			Target: p.Skill,
+			Detail: fmt.Sprintf("back up %q (reason: %s)", p.Skill, p.BackupReason),
 		})
 	} else if backupTS != "" {
 		actions = append(actions, Action{
 			Kind:   actionKindBackup,
-			Target: p.skill,
-			Detail: fmt.Sprintf("saved %s backup %s", p.backupReason, backupTS),
+			Target: p.Skill,
+			Detail: fmt.Sprintf("saved %s backup %s", p.BackupReason, backupTS),
 		})
 	}
 
 	removeKind := actionKindRemove
 	verb := "removed"
 
-	if p.preSnap.IsSymlink {
+	if p.PreSnap.IsSymlink {
 		removeKind = actionKindUnlink
 		verb = "unlinked"
 	}
 
 	if dryRun {
-		if p.preSnap.IsSymlink {
+		if p.PreSnap.IsSymlink {
 			verb = "unlink"
 		} else {
 			verb = "remove"
 		}
 	}
 
-	if p.preSnap.OnDisk {
+	if p.PreSnap.OnDisk {
 		actions = append(actions, Action{
 			Kind:   removeKind,
 			Target: storePath,
-			Detail: fmt.Sprintf("%s %q from store", verb, p.skill),
+			Detail: fmt.Sprintf("%s %q from store", verb, p.Skill),
 		})
 	}
 
-	if p.preSnap.InLock {
+	if p.PreSnap.InLock {
 		lockVerb := "removed"
 		if dryRun {
 			lockVerb = "remove"
@@ -542,7 +557,7 @@ func buildRemoveItemActions(homeDir string, p plannedRemoveItem, backupTS string
 		actions = append(actions, Action{
 			Kind:   actionKindUpdate,
 			Target: LockFilePath(homeDir),
-			Detail: fmt.Sprintf("%s %q from lock.json", lockVerb, p.skill),
+			Detail: fmt.Sprintf("%s %q from lock.json", lockVerb, p.Skill),
 		})
 	}
 
@@ -563,49 +578,29 @@ func BackupDisplayPath(homeDir, skill, backupDir, backupTS string) string {
 	return SkillBackupsDir(homeDir)
 }
 
-// recheckRemoveReferencesLocked reloads config.json under the held library
-// lock and re-verifies referencing projects and profiles to close the TOCTOU
-// gap between pre-lock planning and deletion.
-func recheckRemoveReferencesLocked(
+// recheckRemoveProfilesLocked reloads config.json under the held library lock
+// and re-verifies profile references to close the TOCTOU gap.
+func recheckRemoveProfilesLocked(
 	homeDir string,
 	force bool,
-	toRemove []plannedRemoveItem,
-	res *RemoveResult,
-	refs ProjectRefs,
+	toRemove []PlannedRemoveItem,
 ) error {
 	cfg, err := schema.LoadConfig(ConfigFilePath(homeDir))
 	if err != nil {
 		return fmt.Errorf("reload config.json: %w", err)
 	}
 
-	staleSet := make(map[string]struct{}, len(res.StaleProjects))
-	for _, s := range res.StaleProjects {
-		staleSet[s] = struct{}{}
-	}
-
 	for i := range toRemove {
-		refProjects, stale, refErr := refs.referencingWithStale(homeDir, toRemove[i].skill, cfg)
-		if refErr != nil {
-			return refErr
-		}
-
-		for _, s := range stale {
-			staleSet[s] = struct{}{}
-		}
-
-		refProfiles := profilesContainingSkill(cfg, toRemove[i].skill)
-		if !force && (len(refProjects) > 0 || len(refProfiles) > 0) {
+		refProfiles := ProfilesContainingSkill(cfg, toRemove[i].Skill)
+		if !force && len(refProfiles) > 0 {
 			return &LockDriftError{
-				Skill:  toRemove[i].skill,
-				Detail: fmt.Sprintf("skill is now referenced by %d project(s) and %d profile(s)", len(refProjects), len(refProfiles)),
+				Skill:  toRemove[i].Skill,
+				Detail: fmt.Sprintf("skill is now referenced by 0 project(s) and %d profile(s)", len(refProfiles)),
 			}
 		}
 
-		toRemove[i].affectedProjects = refProjects
-		toRemove[i].affectedProfiles = refProfiles
+		toRemove[i].AffectedProfiles = refProfiles
 	}
-
-	res.StaleProjects = slices.Sorted(maps.Keys(staleSet))
 
 	return nil
 }

@@ -54,10 +54,10 @@ func registerStaleProject(t *testing.T, homeDir string) {
 	}
 }
 
-func assertBlockedRemoveWithStale(t *testing.T, homeDir, skillName, projRoot string) {
+func assertBlockedRemoveWithStale(t *testing.T, homeDir, skillName, _ string) {
 	t.Helper()
 
-	res, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}, ProjectRefs: testProjectRefs()})
+	res, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}})
 	if err != nil {
 		t.Fatalf("Remove(referenced): %v", err)
 	}
@@ -66,21 +66,16 @@ func assertBlockedRemoveWithStale(t *testing.T, homeDir, skillName, projRoot str
 		t.Fatalf("expected 1 blocked skill, got %+v", res)
 	}
 
-	if len(res.StaleProjects) != 1 {
-		t.Fatalf("expected 1 stale project, got %v", res.StaleProjects)
-	}
-
 	joinedHints := strings.Join(res.Blocked[0].Hints, "\n")
-	if !strings.Contains(joinedHints, "ars -C "+projRoot+" disable "+skillName) ||
-		!strings.Contains(joinedHints, "ars profile rm core "+skillName) {
+	if !strings.Contains(joinedHints, "ars profile rm core "+skillName) {
 		t.Fatalf("missing detach hints in %q", joinedHints)
 	}
 }
 
-func assertForcedRemoveAndRestore(t *testing.T, homeDir, skillName, projRoot string) {
+func assertForcedRemoveAndRestore(t *testing.T, homeDir, skillName, _ string) {
 	t.Helper()
 
-	forceRes, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}, Force: true, ProjectRefs: testProjectRefs()})
+	forceRes, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}, Force: true})
 	if err != nil {
 		t.Fatalf("Remove(--force): %v", err)
 	}
@@ -94,7 +89,7 @@ func assertForcedRemoveAndRestore(t *testing.T, homeDir, skillName, projRoot str
 		t.Fatalf("expected remove backup for authored skill, got %+v", rm)
 	}
 
-	if !slices.Contains(rm.AffectedProjects, projRoot) || !slices.Contains(rm.AffectedProfiles, "core") {
+	if !slices.Contains(rm.AffectedProfiles, "core") {
 		t.Fatalf("expected affected project and profile, got %+v", rm)
 	}
 

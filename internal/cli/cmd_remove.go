@@ -12,6 +12,7 @@ import (
 
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/schema"
+	"github.com/not-lucky/ars/internal/syncer"
 )
 
 const (
@@ -67,13 +68,12 @@ func runRemove(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return nil
 	}
 
-	res, err := library.Remove(ctx, library.RemoveOptions{
-		HomeDir:     homeDir,
-		Skills:      skills,
-		Force:       parsed.Bools[flagForce],
-		NoBackup:    parsed.Bools[flagNoBackup],
-		DryRun:      env.global.DryRun,
-		ProjectRefs: libraryProjectRefs(),
+	res, err := syncer.Remove(ctx, library.RemoveOptions{
+		HomeDir:  homeDir,
+		Skills:   skills,
+		Force:    parsed.Bools[flagForce],
+		NoBackup: parsed.Bools[flagNoBackup],
+		DryRun:   env.global.DryRun,
 	})
 	if err != nil {
 		return handleRemoveError(env, err)

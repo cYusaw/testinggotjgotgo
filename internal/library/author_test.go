@@ -794,11 +794,10 @@ func TestNew_SucceedsWithCorruptOrNewerProjectsJSON(t *testing.T) {
 			}
 
 			// Verify Remove remains fail-closed on unreadable projects.json.
-			if _, rmErr := library.Remove(t.Context(), library.RemoveOptions{
-				HomeDir:     homeDir,
-				Skills:      []string{"resilient-skill"},
-				Force:       true,
-				ProjectRefs: library.ProjectRefs{PreflightRegistry: project.PreflightRegistry, ReferencingProjects: project.ReferencingProjects, ReferencingProjectsWithStale: project.ReferencingProjectsWithStale},
+			if _, rmErr := syncer.Remove(t.Context(), library.RemoveOptions{
+				HomeDir: homeDir,
+				Skills:  []string{"resilient-skill"},
+				Force:   true,
 			}); rmErr == nil {
 				t.Fatalf("Remove should fail closed with %s projects.json", tc.name)
 			}

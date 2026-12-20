@@ -15,10 +15,11 @@ import (
 
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 // StoreDirName is the skill store subdirectory under ARS_HOME.
-const StoreDirName = "store"
+const StoreDirName = schema.StoreDirName
 
 // SymlinkAction records a single filesystem mutation (or dry-run plan)
 // performed by the project engine.
@@ -51,7 +52,7 @@ type LinkResult struct {
 // CanonicalStoreDir returns the canonicalized absolute path to
 // <homeDir>/store without dereferencing individual skill entries.
 func CanonicalStoreDir(homeDir string) (string, error) {
-	return CanonicalRoot(filepath.Join(homeDir, StoreDirName))
+	return schema.CanonicalStoreDir(homeDir)
 }
 
 // resolveContainedTargetDir validates target and verifies that no existing path

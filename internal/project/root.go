@@ -10,13 +10,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/not-lucky/ars/internal/schema"
 )
 
 // ManifestFilename is the project manifest filename located at a project root.
-const ManifestFilename = "ars.json"
+const ManifestFilename = schema.ManifestFilename
 
 var (
 	// ErrNotInProject indicates that no ars.json manifest was found in the
@@ -125,42 +124,5 @@ func FindProjectRoot(startDir string) (string, error) {
 // CanonicalRoot resolves dir to an absolute path and evaluates symlinks on the
 // longest existing ancestor, re-appending any non-existent trailing segments.
 func CanonicalRoot(dir string) (string, error) {
-	if dir == "" {
-		return "", errors.New("canonical root: directory must not be empty")
-	}
-
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return "", fmt.Errorf("resolve absolute path %q: %w", dir, err)
-	}
-
-	return canonicalizeWithAncestors(filepath.Clean(absDir)), nil
-}
-
-// canonicalizeWithAncestors resolves symlinks along the longest existing
-// ancestor of absPath and re-appends missing trailing components.
-func canonicalizeWithAncestors(absPath string) string {
-	cur := filepath.Clean(absPath)
-
-	var tail []string
-
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			out := filepath.Clean(resolved)
-			for _, part := range slices.Backward(tail) {
-				out = filepath.Join(out, part)
-			}
-
-			return filepath.Clean(out)
-		}
-
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(absPath)
-		}
-
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
+	return schema.CanonicalRoot(dir)
 }

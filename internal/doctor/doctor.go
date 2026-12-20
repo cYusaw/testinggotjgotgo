@@ -39,11 +39,11 @@ const (
 
 // Library layout filenames under HomeDir.
 const (
-	configFilename   = "config.json"
-	lockFilename     = "lock.json"
-	libraryLockFile  = ".lock"
-	stagingDirName   = ".staging"
-	stagingLockExt   = ".lock"
+	configFilename   = schema.ConfigFilename
+	lockFilename     = schema.LockFilename
+	libraryLockFile  = schema.LibraryLockName
+	stagingDirName   = schema.StagingDirName
+	stagingLockExt   = schema.LibraryLockName
 	maxSuggestions   = 3
 	doctorFixCmdName = "doctor --fix"
 )

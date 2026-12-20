@@ -719,7 +719,7 @@ func acquireConfigLock(ctx context.Context, homeDir, cmdName string) (*fsx.Lock,
 		}
 	}
 
-	lockPath := filepath.Join(homeDir, ".lock")
+	lockPath := schema.LibraryLockPath(homeDir)
 
 	lock, err := fsx.AcquireLock(ctx, lockPath, cmdName, fsx.DefaultLockTimeout)
 	if err != nil {

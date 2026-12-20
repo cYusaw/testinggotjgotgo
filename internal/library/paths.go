@@ -8,55 +8,57 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (
-	storeDirName    = "store"
-	stagingDirName  = ".staging"
-	backupsDirName  = "backups"
-	skillsDirName   = "skills"
-	lockFilename    = "lock.json"
-	configFilename  = "config.json"
-	libraryLockName = ".lock"
-	lockEntryName   = "lock-entry.json"
-	backupContent   = "content"
+	storeDirName    = schema.StoreDirName
+	stagingDirName  = schema.StagingDirName
+	backupsDirName  = schema.BackupsDirName
+	skillsDirName   = schema.SkillsDirName
+	lockFilename    = schema.LockFilename
+	configFilename  = schema.ConfigFilename
+	libraryLockName = schema.LibraryLockName
+	lockEntryName   = schema.LockEntryFilename
+	backupContent   = schema.BackupContentDir
 )
 
 // StoreDir returns the library store directory (<homeDir>/store).
 func StoreDir(homeDir string) string {
-	return filepath.Join(homeDir, storeDirName)
+	return schema.StoreDir(homeDir)
 }
 
 // SkillStorePath returns the store path for a single skill (<homeDir>/store/<skill>).
 func SkillStorePath(homeDir, skill string) string {
-	return filepath.Join(homeDir, storeDirName, skill)
+	return schema.SkillStorePath(homeDir, skill)
 }
 
 // LockFilePath returns the path to the library lockfile (<homeDir>/lock.json).
 func LockFilePath(homeDir string) string {
-	return filepath.Join(homeDir, lockFilename)
+	return schema.LockFilePath(homeDir)
 }
 
 // ConfigFilePath returns the path to the global config file (<homeDir>/config.json).
 func ConfigFilePath(homeDir string) string {
-	return filepath.Join(homeDir, configFilename)
+	return schema.ConfigFilePath(homeDir)
 }
 
 // LockPath returns the path to the global library advisory lock (<homeDir>/.lock).
 func LockPath(homeDir string) string {
-	return filepath.Join(homeDir, libraryLockName)
+	return schema.LibraryLockPath(homeDir)
 }
 
 // StagingRootDir returns the parent directory for active staging directories (<homeDir>/.staging).
 func StagingRootDir(homeDir string) string {
-	return filepath.Join(homeDir, stagingDirName)
+	return schema.StagingRootDir(homeDir)
 }
 
 // SkillBackupsDir returns the skill backup directory (<homeDir>/backups/skills).
 // Migration backups live separately under <homeDir>/backups/migrations and are
 // never accessed through this path.
 func SkillBackupsDir(homeDir string) string {
-	return filepath.Join(homeDir, backupsDirName, skillsDirName)
+	return schema.SkillBackupsDir(homeDir)
 }
 
 // verifySubdirNoSymlinks checks each existing path component under baseDir via

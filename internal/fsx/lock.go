@@ -258,6 +258,14 @@ func AcquireLock(ctx context.Context, lockPath, cmd string, timeout time.Duratio
 		return nil, fmt.Errorf("create lock directory for %s: %w", lockPath, err)
 	}
 
+	if info, statErr := os.Lstat(lockPath); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("lock %q must be a regular file (not a symlink)", lockPath)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat lock %q: %w", lockPath, statErr)
+	}
+
 	//nolint:gosec // lockPath is a controlled library or staging lock path.
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, lockFilePerm)
 	if err != nil {

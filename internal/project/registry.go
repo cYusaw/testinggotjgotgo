@@ -17,7 +17,7 @@ import (
 )
 
 // ProjectsFilename is the advisory project registry file under ARS_HOME.
-const ProjectsFilename = "projects.json"
+const ProjectsFilename = schema.ProjectsFilename
 
 // RegisteredProject pairs a valid canonical project root from projects.json
 // with its loaded manifest and last-synced timestamp.

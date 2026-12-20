@@ -341,7 +341,12 @@ func addSelectedSkill(
 		return handleCommandError(ctx, env, mapped, false), false
 	}
 
-	if writeErr := writeAddOutput(env, homeDir, addRes); writeErr != nil {
+	enableOut, enableErr := applyAddEnableForCLI(ctx, homeDir, projectRoot, enable, env.global.DryRun, addSkillNames(addRes), addSkillKinds(addRes))
+	if enableErr != nil {
+		return handleCommandError(ctx, env, handleAddError(env, syntheticParsed, enableErr), false), false
+	}
+
+	if writeErr := writeAddOutput(env, homeDir, addRes, enableOut); writeErr != nil {
 		return handleCommandError(ctx, env, writeErr, false), false
 	}
 

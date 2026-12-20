@@ -165,7 +165,7 @@ func runNew(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		}
 
 		if env.global.DryRun {
-			return writeNewOutput(env, previewRes, editorArgs)
+			return writeNewDryRunWithEditor(ctx, env, homeDir, projectRoot, previewRes, enable, editorArgs)
 		}
 	}
 
@@ -174,7 +174,12 @@ func runNew(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return handleAuthorMutationError(env, cmdNewName, env.global.DryRun, err)
 	}
 
-	return finalizeNewCommand(ctx, env, homeDir, res, openEditor)
+	enableOut, enErr := applySingleEnableForCLI(ctx, homeDir, projectRoot, res.Skill, schema.KindAuthored, enable, env.global.DryRun)
+	if enErr != nil {
+		return handleAuthorMutationError(env, cmdNewName, env.global.DryRun, enErr)
+	}
+
+	return finalizeNewCommand(ctx, env, homeDir, res, enableOut, openEditor)
 }
 
 // finalizeNewCommand writes "ars new" output and launches the editor when
@@ -184,9 +189,10 @@ func finalizeNewCommand(
 	env *runEnv,
 	homeDir string,
 	res library.NewResult,
+	enableOut enableOutcome,
 	openEditor bool,
 ) error {
-	writeErr := writeNewOutput(env, res, nil)
+	writeErr := writeNewOutput(env, res, enableOut, nil)
 	if writeErr != nil {
 		if _, isFindings := errors.AsType[*FindingsError](writeErr); isFindings && openEditor && !env.global.DryRun {
 			if editErr := runEditOnSkill(ctx, env, homeDir, res.Skill, "", false); editErr != nil {
@@ -261,23 +267,23 @@ func previewNewEditorCommand(homeDir, skillName string) ([]string, error) {
 
 // writeNewOutput renders human or JSON output for "ars new" and returns
 // *FindingsError when --enable encountered unmanaged target conflicts.
-func writeNewOutput(env *runEnv, res library.NewResult, dryRunEditorArgs []string) error {
-	if res.EnableResult != nil {
-		emitVerboseSymlinkActions(env, res.EnableResult.Actions)
-		emitVerboseExcludeSkippedNoGit(env, res.EnableResult.ExcludeSkippedNoGit)
+func writeNewOutput(env *runEnv, res library.NewResult, enableOut enableOutcome, dryRunEditorArgs []string) error {
+	if enableOut.Result != nil {
+		emitVerboseSymlinkActions(env, enableOut.Result.Actions)
+		emitVerboseExcludeSkippedNoGit(env, enableOut.Result.ExcludeSkippedNoGit)
 	}
 
 	if env.global.JSON {
-		return writeNewJSON(env, res)
+		return writeNewJSON(env, res, enableOut)
 	}
 
 	if !env.global.Quiet {
-		if err := writeNewHumanLines(env, res, dryRunEditorArgs); err != nil {
+		if err := writeNewHumanLines(env, res, enableOut, dryRunEditorArgs); err != nil {
 			return err
 		}
 	}
 
-	return finalizeOptionalEnableHuman(env, res.EnableResult)
+	return finalizeOptionalEnableHuman(env, enableOut.Result)
 }
 
 // formatShellArgs quotes each argument for safe copy-paste display.
@@ -291,7 +297,7 @@ func formatShellArgs(args []string) string {
 }
 
 // writeNewHumanLines prints human-readable lines for "ars new".
-func writeNewHumanLines(env *runEnv, res library.NewResult, dryRunEditorArgs []string) error {
+func writeNewHumanLines(env *runEnv, res library.NewResult, enableOut enableOutcome, dryRunEditorArgs []string) error {
 	prefix := ""
 	verb := "Created"
 
@@ -310,8 +316,8 @@ func writeNewHumanLines(env *runEnv, res library.NewResult, dryRunEditorArgs []s
 		}
 	}
 
-	if res.OutsideProjectHint != "" {
-		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, res.OutsideProjectHint); err != nil {
+	if enableOut.OutsideProjectHint != "" {
+		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, enableOut.OutsideProjectHint); err != nil {
 			return fmt.Errorf("write outside-project hint: %w", err)
 		}
 	}
@@ -320,16 +326,16 @@ func writeNewHumanLines(env *runEnv, res library.NewResult, dryRunEditorArgs []s
 }
 
 // writeNewJSON writes the standard MutatingEnvelope for "ars new --json".
-func writeNewJSON(env *runEnv, res library.NewResult) error {
+func writeNewJSON(env *runEnv, res library.NewResult, enableOut enableOutcome) error {
 	envelope := NewMutatingEnvelope(cmdNewName, res.DryRun)
 	envelope.Actions = append(envelope.Actions, toLibraryActionItems(res.Actions)...)
 	envelope.Warnings = append(envelope.Warnings, res.Warnings...)
 
-	if res.OutsideProjectHint != "" {
-		envelope.Warnings = append(envelope.Warnings, res.OutsideProjectHint)
+	if enableOut.OutsideProjectHint != "" {
+		envelope.Warnings = append(envelope.Warnings, enableOut.OutsideProjectHint)
 	}
 
-	hasConflicts := appendEnableToEnvelope(&envelope, res.EnableResult)
+	hasConflicts := appendEnableToEnvelope(&envelope, enableOut.Result)
 
 	if err := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); err != nil {
 		return fmt.Errorf("write new json: %w", err)
@@ -385,22 +391,32 @@ func runLink(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return handleAuthorMutationError(env, cmdLinkName, env.global.DryRun, err)
 	}
 
-	return writeLinkOutput(env, res)
+	enableOut, enErr := applySingleEnableForCLI(ctx, homeDir, projectRoot, res.Skill, schema.KindLinked, enable, env.global.DryRun)
+	if enErr != nil {
+		backupNote := ""
+		if res.BackupTimestamp != "" {
+			backupNote = fmt.Sprintf(" (backup %s saved)", res.BackupTimestamp)
+		}
+
+		return handleAuthorMutationError(env, cmdLinkName, env.global.DryRun, fmt.Errorf("skill %q was linked in store%s, but enabling it failed (run 'ars enable %s'): %w", res.Skill, backupNote, res.Skill, enErr))
+	}
+
+	return writeLinkOutput(env, res, enableOut)
 }
 
 // writeLinkOutput renders human or JSON output for "ars link".
-func writeLinkOutput(env *runEnv, res library.LinkResult) error {
-	if res.EnableResult != nil {
-		emitVerboseSymlinkActions(env, res.EnableResult.Actions)
-		emitVerboseExcludeSkippedNoGit(env, res.EnableResult.ExcludeSkippedNoGit)
+func writeLinkOutput(env *runEnv, res library.LinkResult, enableOut enableOutcome) error {
+	if enableOut.Result != nil {
+		emitVerboseSymlinkActions(env, enableOut.Result.Actions)
+		emitVerboseExcludeSkippedNoGit(env, enableOut.Result.ExcludeSkippedNoGit)
 	}
 
 	if env.global.JSON {
-		return writeLinkJSON(env, res)
+		return writeLinkJSON(env, res, enableOut)
 	}
 
 	if !env.global.Quiet {
-		if err := writeLinkHumanLines(env, res); err != nil {
+		if err := writeLinkHumanLines(env, res, enableOut); err != nil {
 			return err
 		}
 	}
@@ -409,11 +425,11 @@ func writeLinkOutput(env *runEnv, res library.LinkResult) error {
 		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 	}
 
-	return finalizeOptionalEnableHuman(env, res.EnableResult)
+	return finalizeOptionalEnableHuman(env, enableOut.Result)
 }
 
 // writeLinkHumanLines prints human-readable status lines for "ars link".
-func writeLinkHumanLines(env *runEnv, res library.LinkResult) error {
+func writeLinkHumanLines(env *runEnv, res library.LinkResult, enableOut enableOutcome) error {
 	prefix := ""
 	if res.DryRun {
 		prefix = dryRunPrefix
@@ -451,8 +467,8 @@ func writeLinkHumanLines(env *runEnv, res library.LinkResult) error {
 		}
 	}
 
-	if res.OutsideProjectHint != "" {
-		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, res.OutsideProjectHint); err != nil {
+	if enableOut.OutsideProjectHint != "" {
+		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, enableOut.OutsideProjectHint); err != nil {
 			return fmt.Errorf("write outside-project hint: %w", err)
 		}
 	}
@@ -461,13 +477,13 @@ func writeLinkHumanLines(env *runEnv, res library.LinkResult) error {
 }
 
 // writeLinkJSON writes the standard MutatingEnvelope for "ars link --json".
-func writeLinkJSON(env *runEnv, res library.LinkResult) error {
+func writeLinkJSON(env *runEnv, res library.LinkResult, enableOut enableOutcome) error {
 	envelope := NewMutatingEnvelope(cmdLinkName, res.DryRun)
 	envelope.Actions = append(envelope.Actions, toLibraryActionItems(res.Actions)...)
 	envelope.Warnings = append(envelope.Warnings, res.Warnings...)
 
-	if res.OutsideProjectHint != "" {
-		envelope.Warnings = append(envelope.Warnings, res.OutsideProjectHint)
+	if enableOut.OutsideProjectHint != "" {
+		envelope.Warnings = append(envelope.Warnings, enableOut.OutsideProjectHint)
 	}
 
 	if res.Replaced && len(res.AffectedProjects) > 0 {
@@ -481,7 +497,7 @@ func writeLinkJSON(env *runEnv, res library.LinkResult) error {
 		}
 	}
 
-	hasConflicts := appendEnableToEnvelope(&envelope, res.EnableResult)
+	hasConflicts := appendEnableToEnvelope(&envelope, enableOut.Result)
 
 	if err := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); err != nil {
 		return fmt.Errorf("write link json: %w", err)
@@ -903,4 +919,20 @@ func mapAuthorError(err error) error {
 	}
 
 	return mapLibraryError(err)
+}
+
+func writeNewDryRunWithEditor(
+	ctx context.Context,
+	env *runEnv,
+	homeDir, projectRoot string,
+	previewRes library.NewResult,
+	enable bool,
+	editorArgs []string,
+) error {
+	enableOut, enErr := applySingleEnableForCLI(ctx, homeDir, projectRoot, previewRes.Skill, schema.KindAuthored, enable, true)
+	if enErr != nil {
+		return handleAuthorMutationError(env, cmdNewName, true, enErr)
+	}
+
+	return writeNewOutput(env, previewRes, enableOut, editorArgs)
 }

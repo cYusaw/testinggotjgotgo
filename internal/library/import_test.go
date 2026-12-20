@@ -303,6 +303,10 @@ func TestImportConflictModesAndLinkedReplaceSafety(t *testing.T) {
 		t.Fatalf("library.Link failed: %v", err)
 	}
 
+	if _, err := project.Enable(t.Context(), project.ActivateOptions{HomeDir: homeDir, ProjectRoot: projDir, Skills: []string{"my-skill"}}); err != nil {
+		t.Fatalf("project.Enable failed: %v", err)
+	}
+
 	conflictDirV2 := filepath.Join(t.TempDir(), "my-skill")
 	writeTestSkillDir(t, conflictDirV2, "my-skill", "Different local content v2")
 

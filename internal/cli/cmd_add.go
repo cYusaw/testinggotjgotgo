@@ -16,6 +16,7 @@ import (
 	"github.com/not-lucky/ars/internal/gitx"
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/naming"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 const (
@@ -144,7 +145,12 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		return handleAddError(env, parsed, err)
 	}
 
-	return writeAddOutput(env, homeDir, res)
+	enableOut, err := applyAddEnableForCLI(ctx, homeDir, projectRoot, opts.Enable, env.global.DryRun, addSkillNames(res), addSkillKinds(res))
+	if err != nil {
+		return handleAddError(env, parsed, err)
+	}
+
+	return writeAddOutput(env, homeDir, res, enableOut)
 }
 
 // parseAddStringFlags validates that explicitly passed --name, --ref,
@@ -348,16 +354,16 @@ func promptRemoteReview(env *runEnv, review library.RemoteReviewSummary) error {
 }
 
 // writeAddOutput renders human or JSON output for "ars add".
-func writeAddOutput(env *runEnv, homeDir string, res library.AddResult) error {
+func writeAddOutput(env *runEnv, homeDir string, res library.AddResult, enableOut enableOutcome) error {
 	emitVerboseLibraryActions(env, res.Actions, res.DryRun)
 
-	if res.EnableResult != nil {
-		emitVerboseSymlinkActions(env, res.EnableResult.Actions)
-		emitVerboseExcludeSkippedNoGit(env, res.EnableResult.ExcludeSkippedNoGit)
+	if enableOut.Result != nil {
+		emitVerboseSymlinkActions(env, enableOut.Result.Actions)
+		emitVerboseExcludeSkippedNoGit(env, enableOut.Result.ExcludeSkippedNoGit)
 	}
 
 	if env.global.JSON {
-		return writeAddJSON(env, res)
+		return writeAddJSON(env, res, enableOut)
 	}
 
 	if !env.global.Quiet {
@@ -365,7 +371,7 @@ func writeAddOutput(env *runEnv, homeDir string, res library.AddResult) error {
 			_, _ = fmt.Fprintf(env.stderr, "%s\n", note)
 		}
 
-		if err := writeAddHumanLines(env, homeDir, res); err != nil {
+		if err := writeAddHumanLines(env, homeDir, res, enableOut); err != nil {
 			return err
 		}
 	}
@@ -374,12 +380,12 @@ func writeAddOutput(env *runEnv, homeDir string, res library.AddResult) error {
 		_, _ = fmt.Fprintf(env.stderr, "warning: %s\n", w)
 	}
 
-	return finalizeOptionalEnableHuman(env, res.EnableResult)
+	return finalizeOptionalEnableHuman(env, enableOut.Result)
 }
 
 // writeAddHumanLines prints human-readable lines for installed/updated/noop
 // skills and project enable hints.
-func writeAddHumanLines(env *runEnv, homeDir string, res library.AddResult) error {
+func writeAddHumanLines(env *runEnv, homeDir string, res library.AddResult, enableOut enableOutcome) error {
 	prefix := ""
 	if res.DryRun {
 		prefix = dryRunPrefix
@@ -391,14 +397,14 @@ func writeAddHumanLines(env *runEnv, homeDir string, res library.AddResult) erro
 		}
 	}
 
-	if res.OutsideProjectHint != "" {
-		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, res.OutsideProjectHint); err != nil {
+	if enableOut.OutsideProjectHint != "" {
+		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, enableOut.OutsideProjectHint); err != nil {
 			return fmt.Errorf("write outside-project hint: %w", err)
 		}
 	}
 
-	if res.InsideProjectHint != "" {
-		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, res.InsideProjectHint); err != nil {
+	if enableOut.InsideProjectHint != "" {
+		if _, err := fmt.Fprintf(env.stdout, "%sHint: %s\n", prefix, enableOut.InsideProjectHint); err != nil {
 			return fmt.Errorf("write inside-project hint: %w", err)
 		}
 	}
@@ -474,7 +480,7 @@ func handlePartialAddError(env *runEnv, parsed *ParsedFlags, homeDir string, res
 	emitVerboseLibraryActions(env, res.Actions, res.DryRun)
 
 	if env.global.JSON {
-		envelope, _ := buildAddEnvelope(res)
+		envelope, _ := buildAddEnvelope(res, enableOutcome{})
 		envelope.Errors = append(envelope.Errors, cause.Error())
 
 		if writeErr := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); writeErr != nil {
@@ -491,7 +497,7 @@ func handlePartialAddError(env *runEnv, parsed *ParsedFlags, homeDir string, res
 			_, _ = fmt.Fprintf(env.stderr, "%s\n", note)
 		}
 
-		if writeErr := writeAddHumanLines(env, homeDir, res); writeErr != nil {
+		if writeErr := writeAddHumanLines(env, homeDir, res, enableOutcome{}); writeErr != nil {
 			return &RuntimeError{Message: writeErr.Error(), Err: writeErr}
 		}
 	}
@@ -505,18 +511,18 @@ func handlePartialAddError(env *runEnv, parsed *ParsedFlags, homeDir string, res
 
 // buildAddEnvelope constructs the MutatingEnvelope for an AddResult and
 // reports whether project enablement encountered conflicts.
-func buildAddEnvelope(res library.AddResult) (MutatingEnvelope, bool) {
+func buildAddEnvelope(res library.AddResult, enableOut enableOutcome) (MutatingEnvelope, bool) {
 	envelope := NewMutatingEnvelope(cmdAddName, res.DryRun)
 	envelope.Actions = append(envelope.Actions, toLibraryActionItems(res.Actions)...)
 	envelope.Warnings = append(envelope.Warnings, res.Notes...)
 	envelope.Warnings = append(envelope.Warnings, res.Warnings...)
 
-	if res.OutsideProjectHint != "" {
-		envelope.Warnings = append(envelope.Warnings, res.OutsideProjectHint)
+	if enableOut.OutsideProjectHint != "" {
+		envelope.Warnings = append(envelope.Warnings, enableOut.OutsideProjectHint)
 	}
 
-	if res.InsideProjectHint != "" {
-		envelope.Warnings = append(envelope.Warnings, res.InsideProjectHint)
+	if enableOut.InsideProjectHint != "" {
+		envelope.Warnings = append(envelope.Warnings, enableOut.InsideProjectHint)
 	}
 
 	for _, s := range res.Skills {
@@ -531,14 +537,14 @@ func buildAddEnvelope(res library.AddResult) (MutatingEnvelope, bool) {
 		}
 	}
 
-	hasConflicts := appendEnableToEnvelope(&envelope, res.EnableResult)
+	hasConflicts := appendEnableToEnvelope(&envelope, enableOut.Result)
 
 	return envelope, hasConflicts
 }
 
 // writeAddJSON writes the standard MutatingEnvelope for "ars add --json".
-func writeAddJSON(env *runEnv, res library.AddResult) error {
-	envelope, hasConflicts := buildAddEnvelope(res)
+func writeAddJSON(env *runEnv, res library.AddResult, enableOut enableOutcome) error {
+	envelope, hasConflicts := buildAddEnvelope(res, enableOut)
 
 	if err := WriteJSON(env.stdout, envelope, env.stdoutIsTTY); err != nil {
 		return fmt.Errorf("write add json: %w", err)
@@ -727,4 +733,22 @@ func addPartialErrorExitCode(err error) int {
 	}
 
 	return ExitRuntime
+}
+
+func addSkillNames(res library.AddResult) []string {
+	names := make([]string, 0, len(res.Skills))
+	for _, s := range res.Skills {
+		names = append(names, s.Skill)
+	}
+
+	return names
+}
+
+func addSkillKinds(res library.AddResult) map[string]schema.SkillKind {
+	kinds := make(map[string]schema.SkillKind, len(res.Skills))
+	for _, s := range res.Skills {
+		kinds[s.Skill] = s.Kind
+	}
+
+	return kinds
 }

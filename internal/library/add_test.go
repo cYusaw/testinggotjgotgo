@@ -376,8 +376,8 @@ func TestAdd_EnableInsideAndOutsideProject(t *testing.T) {
 		t.Fatalf("Add(--enable outside project): %v", err)
 	}
 
-	if resOut.Enabled || !strings.Contains(resOut.OutsideProjectHint, "ars init && ars enable helper-skill") {
-		t.Fatalf("expected OutsideProjectHint, got %+v", resOut)
+	if resOut.Enabled || resOut.OutsideProjectHint != "" {
+		t.Fatalf("library.Add must not enable or set project hints, got %+v", resOut)
 	}
 
 	projRoot := initEmptyTestProject(t, homeDir)
@@ -392,8 +392,8 @@ func TestAdd_EnableInsideAndOutsideProject(t *testing.T) {
 		t.Fatalf("Add(--enable inside project): %v", err)
 	}
 
-	if !resIn.Enabled || resIn.EnableResult == nil {
-		t.Fatalf("expected Enabled=true inside project, got %+v", resIn)
+	if resIn.Enabled || len(resIn.Skills) != 1 {
+		t.Fatalf("library.Add must not enable directly, got %+v", resIn)
 	}
 
 	resHint, err := Add(t.Context(), AddOptions{
@@ -406,8 +406,8 @@ func TestAdd_EnableInsideAndOutsideProject(t *testing.T) {
 		t.Fatalf("Add(inside project without --enable): %v", err)
 	}
 
-	if !strings.Contains(resHint.InsideProjectHint, "ars enable helper-skill") {
-		t.Fatalf("expected InsideProjectHint, got %q", resHint.InsideProjectHint)
+	if resHint.InsideProjectHint != "" {
+		t.Fatalf("library.Add must not set InsideProjectHint directly, got %q", resHint.InsideProjectHint)
 	}
 }
 

@@ -19,7 +19,6 @@ import (
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/gitx"
 	"github.com/not-lucky/ars/internal/naming"
-	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/storelock"
 )
@@ -109,7 +108,6 @@ type AddResult struct {
 	Notes              []string
 	Skills             []AddSkillResult
 	Enabled            bool
-	EnableResult       *project.ActivateResult
 	OutsideProjectHint string
 	InsideProjectHint  string
 	Actions            []Action
@@ -722,21 +720,16 @@ func runRemoteReviewIfNeeded(opts AddOptions, src resolvedAddSource, plans []pla
 
 // buildAddDryRun builds the complete dry-run preview without modifying disk.
 func buildAddDryRun(
-	ctx context.Context,
+	_ context.Context,
 	opts AddOptions,
 	src resolvedAddSource,
 	plans []plannedAddItem,
 	cfg *schema.Config,
 ) (AddResult, error) {
 	res := newAddResult(opts.DryRun, src)
-	skillNames := make([]string, 0, len(plans))
-	skillKinds := make(map[string]schema.SkillKind, len(plans))
 
 	for _, p := range plans {
 		kind := lockKindForSource(src.parsed.Kind)
-
-		skillNames = append(skillNames, p.storeName)
-		skillKinds[p.storeName] = kind
 
 		affected := []string{}
 
@@ -751,10 +744,6 @@ func buildAddDryRun(
 
 		res.Skills = append(res.Skills, buildAddSkillResult(opts.HomeDir, src, p, kind, "", affected))
 		res.Actions = append(res.Actions, buildAddItemActions(opts.HomeDir, p, "", true)...)
-	}
-
-	if err := applyAddEnableOutcome(ctx, opts, skillNames, skillKinds, resolveNow(opts.Now), &res); err != nil {
-		return AddResult{}, err
 	}
 
 	return res, nil
@@ -797,8 +786,6 @@ func executeAdd(
 
 	now := resolveNow(opts.Now)
 	res := newAddResult(false, src)
-	skillNames := make([]string, 0, len(plans))
-	skillKinds := make(map[string]schema.SkillKind, len(plans))
 
 	cfg, err := schema.LoadConfig(ConfigFilePath(opts.HomeDir))
 	if err != nil {
@@ -823,9 +810,6 @@ func executeAdd(
 	for _, p := range plans {
 		kind := lockKindForSource(src.parsed.Kind)
 
-		skillNames = append(skillNames, p.storeName)
-		skillKinds[p.storeName] = kind
-
 		itemRes, itemActions, itemWarnings, commitErr := commitAddPlan(
 			opts.HomeDir,
 			src,
@@ -842,10 +826,6 @@ func executeAdd(
 		res.Skills = append(res.Skills, itemRes)
 		res.Actions = append(res.Actions, itemActions...)
 		res.Warnings = append(res.Warnings, itemWarnings...)
-	}
-
-	if err := applyAddEnableOutcome(ctx, opts, skillNames, skillKinds, now, &res); err != nil {
-		return res, err
 	}
 
 	return res, nil
@@ -1006,102 +986,6 @@ func buildAddLockEntry(
 	}
 
 	return entry
-}
-
-// applyAddEnableOutcome handles --enable (inside or outside a project) and
-// inside-project hints when --enable was not passed.
-func applyAddEnableOutcome(
-	ctx context.Context,
-	opts AddOptions,
-	skillNames []string,
-	skillKinds map[string]schema.SkillKind,
-	now time.Time,
-	res *AddResult,
-) error {
-	if len(skillNames) == 0 {
-		return nil
-	}
-
-	joined := strings.Join(skillNames, " ")
-
-	if !opts.Enable {
-		if opts.ProjectRoot != "" {
-			res.InsideProjectHint = fmt.Sprintf("Run 'ars enable %s' to activate in this project", joined)
-		}
-
-		return nil
-	}
-
-	if opts.ProjectRoot == "" {
-		res.OutsideProjectHint = fmt.Sprintf("Run 'ars init && ars enable %s'", joined)
-
-		return nil
-	}
-
-	if opts.DryRun {
-		enableRes, err := previewEnableSkillBatch(ctx, opts.HomeDir, opts.ProjectRoot, skillNames, skillKinds, now)
-		if err != nil {
-			return err
-		}
-
-		res.Enabled = true
-		res.EnableResult = &enableRes
-
-		return nil
-	}
-
-	enableRes, err := project.Enable(ctx, project.ActivateOptions{
-		HomeDir:     opts.HomeDir,
-		ProjectRoot: opts.ProjectRoot,
-		Skills:      skillNames,
-		Now:         now,
-	})
-	if err != nil {
-		return fmt.Errorf("skills installed in store, but enabling failed (run 'ars enable %s'): %w", joined, err)
-	}
-
-	res.Enabled = true
-	res.EnableResult = &enableRes
-
-	return nil
-}
-
-// previewEnableSkillBatch previews enabling multiple skills during dry-run,
-// synthesizing target conflict previews for skills not yet in the store.
-func previewEnableSkillBatch(
-	ctx context.Context,
-	homeDir, projectRoot string,
-	skillNames []string,
-	skillKinds map[string]schema.SkillKind,
-	now time.Time,
-) (project.ActivateResult, error) {
-	combined := project.ActivateResult{
-		EnabledSkills: make([]string, 0, len(skillNames)),
-	}
-
-	for _, name := range skillNames {
-		one, err := previewEnableSkill(ctx, homeDir, projectRoot, name, skillKinds[name], now)
-		if err != nil {
-			return project.ActivateResult{}, err
-		}
-
-		combined.EnabledSkills = append(combined.EnabledSkills, one.EnabledSkills...)
-		combined.Actions = append(combined.Actions, one.Actions...)
-		combined.Conflicts = append(combined.Conflicts, one.Conflicts...)
-
-		combined.PortabilityNotes = append(combined.PortabilityNotes, one.PortabilityNotes...)
-		if len(combined.BeforeActive) == 0 && len(one.BeforeActive) > 0 {
-			combined.BeforeActive = one.BeforeActive
-		}
-
-		combined.AfterActive = append(combined.AfterActive, one.AfterActive...)
-
-		if combined.WorktreeWarning == "" && one.WorktreeWarning != "" {
-			combined.WorktreeWarning = one.WorktreeWarning
-		}
-	}
-
-	return combined, nil
 }
 
 // newAddResult initializes an AddResult with non-nil slices.

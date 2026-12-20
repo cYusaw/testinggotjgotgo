@@ -88,8 +88,8 @@ func TestNewRefusesExistingAndHandlesEnableOutsideProject(t *testing.T) {
 		t.Fatalf("New(--enable outside project) error = %v", err)
 	}
 
-	if res.OutsideProjectHint != "Run 'ars init && ars enable my-skill'" {
-		t.Fatalf("OutsideProjectHint = %q, want Run 'ars init && ars enable my-skill'", res.OutsideProjectHint)
+	if res.OutsideProjectHint != "" {
+		t.Fatalf("library.New must not set OutsideProjectHint directly, got %q", res.OutsideProjectHint)
 	}
 
 	_, err = library.New(t.Context(), library.NewOptions{
@@ -491,8 +491,8 @@ func TestNewAndIdempotentLinkEnableInsideProjectAndConflict(t *testing.T) {
 		Enable:      true,
 		Now:         func() time.Time { return now },
 	})
-	if err != nil || !newRes.Enabled || newRes.EnableResult == nil || len(newRes.EnableResult.Conflicts) != 0 {
-		t.Fatalf("New(--enable) = %+v, %v", newRes, err)
+	if err != nil || newRes.Enabled || newRes.Skill != "enabled-new" {
+		t.Fatalf("New() = %+v, %v", newRes, err)
 	}
 
 	// 2. Link then idempotent Link --enable inside project with unmanaged target conflict.
@@ -523,8 +523,8 @@ func TestNewAndIdempotentLinkEnableInsideProjectAndConflict(t *testing.T) {
 		t.Fatalf("idempotent Link(--enable) error = %v", err)
 	}
 
-	if !idemRes.Idempotent || !idemRes.Enabled || idemRes.EnableResult == nil || len(idemRes.EnableResult.Conflicts) != 1 {
-		t.Fatalf("expected idempotent link with 1 target conflict, got %+v", idemRes)
+	if !idemRes.Idempotent || idemRes.Enabled {
+		t.Fatalf("expected idempotent link without direct enable, got %+v", idemRes)
 	}
 }
 
@@ -561,8 +561,8 @@ func TestNewDryRunSurfacesTargetConflictAndPathNoSelfSuggest(t *testing.T) {
 		t.Fatalf("New(--enable --dry-run) error = %v", err)
 	}
 
-	if res.EnableResult == nil || len(res.EnableResult.Conflicts) != 1 {
-		t.Fatalf("expected dry-run to surface 1 unmanaged conflict, got %+v", res.EnableResult)
+	if !res.DryRun || res.Enabled {
+		t.Fatalf("expected dry-run without direct enable, got %+v", res)
 	}
 }
 
@@ -643,7 +643,7 @@ func TestLinkDryRunFreshAndForceReplace(t *testing.T) {
 		t.Fatalf("Link(fresh dry-run) error = %v", err)
 	}
 
-	if !freshRes.DryRun || freshRes.Replaced || !freshRes.Enabled {
+	if !freshRes.DryRun || freshRes.Replaced || freshRes.Enabled {
 		t.Fatalf("unexpected fresh dry-run result: %+v", freshRes)
 	}
 
@@ -660,6 +660,10 @@ func TestLinkDryRunFreshAndForceReplace(t *testing.T) {
 		Now:         func() time.Time { return now },
 	}); err != nil {
 		t.Fatalf("New(dry-link) error = %v", err)
+	}
+
+	if _, err := project.Enable(t.Context(), project.ActivateOptions{HomeDir: homeDir, ProjectRoot: projDir, Skills: []string{"dry-link"}, Now: now}); err != nil {
+		t.Fatalf("project.Enable(dry-link) error = %v", err)
 	}
 
 	replaceRes, err := library.Link(t.Context(), library.LinkOptions{

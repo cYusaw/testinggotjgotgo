@@ -125,7 +125,7 @@ func Show(ctx context.Context, opts ShowOptions) (ShowResult, error) {
 	lintRes, err := lint.Run(ctx, lint.Options{
 		HomeDir:         opts.HomeDir,
 		Skills:          []string{opts.Skill},
-		Config:          cfg,
+		LintConfig:      lintConfig(cfg),
 		LockFile:        lockFile,
 		SingleSkillMode: true,
 	})
@@ -367,4 +367,13 @@ func readShowContent(skillName, storePath string, entry schema.LockEntry) (strin
 	}
 
 	return desc, tokens, files, nil
+}
+
+// lintConfig returns cfg.Lint when cfg is non-nil.
+func lintConfig(cfg *schema.Config) *schema.LintConfig {
+	if cfg == nil {
+		return nil
+	}
+
+	return cfg.Lint
 }

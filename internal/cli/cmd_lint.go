@@ -82,14 +82,14 @@ func runLint(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 
 	res, err := lint.Run(ctx, lint.Options{
-		HomeDir:  homeDir,
-		Skills:   targetSkills,
-		Config:   cfg,
-		LockFile: lockFile,
-		Sources:  sources,
-		Rules:    rules,
-		Ignore:   ignore,
-		DryRun:   env.global.DryRun,
+		HomeDir:    homeDir,
+		Skills:     targetSkills,
+		LintConfig: lintConfig(cfg),
+		LockFile:   lockFile,
+		Sources:    sources,
+		Rules:      rules,
+		Ignore:     ignore,
+		DryRun:     env.global.DryRun,
 	})
 	if err != nil {
 		return mapLintError(err)
@@ -460,4 +460,13 @@ func isLocalFixableSkill(lockFile *schema.LockFile, skillName string) bool {
 	}
 
 	return entry.Kind == schema.KindAuthored || entry.Kind == schema.KindLocal
+}
+
+// lintConfig returns cfg.Lint when cfg is non-nil.
+func lintConfig(cfg *schema.Config) *schema.LintConfig {
+	if cfg == nil {
+		return nil
+	}
+
+	return cfg.Lint
 }

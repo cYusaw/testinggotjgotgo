@@ -153,10 +153,10 @@ func buildStatusResult(
 	profiles, hasDriftedProfiles := buildStatusProfiles(manifest, res.Drifts)
 
 	budgetRes, err := budget.Calculate(budget.Options{
-		HomeDir: homeDir,
-		Skills:  res.Active,
-		Config:  cfg,
-		Sources: manifest.Sources,
+		HomeDir:     homeDir,
+		Skills:      res.Active,
+		TokenBudget: tokenBudgetConfig(cfg),
+		Sources:     manifest.Sources,
 	})
 	if err != nil {
 		return StatusResult{}, fmt.Errorf("calculate budget: %w", err)
@@ -526,4 +526,13 @@ func sortedKeysOrEmpty(m map[string]struct{}) []string {
 	}
 
 	return slices.Sorted(maps.Keys(m))
+}
+
+// tokenBudgetConfig returns cfg.TokenBudget when cfg is non-nil.
+func tokenBudgetConfig(cfg *schema.Config) *schema.TokenBudgetConfig {
+	if cfg == nil {
+		return nil
+	}
+
+	return cfg.TokenBudget
 }

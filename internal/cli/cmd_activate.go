@@ -428,9 +428,9 @@ func skillMetadataTokens(homeDir string, skills []string, cfg *schema.Config) (m
 	out := make(map[string]int, len(skills))
 
 	res, err := budget.Calculate(budget.Options{
-		HomeDir: homeDir,
-		Skills:  skills,
-		Config:  cfg,
+		HomeDir:     homeDir,
+		Skills:      skills,
+		TokenBudget: tokenBudgetConfig(cfg),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("calculate metadata tokens: %w", err)
@@ -535,7 +535,7 @@ func calcActivateBudgetDelta(homeDir string, res project.ActivateResult) (budget
 		return budget.DeltaResult{}, fmt.Errorf("load config for budget delta: %w", err)
 	}
 
-	return budget.CalculateDelta(homeDir, res.BeforeActive, res.AfterActive, cfg, res.Sources)
+	return budget.CalculateDelta(homeDir, res.BeforeActive, res.AfterActive, tokenBudgetConfig(cfg), res.Sources)
 }
 
 // collectActivateDiagnostics gathers warnings and partial-failure/conflict
@@ -693,4 +693,13 @@ func formatActivateSummaryParts(cmdName string, res project.ActivateResult) []st
 	}
 
 	return parts
+}
+
+// tokenBudgetConfig returns cfg.TokenBudget when cfg is non-nil.
+func tokenBudgetConfig(cfg *schema.Config) *schema.TokenBudgetConfig {
+	if cfg == nil {
+		return nil
+	}
+
+	return cfg.TokenBudget
 }

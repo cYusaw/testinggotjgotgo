@@ -202,11 +202,10 @@ func TestCalculateConfigPrecedenceEmptyAndNonRegularSkillMD(t *testing.T) {
 	homeDir, storeDir := setupBudgetHome(t)
 	writeBudgetSkill(t, storeDir, testBudgetAlpha, skill.RenderScaffold(testBudgetAlpha, strings.Repeat("a", 80)))
 
-	cfg := schema.NewConfig()
-	cfg.TokenBudget = &schema.TokenBudgetConfig{MaxMetadataTokens: new(15)}
+	tb := &schema.TokenBudgetConfig{MaxMetadataTokens: new(15)}
 
 	// Empty skill list returns zero totals and non-exceeded state.
-	emptyRes, err := Calculate(Options{HomeDir: homeDir, Config: cfg})
+	emptyRes, err := Calculate(Options{HomeDir: homeDir, TokenBudget: tb})
 	if err != nil {
 		t.Fatalf("Calculate(empty) error = %v", err)
 	}
@@ -216,7 +215,7 @@ func TestCalculateConfigPrecedenceEmptyAndNonRegularSkillMD(t *testing.T) {
 	}
 
 	// Config maxMetadataTokens applies when MaxOverride == 0.
-	cfgRes, err := Calculate(Options{HomeDir: homeDir, Config: cfg, Skills: []string{testBudgetAlpha}})
+	cfgRes, err := Calculate(Options{HomeDir: homeDir, TokenBudget: tb, Skills: []string{testBudgetAlpha}})
 	if err != nil {
 		t.Fatalf("Calculate(config) error = %v", err)
 	}
@@ -226,7 +225,7 @@ func TestCalculateConfigPrecedenceEmptyAndNonRegularSkillMD(t *testing.T) {
 	}
 
 	// MaxOverride > 0 overrides config.json.
-	overRes, err := Calculate(Options{HomeDir: homeDir, Config: cfg, Skills: []string{testBudgetAlpha}, MaxOverride: 500})
+	overRes, err := Calculate(Options{HomeDir: homeDir, TokenBudget: tb, Skills: []string{testBudgetAlpha}, MaxOverride: 500})
 	if err != nil {
 		t.Fatalf("Calculate(override) error = %v", err)
 	}

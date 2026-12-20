@@ -81,7 +81,7 @@ func runBudget(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 				IncludeReferences: includeRefs,
 				Skills:            []budget.SkillUsage{},
 				MissingStore:      []string{},
-				MaxMetadataTokens: budget.ResolveMaxMetadataTokens(cfg, maxOverride),
+				MaxMetadataTokens: budget.ResolveMaxMetadataTokens(tokenBudgetConfig(cfg), maxOverride),
 			}
 
 			return WriteJSON(env.stdout, empty, env.stdoutIsTTY)
@@ -93,7 +93,7 @@ func runBudget(_ context.Context, env *runEnv, parsed *ParsedFlags) error {
 	res, err := budget.Calculate(budget.Options{
 		HomeDir:           homeDir,
 		Skills:            targetSkills,
-		Config:            cfg,
+		TokenBudget:       tokenBudgetConfig(cfg),
 		Sources:           sources,
 		IncludeReferences: includeRefs,
 		MaxOverride:       maxOverride,

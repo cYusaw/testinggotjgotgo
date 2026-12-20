@@ -116,7 +116,7 @@ func (r Result) HasBlockingFindings(strict bool) bool {
 type Options struct {
 	HomeDir         string
 	Skills          []string
-	Config          *schema.Config
+	LintConfig      *schema.LintConfig
 	LockFile        *schema.LockFile
 	Sources         map[string]schema.SourceEntry
 	Rules           []string
@@ -200,12 +200,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	return out, nil
 }
 
-// loadLintInputs resolves default config and loads lock.json when omitted.
-func loadLintInputs(opts Options) (*schema.Config, *schema.LockFile, error) {
-	cfg := opts.Config
-	if cfg == nil {
-		cfg = schema.NewConfig()
-	}
+// loadLintInputs resolves lint config and loads lock.json when omitted.
+func loadLintInputs(opts Options) (*schema.LintConfig, *schema.LockFile, error) {
+	cfg := opts.LintConfig
 
 	lockFile := opts.LockFile
 	if lockFile != nil {
@@ -268,7 +265,7 @@ func collectSkillFindings(
 
 // resolveThresholds computes effective thresholds and active rule map from
 // config and transient CLI flags.
-func resolveThresholds(cfg *schema.Config, rules, ignore []string) resolvedThresholds {
+func resolveThresholds(lintCfg *schema.LintConfig, rules, ignore []string) resolvedThresholds {
 	th := resolvedThresholds{
 		maxDescriptionChars: schema.DefaultMaxDescriptionChars,
 		maxBodyLines:        schema.DefaultMaxBodyLines,
@@ -278,21 +275,21 @@ func resolveThresholds(cfg *schema.Config, rules, ignore []string) resolvedThres
 
 	var cfgIgnore []string
 
-	if cfg.Lint != nil {
-		if cfg.Lint.MaxDescriptionChars != nil {
-			th.maxDescriptionChars = *cfg.Lint.MaxDescriptionChars
+	if lintCfg != nil {
+		if lintCfg.MaxDescriptionChars != nil {
+			th.maxDescriptionChars = *lintCfg.MaxDescriptionChars
 		}
 
-		if cfg.Lint.MaxBodyLines != nil {
-			th.maxBodyLines = *cfg.Lint.MaxBodyLines
+		if lintCfg.MaxBodyLines != nil {
+			th.maxBodyLines = *lintCfg.MaxBodyLines
 		}
 
-		if cfg.Lint.OverlapThreshold != nil {
-			th.overlapThreshold = *cfg.Lint.OverlapThreshold
+		if lintCfg.OverlapThreshold != nil {
+			th.overlapThreshold = *lintCfg.OverlapThreshold
 		}
 
-		if cfg.Lint.IgnoreRules != nil {
-			cfgIgnore = *cfg.Lint.IgnoreRules
+		if lintCfg.IgnoreRules != nil {
+			cfgIgnore = *lintCfg.IgnoreRules
 		}
 	}
 

@@ -285,9 +285,9 @@ func populateProfileShowBudget(homeDir string, res *project.ProfileShowResult) e
 	}
 
 	budgetRes, err := budget.Calculate(budget.Options{
-		HomeDir: homeDir,
-		Skills:  members,
-		Config:  cfg,
+		HomeDir:     homeDir,
+		Skills:      members,
+		TokenBudget: tokenBudgetConfig(cfg),
 	})
 	if err != nil {
 		return fmt.Errorf("calculate profile budget: %w", err)

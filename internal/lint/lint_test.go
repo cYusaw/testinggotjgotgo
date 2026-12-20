@@ -133,16 +133,15 @@ func TestLintFrontmatterAndLengthRules(t *testing.T) {
 		longBody := strings.Repeat("line\n", 12)
 		writeTestSkill(t, storeDir, testSkillAlpha, "---\nname: "+testSkillAlpha+"\ndescription: "+longDesc+"\n---\n"+longBody)
 
-		cfg := schema.NewConfig()
-		cfg.Lint = &schema.LintConfig{
+		lintCfg := &schema.LintConfig{
 			MaxDescriptionChars: new(20),
 			MaxBodyLines:        new(10),
 		}
 
 		res, err := Run(t.Context(), Options{
-			HomeDir: homeDir,
-			Skills:  []string{testSkillAlpha},
-			Config:  cfg,
+			HomeDir:    homeDir,
+			Skills:     []string{testSkillAlpha},
+			LintConfig: lintCfg,
 		})
 		if err != nil {
 			t.Fatalf("Run() error = %v", err)
@@ -307,16 +306,15 @@ func TestLintRuleFiltersAndPrecedence(t *testing.T) {
 	homeDir, storeDir := setupTestHome(t)
 	writeTestSkill(t, storeDir, testSkillAlpha, "---\nname: wrong-name\ndescription: Short.\n---\n"+strings.Repeat("x\n", 10))
 
-	cfg := schema.NewConfig()
-	cfg.Lint = &schema.LintConfig{
+	lintCfg := &schema.LintConfig{
 		MaxBodyLines: new(5),
 		IgnoreRules:  new([]string{RuleBodyTooLong, RuleNameMismatch}),
 	}
 
 	resIgnored, err := Run(t.Context(), Options{
-		HomeDir: homeDir,
-		Skills:  []string{testSkillAlpha},
-		Config:  cfg,
+		HomeDir:    homeDir,
+		Skills:     []string{testSkillAlpha},
+		LintConfig: lintCfg,
 	})
 	if err != nil {
 		t.Fatalf("Run(ignored) error = %v", err)
@@ -327,10 +325,10 @@ func TestLintRuleFiltersAndPrecedence(t *testing.T) {
 	}
 
 	resRule, err := Run(t.Context(), Options{
-		HomeDir: homeDir,
-		Skills:  []string{testSkillAlpha},
-		Config:  cfg,
-		Rules:   []string{RuleBodyTooLong},
+		HomeDir:    homeDir,
+		Skills:     []string{testSkillAlpha},
+		LintConfig: lintCfg,
+		Rules:      []string{RuleBodyTooLong},
 	})
 	if err != nil {
 		t.Fatalf("Run(--rule) error = %v", err)

@@ -52,7 +52,7 @@ func (r Result) HasStrictFailure() bool {
 type Options struct {
 	HomeDir           string
 	Skills            []string
-	Config            *schema.Config
+	TokenBudget       *schema.TokenBudgetConfig
 	Sources           map[string]schema.SourceEntry
 	IncludeReferences bool
 	MaxOverride       int
@@ -61,7 +61,7 @@ type Options struct {
 // Calculate aggregates token usage across opts.Skills, counting each unique
 // skill once.
 func Calculate(opts Options) (Result, error) {
-	maxTokens := ResolveMaxMetadataTokens(opts.Config, opts.MaxOverride)
+	maxTokens := ResolveMaxMetadataTokens(opts.TokenBudget, opts.MaxOverride)
 	storeDir := filepath.Join(opts.HomeDir, "store")
 	skills := dedupSortedSkills(opts.Skills)
 
@@ -96,13 +96,13 @@ func Calculate(opts Options) (Result, error) {
 
 // ResolveMaxMetadataTokens returns the effective metadata token threshold from
 // maxOverride, config.json, or schema.DefaultMaxMetadataTokens.
-func ResolveMaxMetadataTokens(cfg *schema.Config, maxOverride int) int {
+func ResolveMaxMetadataTokens(tb *schema.TokenBudgetConfig, maxOverride int) int {
 	if maxOverride > 0 {
 		return maxOverride
 	}
 
-	if cfg != nil && cfg.TokenBudget != nil && cfg.TokenBudget.MaxMetadataTokens != nil {
-		return *cfg.TokenBudget.MaxMetadataTokens
+	if tb != nil && tb.MaxMetadataTokens != nil {
+		return *tb.MaxMetadataTokens
 	}
 
 	return schema.DefaultMaxMetadataTokens

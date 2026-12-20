@@ -35,24 +35,24 @@ func CalculateDelta(
 	homeDir string,
 	beforeActive []string,
 	afterActive []string,
-	cfg *schema.Config,
+	tb *schema.TokenBudgetConfig,
 	sources map[string]schema.SourceEntry,
 ) (DeltaResult, error) {
 	beforeRes, err := Calculate(Options{
-		HomeDir: homeDir,
-		Skills:  beforeActive,
-		Config:  cfg,
-		Sources: sources,
+		HomeDir:     homeDir,
+		Skills:      beforeActive,
+		TokenBudget: tb,
+		Sources:     sources,
 	})
 	if err != nil {
 		return DeltaResult{}, fmt.Errorf("calculate metadata budget: %w", err)
 	}
 
 	afterRes, err := Calculate(Options{
-		HomeDir: homeDir,
-		Skills:  afterActive,
-		Config:  cfg,
-		Sources: sources,
+		HomeDir:     homeDir,
+		Skills:      afterActive,
+		TokenBudget: tb,
+		Sources:     sources,
 	})
 	if err != nil {
 		return DeltaResult{}, fmt.Errorf("calculate metadata budget: %w", err)

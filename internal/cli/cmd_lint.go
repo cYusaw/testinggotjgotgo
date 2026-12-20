@@ -241,17 +241,17 @@ func resolveCurrentProjectSkills(env *runEnv, cfg *schema.Config) ([]string, map
 // loadLibraryStateForCLI loads config.json, lock.json, and discovers all known
 // library skill names from store/ and lock.json.
 func loadLibraryStateForCLI(homeDir string) (*schema.Config, *schema.LockFile, []string, error) {
-	cfg, err := loadConfigForCLI(filepath.Join(homeDir, "config.json"))
+	cfg, err := loadConfigForCLI(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	lockFile, err := loadLockFileForCLI(filepath.Join(homeDir, "lock.json"))
+	lockFile, err := loadLockFileForCLI(filepath.Join(homeDir, schema.LockFilename))
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	known, err := inspect.DiscoverLibrarySkills(filepath.Join(homeDir, "store"), lockFile)
+	known, err := inspect.DiscoverAllLibrarySkills(filepath.Join(homeDir, "store"), lockFile)
 	if err != nil {
 		return nil, nil, nil, err
 	}

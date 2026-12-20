@@ -387,7 +387,7 @@ func loadProjectAndConfigForCLI(projectRoot, homeDir string) (*schema.Manifest, 
 		return nil, nil, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	cfg, err := loadConfigForCLI(filepath.Join(homeDir, "config.json"))
+	cfg, err := loadConfigForCLI(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return nil, nil, err
 	}

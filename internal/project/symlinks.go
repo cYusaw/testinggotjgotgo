@@ -51,12 +51,6 @@ type LinkResult struct {
 	MissingStore []string
 }
 
-// CanonicalStoreDir returns the canonicalized absolute path to
-// <homeDir>/store without dereferencing individual skill entries.
-func CanonicalStoreDir(homeDir string) (string, error) {
-	return schema.CanonicalStoreDir(homeDir)
-}
-
 // resolveContainedTargetDir validates target and verifies that no existing path
 // component between projectRoot and the target directory is a symbolic link,
 // preventing target operations from escaping projectRoot.
@@ -130,7 +124,7 @@ func LinkSkillsToTargets(
 
 	storeDir := filepath.Join(homeDir, StoreDirName)
 
-	canonStoreDir, err := CanonicalStoreDir(homeDir)
+	canonStoreDir, err := schema.CanonicalStoreDir(homeDir)
 	if err != nil {
 		return res, fmt.Errorf("resolve store directory: %w", err)
 	}

@@ -259,7 +259,7 @@ func TestStatusNextActionTiers5To8(t *testing.T) {
 
 		homeDir, projRoot := setupSyncedProject(t)
 
-		canonStore, err := project.CanonicalStoreDir(homeDir)
+		canonStore, err := schema.CanonicalStoreDir(homeDir)
 		if err != nil {
 			t.Fatalf("CanonicalStoreDir: %v", err)
 		}
@@ -282,7 +282,7 @@ func TestStatusNextActionTiers5To8(t *testing.T) {
 			t.Fatalf("remove symlink: %v", err)
 		}
 
-		canonStore, err := project.CanonicalStoreDir(homeDir)
+		canonStore, err := schema.CanonicalStoreDir(homeDir)
 		if err != nil {
 			t.Fatalf("CanonicalStoreDir: %v", err)
 		}

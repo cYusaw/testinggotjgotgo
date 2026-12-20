@@ -24,9 +24,7 @@ import (
 )
 
 const (
-	configFilename = "config.json"
-	lockFilename   = "lock.json"
-	skillMDName    = "SKILL.md"
+	skillMDName = "SKILL.md"
 
 	stateEnabled = "enabled"
 	stateMuted   = "muted"
@@ -124,12 +122,12 @@ func storeDirPath(homeDir string) string {
 
 // loadLibraryConfigAndLock loads config.json and lock.json read-only.
 func loadLibraryConfigAndLock(homeDir string) (*schema.Config, *schema.LockFile, error) {
-	cfg, err := schema.LoadConfig(filepath.Join(homeDir, configFilename))
+	cfg, err := schema.LoadConfig(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return nil, nil, fmt.Errorf("load config: %w", err)
 	}
 
-	lockFile, err := schema.LoadLockFile(filepath.Join(homeDir, lockFilename))
+	lockFile, err := schema.LoadLockFile(filepath.Join(homeDir, schema.LockFilename))
 	if err != nil {
 		return nil, nil, fmt.Errorf("load lockfile: %w", err)
 	}
@@ -140,6 +138,17 @@ func loadLibraryConfigAndLock(homeDir string) (*schema.Config, *schema.LockFile,
 // DiscoverLibrarySkills returns the sorted union of valid skill names recorded
 // in lockFile and entries present in storeDir.
 func DiscoverLibrarySkills(storeDir string, lockFile *schema.LockFile) ([]string, error) {
+	return discoverLibrarySkills(storeDir, lockFile, true)
+}
+
+// DiscoverAllLibrarySkills returns the sorted union of skill names recorded in
+// lockFile and all non-dotfile entries present in storeDir, including entries
+// whose directory names fail skill-name validation (used by lint).
+func DiscoverAllLibrarySkills(storeDir string, lockFile *schema.LockFile) ([]string, error) {
+	return discoverLibrarySkills(storeDir, lockFile, false)
+}
+
+func discoverLibrarySkills(storeDir string, lockFile *schema.LockFile, validateNames bool) ([]string, error) {
 	seen := make(map[string]struct{})
 
 	if lockFile != nil {
@@ -155,9 +164,19 @@ func DiscoverLibrarySkills(storeDir string, lockFile *schema.LockFile) ([]string
 
 	for _, entry := range entries {
 		name := entry.Name()
-		if naming.ValidateSkillName(name) == nil {
-			seen[name] = struct{}{}
+		if validateNames {
+			if naming.ValidateSkillName(name) == nil {
+				seen[name] = struct{}{}
+			}
+
+			continue
 		}
+
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+
+		seen[name] = struct{}{}
 	}
 
 	if len(seen) == 0 {

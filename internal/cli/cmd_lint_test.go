@@ -330,3 +330,24 @@ func TestLintFixVerboseLoggingAndLockContention(t *testing.T) {
 		t.Fatalf("real fix verbose = (%d, stderr=%q)", code, stderr)
 	}
 }
+
+func TestLintUntrackedInvalidStoreName(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	badSkillDir := filepath.Join(homeDir, "store", "My_Skill")
+	if err := os.MkdirAll(badSkillDir, 0o750); err != nil {
+		t.Fatalf("mkdir badSkillDir: %v", err)
+	}
+
+	code, stdout, stderr := runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, testAllArg}, "")
+	if code != ExitFindings || !strings.Contains(stdout, "My_Skill") {
+		t.Fatalf("lint --all on invalid store name = (%d, stdout=%q, stderr=%q), want ExitFindings mentioning My_Skill", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runTestCLI(t, []string{testHomeArg, homeDir, testCmdLint, "My_Skill"}, "")
+	if code != ExitFindings || !strings.Contains(stdout, "My_Skill") {
+		t.Fatalf("lint My_Skill = (%d, stdout=%q, stderr=%q), want ExitFindings mentioning My_Skill", code, stdout, stderr)
+	}
+}

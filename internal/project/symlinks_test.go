@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/not-lucky/ars/internal/fsx"
+	"github.com/not-lucky/ars/internal/schema"
 )
 
 func TestLinkSkillsToTargets_CreateRepairConflictAndLinkedSkill(t *testing.T) {
@@ -29,7 +30,7 @@ func TestLinkSkillsToTargets_CreateRepairConflictAndLinkedSkill(t *testing.T) {
 	targetADir := filepath.Join(projRoot, filepath.FromSlash(testTargetAgents))
 	mustMkdirAll(t, targetADir)
 
-	canonStore, err := CanonicalStoreDir(homeDir)
+	canonStore, err := schema.CanonicalStoreDir(homeDir)
 	if err != nil {
 		t.Fatalf("CanonicalStoreDir: %v", err)
 	}
@@ -361,7 +362,7 @@ func TestUnlinkSkillsFromTargets_DanglingUnmanagedAndMissingDir(t *testing.T) {
 	homeDir := t.TempDir()
 	projRoot := t.TempDir()
 
-	canonStore, err := CanonicalStoreDir(homeDir)
+	canonStore, err := schema.CanonicalStoreDir(homeDir)
 	if err != nil {
 		t.Fatalf("CanonicalStoreDir: %v", err)
 	}

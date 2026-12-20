@@ -163,7 +163,7 @@ func runConfigList(env *runEnv, homeDir string, args []string, homeFlagSet bool)
 		}
 	}
 
-	cfg, err := loadConfigForCLI(filepath.Join(homeDir, "config.json"))
+	cfg, err := loadConfigForCLI(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return err
 	}
@@ -250,7 +250,7 @@ func runConfigGet(env *runEnv, homeDir string, args []string) error {
 		return err
 	}
 
-	cfg, err := loadConfigForCLI(filepath.Join(homeDir, "config.json"))
+	cfg, err := loadConfigForCLI(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return err
 	}
@@ -289,7 +289,7 @@ func runConfigPath(env *runEnv, homeDir string, args []string) error {
 		}
 	}
 
-	cfgPath, err := filepath.Abs(filepath.Join(homeDir, "config.json"))
+	cfgPath, err := filepath.Abs(filepath.Join(homeDir, schema.ConfigFilename))
 	if err != nil {
 		return &RuntimeError{
 			Message: fmt.Sprintf("resolve config path: %v", err),

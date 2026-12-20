@@ -302,7 +302,7 @@ func ValidateUpdateRef(ref string) error {
 	return nil
 }
 
-// loadUpdateState validates config.json, projects.json, and loads lock.json.
+// loadUpdateState validates config.json and loads lock.json.
 func loadUpdateState(homeDir string) (*schema.Config, *schema.LockFile, error) {
 	cfg, err := preflightLibraryConfig(homeDir)
 	if err != nil {
@@ -1287,7 +1287,7 @@ func shortRefCommit(ref, commit string) string {
 	return cmp.Or(ref, shortSHA, "unknown")
 }
 
-// mergeExitCode combines two exit codes according to precedence 1 > 2 > 3 > 0.
+// mergeUpdateOutcome combines two update outcomes according to precedence Runtime > Usage > Findings > OK.
 func mergeUpdateOutcome(cur, next UpdateOutcome) UpdateOutcome {
 	if updateOutcomeRank(next) > updateOutcomeRank(cur) {
 		return next
@@ -1296,7 +1296,7 @@ func mergeUpdateOutcome(cur, next UpdateOutcome) UpdateOutcome {
 	return cur
 }
 
-// exitCodeRank returns the precedence rank of an exit code (higher wins).
+// updateOutcomeRank returns the precedence rank of an update outcome (higher wins).
 func updateOutcomeRank(outcome UpdateOutcome) int {
 	switch outcome {
 	case UpdateOutcomeRuntime:
@@ -1312,7 +1312,7 @@ func updateOutcomeRank(outcome UpdateOutcome) int {
 	}
 }
 
-// markPlanError records a per-skill failure status and exit code.
+// markPlanError records a per-skill failure status and update outcome.
 func markPlanError(plan *updatePlan, outcome UpdateOutcome, reason string) {
 	plan.item.Status = UpdateStatusSkippedError
 	plan.item.Outcome = outcome

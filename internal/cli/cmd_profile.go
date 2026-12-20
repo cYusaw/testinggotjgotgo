@@ -580,12 +580,12 @@ func resolveProfileEditSkills(req profileEditReq) ([]string, bool, error) {
 // pickProfileSkills opens the interactive TTY multi-select picker for profile
 // add (library skills not yet in profile) or profile rm (current members).
 func pickProfileSkills(req profileEditReq) ([]string, bool, error) {
-	cfg, err := schema.LoadConfig(filepath.Join(req.homeDir, "config.json"))
+	cfg, err := schema.LoadConfig(filepath.Join(req.homeDir, schema.ConfigFilename))
 	if err != nil {
 		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	lockFile, err := schema.LoadLockFile(filepath.Join(req.homeDir, "lock.json"))
+	lockFile, err := schema.LoadLockFile(filepath.Join(req.homeDir, schema.LockFilename))
 	if err != nil {
 		return nil, false, &RuntimeError{Message: err.Error(), Err: err}
 	}

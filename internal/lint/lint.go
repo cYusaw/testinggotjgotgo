@@ -212,7 +212,7 @@ func loadLintInputs(opts Options) (*schema.Config, *schema.LockFile, error) {
 		return cfg, lockFile, nil
 	}
 
-	loaded, err := schema.LoadLockFile(filepath.Join(opts.HomeDir, "lock.json"))
+	loaded, err := schema.LoadLockFile(filepath.Join(opts.HomeDir, schema.LockFilename))
 	if err != nil {
 		return nil, nil, fmt.Errorf("load lockfile: %w", err)
 	}

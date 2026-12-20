@@ -751,8 +751,8 @@ func locateSubpathSkillDir(checkoutDir string, d desiredFetch) (string, string, 
 		return "", "", fmt.Errorf("%w: subpath %q escapes checkout directory", fsx.ErrPathEscape, d.subpath)
 	}
 
-	info, err := os.Stat(filepath.Join(resolvedCand, "SKILL.md"))
-	if err != nil || info.IsDir() {
+	ok, err := fsx.CheckSkillManifest(resolvedCand, fsx.SkillManifestFollowSymlink)
+	if err != nil || !ok {
 		return "", "", fmt.Errorf("skill %q not found at subpath %q in %s", d.skill, d.subpath, d.canonicalURL)
 	}
 

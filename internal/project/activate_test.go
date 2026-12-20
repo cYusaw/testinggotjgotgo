@@ -171,7 +171,7 @@ func TestEnableTwoTargetsAndDisableRestore(t *testing.T) {
 		t.Fatalf("unexpected issues: %+v", enRes)
 	}
 
-	canonStore, err := CanonicalStoreDir(homeDir)
+	canonStore, err := schema.CanonicalStoreDir(homeDir)
 	if err != nil {
 		t.Fatalf("CanonicalStoreDir: %v", err)
 	}

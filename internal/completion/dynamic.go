@@ -47,7 +47,7 @@ func CompleteTopic(topic, homeDir, workDir string) []string {
 
 // completeSkills reads lock.json and returns sorted valid skill names.
 func completeSkills(homeDir string) []string {
-	lockPath := regularHomeFile(homeDir, "lock.json")
+	lockPath := regularHomeFile(homeDir, schema.LockFilename)
 	if lockPath == "" {
 		return nil
 	}
@@ -62,7 +62,7 @@ func completeSkills(homeDir string) []string {
 
 // completeProfiles reads config.json and returns sorted valid profile names.
 func completeProfiles(homeDir string) []string {
-	cfgPath := regularHomeFile(homeDir, "config.json")
+	cfgPath := regularHomeFile(homeDir, schema.ConfigFilename)
 	if cfgPath == "" {
 		return nil
 	}

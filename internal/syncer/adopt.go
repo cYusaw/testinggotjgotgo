@@ -513,8 +513,6 @@ func handleDryRunIntraBatchConflict(
 	return false
 }
 
-// nextDryRunRename picks the first free valid <base>-N suffix not in reserved,
-
 // loadDryRunReservedStoreNames pre-populates the reserved skill-name set from
 // the store and lockfile when --dry-run is active.
 func loadDryRunReservedStoreNames(homeDir string, dryRun bool) map[string]struct{} {

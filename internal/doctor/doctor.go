@@ -268,7 +268,7 @@ func loadRunState(opts Options) (*runState, error) {
 		return nil, fmt.Errorf("load projects registry: %w", err)
 	}
 
-	canonStore, err := project.CanonicalStoreDir(opts.HomeDir)
+	canonStore, err := schema.CanonicalStoreDir(opts.HomeDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve store directory: %w", err)
 	}

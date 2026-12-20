@@ -20,7 +20,7 @@ import (
 
 const testCompleteProfiles = "profiles"
 
-func testAC19ConfigAndCompletion(t *testing.T) {
+func testConfigAndCompletion(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -52,7 +52,7 @@ func testAC19ConfigAndCompletion(t *testing.T) {
 	}
 }
 
-func testAC20ImportConflictModesAndGitTrackedGuard(t *testing.T) {
+func testImportConflictModesAndGitTrackedGuard(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -123,7 +123,7 @@ func testAC20ImportConflictModesAndGitTrackedGuard(t *testing.T) {
 	}
 }
 
-func testAC21PinnedUpdateUnpinAndDiffPreview(t *testing.T) {
+func testPinnedUpdateUnpinAndDiffPreview(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -185,7 +185,7 @@ func testAC21PinnedUpdateUnpinAndDiffPreview(t *testing.T) {
 	}
 }
 
-func testAC22SyncPruneAndRefreshSnapshots(t *testing.T) {
+func testSyncPruneAndRefreshSnapshots(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -254,7 +254,7 @@ func testAC22SyncPruneAndRefreshSnapshots(t *testing.T) {
 	}
 }
 
-func testAC23ProfileFromProjectAndListFilters(t *testing.T) {
+func testProfileFromProjectAndListFilters(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -308,7 +308,7 @@ func testAC23ProfileFromProjectAndListFilters(t *testing.T) {
 	}
 }
 
-func testAC24ProjectsErrorEnvelopeAndBackupIsolation(t *testing.T) {
+func testProjectsErrorEnvelopeAndBackupIsolation(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -359,7 +359,7 @@ func testAC24ProjectsErrorEnvelopeAndBackupIsolation(t *testing.T) {
 	}
 }
 
-func testAC25AtomicityPermissionsAndForwardCompat(t *testing.T) {
+func testAtomicityPermissionsAndForwardCompat(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -405,7 +405,7 @@ func testAC25AtomicityPermissionsAndForwardCompat(t *testing.T) {
 	assertUnixFileMode(t, filepath.Join(env.arsHome, "projects.json"), 0o600)
 }
 
-func testAC26AutoUndoBackupsAndPruneGuard(t *testing.T) {
+func testAutoUndoBackupsAndPruneGuard(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -448,7 +448,7 @@ func testAC26AutoUndoBackupsAndPruneGuard(t *testing.T) {
 	}
 }
 
-func testAC27DailyQOLErgonomics(t *testing.T) {
+func testDailyQOLErgonomics(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -477,7 +477,7 @@ func testAC27DailyQOLErgonomics(t *testing.T) {
 	assertAC27IgnoreRulesPruning(t, env)
 }
 
-func testAC28WorktreeHygieneAndTFIDFOverlap(t *testing.T) {
+func testWorktreeHygieneAndTFIDFOverlap(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -512,7 +512,7 @@ func testAC28WorktreeHygieneAndTFIDFOverlap(t *testing.T) {
 	}
 }
 
-func testAC29SignalAndLockDrift(t *testing.T) {
+func testSignalAndLockDrift(t *testing.T) {
 	t.Parallel()
 
 	// 1. SIGINT during staging exits 130 with lock released and zero residue.
@@ -583,7 +583,7 @@ func testAC29SignalAndLockDrift(t *testing.T) {
 	}
 }
 
-func testAC30ExecGateRemoveEditedAndInitAdopt(t *testing.T) {
+func testExecGateRemoveEditedAndInitAdopt(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -645,7 +645,7 @@ func testAC30ExecGateRemoveEditedAndInitAdopt(t *testing.T) {
 	}
 }
 
-func testAC31MinimalFrictionUXAndStdin(t *testing.T) {
+func testMinimalFrictionUXAndStdin(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -705,7 +705,7 @@ func testAC31MinimalFrictionUXAndStdin(t *testing.T) {
 	assertAC31StdinRemoveDryRun(t, env, proj)
 }
 
-func testAC32DynamicCompletionAndEditorPrecedence(t *testing.T) {
+func testDynamicCompletionAndEditorPrecedence(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -737,7 +737,7 @@ func testAC32DynamicCompletionAndEditorPrecedence(t *testing.T) {
 	}
 }
 
-func testAC33SkillsShInstallAndFind(t *testing.T) {
+func testSkillsShInstallAndFind(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -814,7 +814,7 @@ func testAC33SkillsShInstallAndFind(t *testing.T) {
 	env.mustBin(t, "", ExitRuntime, apiEnv, "find", "badjson")
 }
 
-func testAC34LinkForceMonorepoUpdateAndSchemelessGuard(t *testing.T) {
+func testLinkForceMonorepoUpdateAndSchemelessGuard(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -901,7 +901,7 @@ func testAC34LinkForceMonorepoUpdateAndSchemelessGuard(t *testing.T) {
 	}
 }
 
-func testAC35SyncApplyAllProjectsAndWarnings(t *testing.T) {
+func testSyncApplyAllProjectsAndWarnings(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -997,7 +997,7 @@ func testAC35SyncApplyAllProjectsAndWarnings(t *testing.T) {
 	}
 }
 
-func testAC36InspectionAndCIErgonomics(t *testing.T) {
+func testInspectionAndCIErgonomics(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)

@@ -18,45 +18,45 @@ const testBranchMain = "main"
 func TestAcceptance(t *testing.T) {
 	t.Parallel()
 
-	t.Run("AC-01", testAC01Enable)
-	t.Run("AC-02", testAC02DisableAndRestore)
-	t.Run("AC-03", testAC03ProfileMuteAndCleanUnmute)
-	t.Run("AC-04", testAC04FreshCloneSyncFetch)
-	t.Run("AC-05", testAC05UpdateGuardAndForceBackup)
-	t.Run("AC-06", testAC06ConflictSafety)
-	t.Run("AC-07", testAC07ReferencedRemoval)
-	t.Run("AC-08", testAC08IdempotentSync)
-	t.Run("AC-09", testAC09BudgetThresholdAndStrict)
-	t.Run("AC-10", testAC10EditOnceSeeEverywhereAndNoiseFilter)
-	t.Run("AC-11", testAC11StatusCheckAndJSONPurity)
-	t.Run("AC-12", testAC12OneStepOnboarding)
-	t.Run("AC-13", testAC13BackupRestoreAndPreview)
-	t.Run("AC-14", testAC14SafeDoctorFix)
-	t.Run("AC-15", testAC15NonTTYDeterminismAndRenameLint)
-	t.Run("AC-16", testAC16LinkSafetyAndDryRunZeroMutation)
-	t.Run("AC-17", testAC17SecurityAndInertContent)
-	t.Run("AC-18", testAC18RuntimeFailureExitCode)
-	t.Run("AC-19", testAC19ConfigAndCompletion)
-	t.Run("AC-20", testAC20ImportConflictModesAndGitTrackedGuard)
-	t.Run("AC-21", testAC21PinnedUpdateUnpinAndDiffPreview)
-	t.Run("AC-22", testAC22SyncPruneAndRefreshSnapshots)
-	t.Run("AC-23", testAC23ProfileFromProjectAndListFilters)
-	t.Run("AC-24", testAC24ProjectsErrorEnvelopeAndBackupIsolation)
-	t.Run("AC-25", testAC25AtomicityPermissionsAndForwardCompat)
-	t.Run("AC-26", testAC26AutoUndoBackupsAndPruneGuard)
-	t.Run("AC-27", testAC27DailyQOLErgonomics)
-	t.Run("AC-28", testAC28WorktreeHygieneAndTFIDFOverlap)
-	t.Run("AC-29", testAC29SignalAndLockDrift)
-	t.Run("AC-30", testAC30ExecGateRemoveEditedAndInitAdopt)
-	t.Run("AC-31", testAC31MinimalFrictionUXAndStdin)
-	t.Run("AC-32", testAC32DynamicCompletionAndEditorPrecedence)
-	t.Run("AC-33", testAC33SkillsShInstallAndFind)
-	t.Run("AC-34", testAC34LinkForceMonorepoUpdateAndSchemelessGuard)
-	t.Run("AC-35", testAC35SyncApplyAllProjectsAndWarnings)
-	t.Run("AC-36", testAC36InspectionAndCIErgonomics)
+	t.Run("enable", testEnable)
+	t.Run("disable-and-restore", testDisableAndRestore)
+	t.Run("profile-mute-and-clean-unmute", testProfileMuteAndCleanUnmute)
+	t.Run("fresh-clone-sync-fetch", testFreshCloneSyncFetch)
+	t.Run("update-guard-and-force-backup", testUpdateGuardAndForceBackup)
+	t.Run("conflict-safety", testConflictSafety)
+	t.Run("referenced-removal", testReferencedRemoval)
+	t.Run("idempotent-sync", testIdempotentSync)
+	t.Run("budget-threshold-and-strict", testBudgetThresholdAndStrict)
+	t.Run("edit-once-see-everywhere-and-noise-filter", testEditOnceSeeEverywhereAndNoiseFilter)
+	t.Run("status-check-and-json-purity", testStatusCheckAndJSONPurity)
+	t.Run("one-step-onboarding", testOneStepOnboarding)
+	t.Run("backup-restore-and-preview", testBackupRestoreAndPreview)
+	t.Run("safe-doctor-fix", testSafeDoctorFix)
+	t.Run("non-tty-determinism-and-rename-lint", testNonTTYDeterminismAndRenameLint)
+	t.Run("link-safety-and-dry-run-zero-mutation", testLinkSafetyAndDryRunZeroMutation)
+	t.Run("security-and-inert-content", testSecurityAndInertContent)
+	t.Run("runtime-failure-exit-code", testRuntimeFailureExitCode)
+	t.Run("config-and-completion", testConfigAndCompletion)
+	t.Run("import-conflict-modes-and-git-tracked-guard", testImportConflictModesAndGitTrackedGuard)
+	t.Run("pinned-update-unpin-and-diff-preview", testPinnedUpdateUnpinAndDiffPreview)
+	t.Run("sync-prune-and-refresh-snapshots", testSyncPruneAndRefreshSnapshots)
+	t.Run("profile-from-project-and-list-filters", testProfileFromProjectAndListFilters)
+	t.Run("projects-error-envelope-and-backup-isolation", testProjectsErrorEnvelopeAndBackupIsolation)
+	t.Run("atomicity-permissions-and-forward-compat", testAtomicityPermissionsAndForwardCompat)
+	t.Run("auto-undo-backups-and-prune-guard", testAutoUndoBackupsAndPruneGuard)
+	t.Run("daily-qol-ergonomics", testDailyQOLErgonomics)
+	t.Run("worktree-hygiene-and-tfidf-overlap", testWorktreeHygieneAndTFIDFOverlap)
+	t.Run("signal-and-lock-drift", testSignalAndLockDrift)
+	t.Run("exec-gate-remove-edited-and-init-adopt", testExecGateRemoveEditedAndInitAdopt)
+	t.Run("minimal-friction-ux-and-stdin", testMinimalFrictionUXAndStdin)
+	t.Run("dynamic-completion-and-editor-precedence", testDynamicCompletionAndEditorPrecedence)
+	t.Run("skills-sh-install-and-find", testSkillsShInstallAndFind)
+	t.Run("link-force-monorepo-update-and-schemeless-guard", testLinkForceMonorepoUpdateAndSchemelessGuard)
+	t.Run("sync-apply-all-projects-and-warnings", testSyncApplyAllProjectsAndWarnings)
+	t.Run("inspection-and-ci-ergonomics", testInspectionAndCIErgonomics)
 }
 
-func testAC01Enable(t *testing.T) {
+func testEnable(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -95,7 +95,7 @@ func testAC01Enable(t *testing.T) {
 	}
 }
 
-func testAC02DisableAndRestore(t *testing.T) {
+func testDisableAndRestore(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -118,7 +118,7 @@ func testAC02DisableAndRestore(t *testing.T) {
 	assertSymlinkTarget(t, linkPath, storePath)
 }
 
-func testAC03ProfileMuteAndCleanUnmute(t *testing.T) {
+func testProfileMuteAndCleanUnmute(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -154,7 +154,7 @@ func testAC03ProfileMuteAndCleanUnmute(t *testing.T) {
 	assertPathNotExist(t, filepath.Join(proj, ".agents", "skills", "git-workflow"))
 }
 
-func testAC04FreshCloneSyncFetch(t *testing.T) {
+func testFreshCloneSyncFetch(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -205,7 +205,7 @@ func testAC04FreshCloneSyncFetch(t *testing.T) {
 	}
 }
 
-func testAC05UpdateGuardAndForceBackup(t *testing.T) {
+func testUpdateGuardAndForceBackup(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -277,7 +277,7 @@ func testAC05UpdateGuardAndForceBackup(t *testing.T) {
 	}
 }
 
-func testAC06ConflictSafety(t *testing.T) {
+func testConflictSafety(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -303,7 +303,7 @@ func testAC06ConflictSafety(t *testing.T) {
 	assertSymlinkTarget(t, filepath.Join(proj, ".claude", "skills", "pr-review"), library.SkillStorePath(env.arsHome, "pr-review"))
 }
 
-func testAC07ReferencedRemoval(t *testing.T) {
+func testReferencedRemoval(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -338,7 +338,7 @@ func testAC07ReferencedRemoval(t *testing.T) {
 	}
 }
 
-func testAC08IdempotentSync(t *testing.T) {
+func testIdempotentSync(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -357,7 +357,7 @@ func testAC08IdempotentSync(t *testing.T) {
 	}
 }
 
-func testAC09BudgetThresholdAndStrict(t *testing.T) {
+func testBudgetThresholdAndStrict(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -384,7 +384,7 @@ func testAC09BudgetThresholdAndStrict(t *testing.T) {
 	env.mustBin(t, proj, ExitFindings, nil, testCmdBudget, testMaxArg, "20", testStrictArg)
 }
 
-func testAC10EditOnceSeeEverywhereAndNoiseFilter(t *testing.T) {
+func testEditOnceSeeEverywhereAndNoiseFilter(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -464,7 +464,7 @@ func mustBinStdout(t *testing.T, env *e2eEnv, workDir, jsonFlag string, args ...
 	return out
 }
 
-func testAC11StatusCheckAndJSONPurity(t *testing.T) {
+func testStatusCheckAndJSONPurity(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -497,7 +497,7 @@ func testAC11StatusCheckAndJSONPurity(t *testing.T) {
 	env.mustBin(t, proj, ExitFindings, nil, testCmdStatus, "--check")
 }
 
-func testAC12OneStepOnboarding(t *testing.T) {
+func testOneStepOnboarding(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -536,7 +536,7 @@ func testAC12OneStepOnboarding(t *testing.T) {
 	}
 }
 
-func testAC13BackupRestoreAndPreview(t *testing.T) {
+func testBackupRestoreAndPreview(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -602,7 +602,7 @@ func testAC13BackupRestoreAndPreview(t *testing.T) {
 	}
 }
 
-func testAC14SafeDoctorFix(t *testing.T) {
+func testSafeDoctorFix(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -640,7 +640,7 @@ func testAC14SafeDoctorFix(t *testing.T) {
 	}
 }
 
-func testAC15NonTTYDeterminismAndRenameLint(t *testing.T) {
+func testNonTTYDeterminismAndRenameLint(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -687,7 +687,7 @@ func testAC15NonTTYDeterminismAndRenameLint(t *testing.T) {
 	env.mustBin(t, "", ExitFindings, nil, testCmdLint, "valid-dir", testStrictArg)
 }
 
-func testAC16LinkSafetyAndDryRunZeroMutation(t *testing.T) {
+func testLinkSafetyAndDryRunZeroMutation(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -702,7 +702,7 @@ func testAC16LinkSafetyAndDryRunZeroMutation(t *testing.T) {
 		t.Fatalf("external linked directory was deleted on remove: %v", err)
 	}
 
-	// Also verify restore --force over a linked skill leaves external dir untouched (INV-2).
+	// Also verify restore --force over a linked skill leaves external dir untouched.
 	env.addLocalSkill(t, "linked-skill", "Backed up local version.", "# Backed up\n")
 	env.mustBin(t, "", ExitOK, nil, "link", extDir, "--name", "linked-skill", "--force")
 	env.mustBin(t, "", ExitOK, nil, testCmdRestore, "linked-skill", "--force")
@@ -728,7 +728,7 @@ func testAC16LinkSafetyAndDryRunZeroMutation(t *testing.T) {
 	}
 }
 
-func testAC17SecurityAndInertContent(t *testing.T) {
+func testSecurityAndInertContent(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)
@@ -782,7 +782,7 @@ func testAC17SecurityAndInertContent(t *testing.T) {
 	env.mustBin(t, proj, ExitUsage, nil, testCmdSync, "--fetch", "--yes")
 }
 
-func testAC18RuntimeFailureExitCode(t *testing.T) {
+func testRuntimeFailureExitCode(t *testing.T) {
 	t.Parallel()
 
 	env := newE2EEnv(t)

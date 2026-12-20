@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/not-lucky/ars/internal/library"
+	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/skillssh"
 )
@@ -531,7 +533,7 @@ func testAC29SignalAndLockDrift(t *testing.T) {
 	runE2EGit(t, workRepo, "commit", "-m", "v2")
 	runE2EGit(t, workRepo, "push", "origin", "main")
 
-	lfRef := "ma" + "in"
+	lfRef := testBranchMain
 
 	const concurrentCommit = "1111111111111111111111111111111111111111"
 
@@ -676,8 +678,10 @@ func testAC31MinimalFrictionUXAndStdin(t *testing.T) {
 	env.mustBin(t, proj, ExitOK, nil, testCmdConfig, testProjectArg, testSubUnset, "ignoreMode")
 
 	enOut, enErr := env.mustBin(t, proj, ExitOK, nil, "enable", "muted-one")
-	if !strings.Contains(enOut+enErr, "token") {
-		t.Errorf("enable output missing budget delta:\n%s\n%s", enOut, enErr)
+	combinedEn := enOut + enErr
+
+	if !strings.Contains(combinedEn, "token") || !strings.Contains(combinedEn, "+") {
+		t.Errorf("enable output missing signed token budget delta:\n%s\n%s", enOut, enErr)
 	}
 
 	env.mustBin(t, proj, ExitOK, nil, "disable", "muted-one")
@@ -698,21 +702,7 @@ func testAC31MinimalFrictionUXAndStdin(t *testing.T) {
 		t.Fatalf("transient lint --rule/--ignore mutated config.json")
 	}
 
-	namesOut, _ := env.mustBin(t, proj, ExitOK, nil, testSubList, "--unused", testFlagNamesOnly)
-
-	rmOut, rmErr, code := env.runBin(t, proj, namesOut, nil, "remove", "-", testFlagDryRun)
-	if code != ExitOK || !strings.Contains(rmOut+rmErr, "unused-one") {
-		t.Fatalf("remove - --dry-run: code=%d out=%q err=%q", code, rmOut, rmErr)
-	}
-
-	if _, statErr := os.Stat(library.SkillStorePath(env.arsHome, "unused-one")); statErr != nil {
-		t.Fatalf("remove - --dry-run deleted unused-one")
-	}
-
-	_, _, emptyCode := env.runBin(t, proj, "\n  \n", nil, "remove", "-")
-	if emptyCode != ExitOK {
-		t.Fatalf("empty stdin remove - exit %d, want 0", emptyCode)
-	}
+	assertAC31StdinRemoveDryRun(t, env, proj)
 }
 
 func testAC32DynamicCompletionAndEditorPrecedence(t *testing.T) {
@@ -763,25 +753,11 @@ func testAC33SkillsShInstallAndFind(t *testing.T) {
 		t.Errorf("zero-match list missing ars find hint:\n%s\n%s", listOut, listErr)
 	}
 
-	skillsShURL := "https://skills.sh/acme/web-skills/react-best-practices"
-	env.mustBin(t, "", ExitOK, []string{redirectEnv}, "add", skillsShURL, "--yes")
-
-	// Conflicting --subpath / --skill / --all with 3-segment skills.sh URL exits 2.
-	env.mustBin(t, "", ExitUsage, []string{redirectEnv}, "add", skillsShURL, "--subpath", "foo", "--yes")
-	env.mustBin(t, "", ExitUsage, []string{redirectEnv}, "add", skillsShURL, "--skill", "other", "--yes")
-	env.mustBin(t, "", ExitUsage, []string{redirectEnv}, "add", skillsShURL, testAllArg, "--yes")
-
-	lf, err := schema.LoadLockFile(library.LockFilePath(env.arsHome))
-	if err != nil {
-		t.Fatalf("load lock.json: %v", err)
-	}
-
-	entry := lf.Skills["react-best-practices"]
-	if entry.Source != remoteURL || entry.Subpath != "skills/react-best-practices" {
-		t.Fatalf("skills.sh lock entry = %+v", entry)
-	}
+	var httpHits atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+
 		switch r.URL.Query().Get("q") {
 		case "fail500":
 			w.WriteHeader(http.StatusInternalServerError)
@@ -804,12 +780,36 @@ func testAC33SkillsShInstallAndFind(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	apiEnv := []string{skillssh.EnvBaseURL + "=" + srv.URL}
+	addEnv := []string{redirectEnv, skillssh.EnvBaseURL + "=" + srv.URL}
+
+	skillsShURL := "https://skills.sh/acme/web-skills/react-best-practices"
+	env.mustBin(t, "", ExitOK, addEnv, "add", skillsShURL, "--yes")
+
+	if hits := httpHits.Load(); hits != 0 {
+		t.Fatalf("ars add <skills.sh-url> made %d HTTP requests, want 0", hits)
+	}
+
+	// Conflicting --subpath / --skill / --all with 3-segment skills.sh URL exits 2.
+	env.mustBin(t, "", ExitUsage, addEnv, "add", skillsShURL, "--subpath", "foo", "--yes")
+	env.mustBin(t, "", ExitUsage, addEnv, "add", skillsShURL, "--skill", "other", "--yes")
+	env.mustBin(t, "", ExitUsage, addEnv, "add", skillsShURL, testAllArg, "--yes")
+
+	lf, err := schema.LoadLockFile(library.LockFilePath(env.arsHome))
+	if err != nil {
+		t.Fatalf("load lock.json: %v", err)
+	}
+
+	entry := lf.Skills["react-best-practices"]
+	if entry.Source != remoteURL || entry.Subpath != "skills/react-best-practices" {
+		t.Fatalf("skills.sh lock entry = %+v", entry)
+	}
 
 	findOut, _ := env.mustBin(t, "", ExitOK, apiEnv, "find", testQueryReact, testFlagOwner, "acme", testFlagUninstalled, testJSONArg)
 	assertAC33FindJSON(t, findOut)
 
 	env.mustBin(t, "", ExitUsage, apiEnv, "find", testQueryReact, testFlagLimit, "99")
 	env.mustBin(t, "", ExitUsage, apiEnv, "find", testQueryReact, testFlagAdd)
+	env.mustBin(t, "", ExitUsage, apiEnv, "find", testQueryReact, testFlagAdd, testJSONArg)
 	env.mustBin(t, "", ExitRuntime, apiEnv, "find", "fail500")
 	env.mustBin(t, "", ExitRuntime, apiEnv, "find", "badjson")
 }
@@ -975,22 +975,24 @@ func testAC35SyncApplyAllProjectsAndWarnings(t *testing.T) {
 	assertRealDir(t, unmanagedDir)
 
 	// Non-portable note appears on stderr and is suppressed under --quiet and --json.
+	const portabilityPhrase = "no remote source"
+
 	_, noteErr := env.mustBin(t, proj2, ExitOK, nil, "enable", "stale-skill")
-	if !strings.Contains(strings.ToLower(noteErr), "local") && !strings.Contains(strings.ToLower(noteErr), "portable") {
-		t.Errorf("expected non-portable note on stderr:\n%s", noteErr)
+	if !strings.Contains(strings.ToLower(noteErr), portabilityPhrase) {
+		t.Errorf("expected non-portable note containing %q on stderr:\n%s", portabilityPhrase, noteErr)
 	}
 
 	env.mustBin(t, proj2, ExitOK, nil, "disable", "stale-skill")
 
 	_, quietErr := env.mustBin(t, proj2, ExitOK, nil, "enable", "stale-skill", testFlagQuiet)
-	if strings.Contains(strings.ToLower(quietErr), "portable") {
+	if strings.Contains(strings.ToLower(quietErr), portabilityPhrase) {
 		t.Errorf("expected non-portable note suppressed under --quiet:\n%s", quietErr)
 	}
 
 	env.mustBin(t, proj2, ExitOK, nil, "disable", "stale-skill")
 
 	_, jsonErr := env.mustBin(t, proj2, ExitOK, nil, "enable", "stale-skill", testJSONArg)
-	if strings.Contains(strings.ToLower(jsonErr), "portable") {
+	if strings.Contains(strings.ToLower(jsonErr), portabilityPhrase) {
 		t.Errorf("expected non-portable note suppressed under --json:\n%s", jsonErr)
 	}
 }
@@ -1022,7 +1024,7 @@ func testAC36InspectionAndCIErgonomics(t *testing.T) {
 	}](t, docOut)
 
 	for _, c := range docResp.Checks {
-		if c.Check == "" || c.Check == "unmanaged-symlink" {
+		if !naming.IsValidDoctorCheckID(c.Check) || c.Check == "unmanaged-symlink" {
 			t.Fatalf("unexpected doctor check entry: %+v", c)
 		}
 	}
@@ -1367,5 +1369,26 @@ func assertAC32Completions(t *testing.T, env *e2eEnv, proj string) {
 		if strings.TrimSpace(out) != tc.want || errOut != "" {
 			t.Fatalf("__complete %s in %s: out=%q err=%q want=%q", tc.kind, tc.dir, out, errOut, tc.want)
 		}
+	}
+}
+
+// assertAC31StdinRemoveDryRun verifies piped stdin remove - --dry-run and empty stdin no-op.
+func assertAC31StdinRemoveDryRun(t *testing.T, env *e2eEnv, proj string) {
+	t.Helper()
+
+	namesOut, _ := env.mustBin(t, proj, ExitOK, nil, testSubList, "--unused", testFlagNamesOnly)
+
+	rmOut, rmErr, code := env.runBin(t, proj, namesOut, nil, "remove", "-", testFlagDryRun)
+	if code != ExitOK || !strings.Contains(rmOut+rmErr, "unused-one") {
+		t.Fatalf("remove - --dry-run: code=%d out=%q err=%q", code, rmOut, rmErr)
+	}
+
+	if _, statErr := os.Stat(library.SkillStorePath(env.arsHome, "unused-one")); statErr != nil {
+		t.Fatalf("remove - --dry-run deleted unused-one")
+	}
+
+	_, _, emptyCode := env.runBin(t, proj, "\n  \n", nil, "remove", "-")
+	if emptyCode != ExitOK {
+		t.Fatalf("empty stdin remove - exit %d, want 0", emptyCode)
 	}
 }

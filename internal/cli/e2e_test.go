@@ -757,7 +757,10 @@ func testAC17SecurityAndInertContent(t *testing.T) {
 	evilDir := filepath.Join(env.rootDir, "evil-skill")
 	writeE2ESkillDir(t, evilDir, "evil-skill", "Contains escaping symlink.", "")
 
-	if err := os.Symlink("/etc/hosts", filepath.Join(evilDir, "escape.txt")); err != nil {
+	outsideFile := filepath.Join(env.rootDir, "outside-secret.txt")
+	writeE2EFile(t, outsideFile, "outside")
+
+	if err := os.Symlink(outsideFile, filepath.Join(evilDir, "escape.txt")); err != nil {
 		t.Fatalf("create escaping symlink: %v", err)
 	}
 
@@ -841,6 +844,9 @@ func TestSafetyInvariantsMultiCommandWorkflow(t *testing.T) {
 
 	statusOut, _ := env.mustBin(t, "", ExitOK, []string{"NO_COLOR=1"}, "-C", proj, testCmdStatus, testJSONArg)
 	assertNoANSI(t, statusOut)
+
+	humanStatusOut, _ := env.mustBin(t, "", ExitOK, []string{"NO_COLOR=1"}, "-C", proj, testCmdStatus)
+	assertNoANSI(t, humanStatusOut)
 
 	env.mustBin(t, "", ExitOK, []string{"ARS_EDITOR=true"}, "edit", "flow-skill", testFlagDryRun)
 	writeE2EFile(

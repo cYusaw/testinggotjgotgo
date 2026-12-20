@@ -359,8 +359,9 @@ func TestRestore_AffectedProjectsAndLintWarning(t *testing.T) {
 	}
 
 	res, err := Restore(t.Context(), RestoreOptions{
-		HomeDir: homeDir,
-		Skill:   skill,
+		HomeDir:     homeDir,
+		Skill:       skill,
+		ProjectRefs: testProjectRefs(),
 	})
 	if err != nil {
 		t.Fatalf("Restore should succeed with non-blocking lint warning, got: %v", err)

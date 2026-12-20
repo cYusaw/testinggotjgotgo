@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/not-lucky/ars/internal/fsx"
-	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/storelock"
 )
@@ -39,6 +38,8 @@ type RestoreOptions struct {
 	// staging but immediately before acquiring the library lock. Tests use it
 	// to simulate concurrent lock drift deterministically.
 	BeforeLockHook func() error
+
+	ProjectRefs ProjectRefs
 }
 
 // RestoreResult summarizes a completed, diff-only, or dry-run restore.
@@ -97,13 +98,13 @@ func Restore(ctx context.Context, opts RestoreOptions) (RestoreResult, error) {
 		return buildRestoreDiff(opts.HomeDir, selected, preSnap)
 	}
 
-	cfg, err := preflightWithRegistry(opts.HomeDir)
+	cfg, err := preflightWithRegistry(opts.HomeDir, opts.ProjectRefs)
 	if err != nil {
 		return RestoreResult{}, err
 	}
 
 	if opts.DryRun {
-		return buildRestoreDryRun(opts.HomeDir, selected, preSnap, cfg)
+		return buildRestoreDryRun(opts.HomeDir, selected, preSnap, cfg, opts.ProjectRefs)
 	}
 
 	if opts.ConfirmOverwrite != nil {
@@ -130,13 +131,13 @@ func preflightLibraryConfig(homeDir string) (*schema.Config, error) {
 // preflightWithRegistry validates both config.json and projects.json for
 // operations that strictly depend on project registry integrity (remove and
 // restore).
-func preflightWithRegistry(homeDir string) (*schema.Config, error) {
+func preflightWithRegistry(homeDir string, refs ProjectRefs) (*schema.Config, error) {
 	cfg, err := preflightLibraryConfig(homeDir)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := project.PreflightRegistry(homeDir); err != nil {
+	if err := refs.preflight(homeDir); err != nil {
 		return nil, fmt.Errorf("validate projects.json: %w", err)
 	}
 
@@ -289,8 +290,9 @@ func buildRestoreDryRun(
 	selected BackupRecord,
 	cur StoreSnapshot,
 	cfg *schema.Config,
+	refs ProjectRefs,
 ) (RestoreResult, error) {
-	affected, err := affectedProjectsStrict(homeDir, selected.Skill, cfg)
+	affected, err := affectedProjectsStrict(homeDir, selected.Skill, cfg, refs)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -385,7 +387,7 @@ func executeRestore(
 		return RestoreResult{}, fmt.Errorf("release library lock: %w", unlockErr)
 	}
 
-	affected, projErr := affectedProjectsStrict(opts.HomeDir, selected.Skill, cfg)
+	affected, projErr := affectedProjectsStrict(opts.HomeDir, selected.Skill, cfg, opts.ProjectRefs)
 	if projErr != nil {
 		warnings = append(warnings, fmt.Sprintf("could not inspect registered projects: %v", projErr))
 		affected = []string{}
@@ -659,8 +661,8 @@ func buildAppliedRestoreActions(selected BackupRecord, swapRes SwapResult, affec
 
 // affectedProjectsStrict returns registered projects referencing skill,
 // propagating corrupt or unsupported-version projects.json errors.
-func affectedProjectsStrict(homeDir, skill string, cfg *schema.Config) ([]string, error) {
-	roots, err := project.ReferencingProjects(homeDir, skill, cfg)
+func affectedProjectsStrict(homeDir, skill string, cfg *schema.Config, refs ProjectRefs) ([]string, error) {
+	roots, err := refs.referencing(homeDir, skill, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("read registered projects: %w", err)
 	}

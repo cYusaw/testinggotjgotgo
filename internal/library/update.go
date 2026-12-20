@@ -20,7 +20,6 @@ import (
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/gitx"
 	"github.com/not-lucky/ars/internal/naming"
-	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/storelock"
 )
@@ -137,6 +136,7 @@ type UpdateOptions struct {
 	// neither Yes nor Force nor DryRun/Diff is set. Nil signals non-interactive
 	// mode and causes Update to return *ExecChangeApprovalError before mutating
 	// any skill.
+	ProjectRefs        ProjectRefs
 	ConfirmExecChanges func(items []ExecChangeItem) (bool, error)
 
 	// FetchFunc optionally overrides gitx.Fetch for testing.
@@ -1155,7 +1155,7 @@ func enrichCommittedUpdates(
 	for _, idx := range committedIndices {
 		skill := plans[idx].skill
 
-		refs, stale, err := project.ReferencingProjectsWithStale(opts.HomeDir, skill, cfg)
+		refs, stale, err := opts.ProjectRefs.referencingWithStale(opts.HomeDir, skill, cfg)
 		if err != nil {
 			if !registryWarned {
 				warnings = append(

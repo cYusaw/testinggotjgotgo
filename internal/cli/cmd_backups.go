@@ -137,6 +137,7 @@ func runRestore(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		BackupSelector: selector,
 		DiffOnly:       diffOnly,
 		DryRun:         env.global.DryRun,
+		ProjectRefs:    libraryProjectRefs(),
 		ConfirmOverwrite: func(resolvedSkill string, storeExists bool) error {
 			return confirmRestoreOverwrite(env, resolvedSkill, selector, storeExists, force)
 		},

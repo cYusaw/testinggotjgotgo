@@ -217,9 +217,10 @@ func TestUpdate_CleanGitUpdateBackupAndProjects(t *testing.T) {
 	fetchFn := mapRepoFetch(map[string]string{fakeURL: repo.bareDir}, nil)
 
 	res := mustUpdate(t, UpdateOptions{
-		HomeDir:   homeDir,
-		Now:       func() time.Time { return now },
-		FetchFunc: fetchFn,
+		HomeDir:     homeDir,
+		Now:         func() time.Time { return now },
+		FetchFunc:   fetchFn,
+		ProjectRefs: testProjectRefs(),
 	})
 	item := assertSingleItemStatus(t, res, UpdateOutcomeOK, UpdateStatusUpdated)
 

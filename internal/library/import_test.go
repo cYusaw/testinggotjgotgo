@@ -332,9 +332,10 @@ func TestImportConflictModesAndLinkedReplaceSafety(t *testing.T) {
 	writeTestSkillDir(t, conflictDirV3, "my-skill", "Different local content v3")
 
 	replaceRes, err := library.Import(t.Context(), library.ImportOptions{
-		HomeDir:    homeDir,
-		Path:       conflictDirV3,
-		OnConflict: library.ConflictReplace,
+		HomeDir:     homeDir,
+		Path:        conflictDirV3,
+		OnConflict:  library.ConflictReplace,
+		ProjectRefs: library.ProjectRefs{PreflightRegistry: project.PreflightRegistry, ReferencingProjects: project.ReferencingProjects, ReferencingProjectsWithStale: project.ReferencingProjectsWithStale},
 	})
 	if err != nil {
 		t.Fatalf("replace import failed: %v", err)

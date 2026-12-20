@@ -195,10 +195,11 @@ func TestLinkNormalizationIdempotenceForceBackupAndRestoreRoundTrip(t *testing.T
 
 	// Linking with --force creates a link-replace backup, swaps to symlink, and reports affected project.
 	linkRes, err := library.Link(t.Context(), library.LinkOptions{
-		HomeDir:    homeDir,
-		SourcePath: extDir,
-		Force:      true,
-		Now:        func() time.Time { return now.Add(2 * time.Minute) },
+		HomeDir:     homeDir,
+		SourcePath:  extDir,
+		Force:       true,
+		Now:         func() time.Time { return now.Add(2 * time.Minute) },
+		ProjectRefs: library.ProjectRefs{PreflightRegistry: project.PreflightRegistry, ReferencingProjects: project.ReferencingProjects, ReferencingProjectsWithStale: project.ReferencingProjectsWithStale},
 	})
 	if err != nil {
 		t.Fatalf("Link(--force) error = %v", err)
@@ -662,11 +663,12 @@ func TestLinkDryRunFreshAndForceReplace(t *testing.T) {
 	}
 
 	replaceRes, err := library.Link(t.Context(), library.LinkOptions{
-		HomeDir:    homeDir,
-		SourcePath: extA,
-		Force:      true,
-		DryRun:     true,
-		Now:        func() time.Time { return now },
+		HomeDir:     homeDir,
+		SourcePath:  extA,
+		Force:       true,
+		DryRun:      true,
+		Now:         func() time.Time { return now },
+		ProjectRefs: library.ProjectRefs{PreflightRegistry: project.PreflightRegistry, ReferencingProjects: project.ReferencingProjects, ReferencingProjectsWithStale: project.ReferencingProjectsWithStale},
 	})
 	if err != nil {
 		t.Fatalf("Link(force dry-run) error = %v", err)
@@ -790,9 +792,10 @@ func TestNew_SucceedsWithCorruptOrNewerProjectsJSON(t *testing.T) {
 
 			// Verify Remove remains fail-closed on unreadable projects.json.
 			if _, rmErr := library.Remove(t.Context(), library.RemoveOptions{
-				HomeDir: homeDir,
-				Skills:  []string{"resilient-skill"},
-				Force:   true,
+				HomeDir:     homeDir,
+				Skills:      []string{"resilient-skill"},
+				Force:       true,
+				ProjectRefs: library.ProjectRefs{PreflightRegistry: project.PreflightRegistry, ReferencingProjects: project.ReferencingProjects, ReferencingProjectsWithStale: project.ReferencingProjectsWithStale},
 			}); rmErr == nil {
 				t.Fatalf("Remove should fail closed with %s projects.json", tc.name)
 			}

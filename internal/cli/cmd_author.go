@@ -379,6 +379,7 @@ func runLink(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		Enable:       enable,
 		Force:        parsed.Bools[flagForce],
 		DryRun:       env.global.DryRun,
+		ProjectRefs:  libraryProjectRefs(),
 	})
 	if err != nil {
 		return handleAuthorMutationError(env, cmdLinkName, env.global.DryRun, err)
@@ -608,14 +609,15 @@ func runEditOnSkill(
 	create bool,
 ) error {
 	res, err := library.Edit(ctx, library.EditOptions{
-		HomeDir: homeDir,
-		Skill:   skillName,
-		RelPath: relPath,
-		Create:  create,
-		DryRun:  env.global.DryRun,
-		Stdin:   env.stdin,
-		Stdout:  env.stdout,
-		Stderr:  env.stderr,
+		HomeDir:     homeDir,
+		Skill:       skillName,
+		RelPath:     relPath,
+		Create:      create,
+		DryRun:      env.global.DryRun,
+		ProjectRefs: libraryProjectRefs(),
+		Stdin:       env.stdin,
+		Stdout:      env.stdout,
+		Stderr:      env.stderr,
 		EmitWarning: func(msg string) {
 			if !env.global.Quiet {
 				_, _ = fmt.Fprintln(env.stderr, msg)

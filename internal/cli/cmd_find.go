@@ -312,6 +312,7 @@ func addSelectedSkill(
 		Cwd:         workDir,
 		ProjectRoot: projectRoot,
 		Enable:      enable,
+		ProjectRefs: libraryProjectRefs(),
 		Yes:         env.global.Yes,
 		DryRun:      env.global.DryRun,
 		ReviewRemote: func(review library.RemoteReviewSummary) error {

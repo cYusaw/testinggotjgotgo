@@ -68,6 +68,7 @@ type LinkOptions struct {
 	Force        bool
 	DryRun       bool
 	Now          func() time.Time
+	ProjectRefs  ProjectRefs
 }
 
 // LinkResult summarizes a completed, idempotent, or dry-run link operation.
@@ -596,7 +597,7 @@ func buildLinkDryRun(
 	if replacing {
 		var err error
 
-		affected, err = affectedProjectsStrict(opts.HomeDir, storeName, cfg)
+		affected, err = affectedProjectsStrict(opts.HomeDir, storeName, cfg, opts.ProjectRefs)
 		if err != nil {
 			return LinkResult{}, err
 		}
@@ -667,7 +668,7 @@ func executeLink(
 
 	affected := []string{}
 	if replacing {
-		affected, err = affectedProjectsStrict(opts.HomeDir, storeName, cfg)
+		affected, err = affectedProjectsStrict(opts.HomeDir, storeName, cfg, opts.ProjectRefs)
 		if err != nil {
 			return LinkResult{}, err
 		}

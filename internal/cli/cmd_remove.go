@@ -68,11 +68,12 @@ func runRemove(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 
 	res, err := library.Remove(ctx, library.RemoveOptions{
-		HomeDir:  homeDir,
-		Skills:   skills,
-		Force:    parsed.Bools[flagForce],
-		NoBackup: parsed.Bools[flagNoBackup],
-		DryRun:   env.global.DryRun,
+		HomeDir:     homeDir,
+		Skills:      skills,
+		Force:       parsed.Bools[flagForce],
+		NoBackup:    parsed.Bools[flagNoBackup],
+		DryRun:      env.global.DryRun,
+		ProjectRefs: libraryProjectRefs(),
 	})
 	if err != nil {
 		return handleRemoveError(env, err)

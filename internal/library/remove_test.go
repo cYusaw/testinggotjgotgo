@@ -57,7 +57,7 @@ func registerStaleProject(t *testing.T, homeDir string) {
 func assertBlockedRemoveWithStale(t *testing.T, homeDir, skillName, projRoot string) {
 	t.Helper()
 
-	res, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}})
+	res, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}, ProjectRefs: testProjectRefs()})
 	if err != nil {
 		t.Fatalf("Remove(referenced): %v", err)
 	}
@@ -80,7 +80,7 @@ func assertBlockedRemoveWithStale(t *testing.T, homeDir, skillName, projRoot str
 func assertForcedRemoveAndRestore(t *testing.T, homeDir, skillName, projRoot string) {
 	t.Helper()
 
-	forceRes, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}, Force: true})
+	forceRes, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}, Force: true, ProjectRefs: testProjectRefs()})
 	if err != nil {
 		t.Fatalf("Remove(--force): %v", err)
 	}

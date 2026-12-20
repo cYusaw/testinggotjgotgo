@@ -162,6 +162,7 @@ type ImportOptions struct {
 	OnConflict        ConflictMode
 	OmitSourcePath    bool
 	SkipProjectUpdate bool
+	ProjectRefs       ProjectRefs
 	Now               func() time.Time
 	ConfirmGitTracked func(trackedPaths []string) error
 	ResolveConflict   ConflictResolverFunc
@@ -1495,7 +1496,7 @@ func commitImportUnderLock(
 			continue
 		}
 
-		skillRes, swapWarnings, err := swapImportedSkill(opts.HomeDir, item, lf, cfg, now, nowStr)
+		skillRes, swapWarnings, err := swapImportedSkill(opts.HomeDir, item, lf, cfg, opts.ProjectRefs, now, nowStr)
 		if err != nil {
 			return ImportResult{}, nil, err
 		}
@@ -1515,6 +1516,7 @@ func swapImportedSkill(
 	item importPlanItem,
 	lf *schema.LockFile,
 	cfg *schema.Config,
+	refs ProjectRefs,
 	now time.Time,
 	nowStr string,
 ) (ImportSkillResult, []string, error) {
@@ -1556,7 +1558,7 @@ func swapImportedSkill(
 	if item.isReplace {
 		var refErr error
 
-		affected, refErr = project.ReferencingProjects(homeDir, item.finalName, cfg)
+		affected, refErr = refs.referencing(homeDir, item.finalName, cfg)
 		if refErr != nil {
 			swapRes.Warnings = append(
 				swapRes.Warnings,

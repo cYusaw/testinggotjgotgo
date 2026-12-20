@@ -91,14 +91,15 @@ func runUpdate(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 
 	opts := library.UpdateOptions{
-		HomeDir: homeDir,
-		Skills:  skills,
-		Ref:     refFlag,
-		Unpin:   unpinFlag,
-		Force:   parsed.Bools[flagForce],
-		Yes:     env.global.Yes,
-		Diff:    diffFlag,
-		DryRun:  env.global.DryRun,
+		HomeDir:     homeDir,
+		Skills:      skills,
+		Ref:         refFlag,
+		Unpin:       unpinFlag,
+		Force:       parsed.Bools[flagForce],
+		Yes:         env.global.Yes,
+		Diff:        diffFlag,
+		DryRun:      env.global.DryRun,
+		ProjectRefs: libraryProjectRefs(),
 	}
 
 	if env.stdinIsTTY && !env.global.JSON {

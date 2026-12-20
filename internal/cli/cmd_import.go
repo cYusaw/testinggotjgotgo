@@ -67,6 +67,7 @@ func runImport(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		Yes:          env.global.Yes,
 		Force:        parsed.Bools[flagForce],
 		DryRun:       env.global.DryRun,
+		ProjectRefs:  libraryProjectRefs(),
 		OnConflict:   library.ConflictMode(parsed.Strings[flagOnConflict]),
 	}
 

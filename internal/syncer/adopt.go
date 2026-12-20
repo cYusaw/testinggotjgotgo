@@ -361,6 +361,11 @@ func importAdoptedSkills(
 		}
 
 		impRes, err := library.Import(ctx, library.ImportOptions{
+			ProjectRefs: library.ProjectRefs{
+				PreflightRegistry:            project.PreflightRegistry,
+				ReferencingProjects:          project.ReferencingProjects,
+				ReferencingProjectsWithStale: project.ReferencingProjectsWithStale,
+			},
 			HomeDir:           opts.HomeDir,
 			Path:              u.AbsPath,
 			Move:              true,

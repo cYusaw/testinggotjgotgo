@@ -17,7 +17,6 @@ import (
 
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
-	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 	"github.com/not-lucky/ars/internal/storelock"
 )
@@ -36,6 +35,7 @@ type RemoveOptions struct {
 	DryRun         bool
 	Now            func() time.Time
 	BeforeLockHook func() error
+	ProjectRefs    ProjectRefs
 }
 
 // UnknownRemoveItem reports a requested skill that does not exist in the store.
@@ -164,7 +164,7 @@ func preflightRemove(
 		return nil, nil, nil, nil, err
 	}
 
-	cfg, err := preflightWithRegistry(opts.HomeDir)
+	cfg, err := preflightWithRegistry(opts.HomeDir, opts.ProjectRefs)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -231,7 +231,7 @@ func planRemovals(
 			continue
 		}
 
-		refProjects, stale, err := project.ReferencingProjectsWithStale(opts.HomeDir, name, cfg)
+		refProjects, stale, err := opts.ProjectRefs.referencingWithStale(opts.HomeDir, name, cfg)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -403,7 +403,7 @@ func executeRemovals(
 		}
 	}
 
-	if err := recheckRemoveReferencesLocked(opts.HomeDir, opts.Force, toRemove, res); err != nil {
+	if err := recheckRemoveReferencesLocked(opts.HomeDir, opts.Force, toRemove, res, opts.ProjectRefs); err != nil {
 		return err
 	}
 
@@ -571,6 +571,7 @@ func recheckRemoveReferencesLocked(
 	force bool,
 	toRemove []plannedRemoveItem,
 	res *RemoveResult,
+	refs ProjectRefs,
 ) error {
 	cfg, err := schema.LoadConfig(ConfigFilePath(homeDir))
 	if err != nil {
@@ -583,7 +584,7 @@ func recheckRemoveReferencesLocked(
 	}
 
 	for i := range toRemove {
-		refProjects, stale, refErr := project.ReferencingProjectsWithStale(homeDir, toRemove[i].skill, cfg)
+		refProjects, stale, refErr := refs.referencingWithStale(homeDir, toRemove[i].skill, cfg)
 		if refErr != nil {
 			return refErr
 		}

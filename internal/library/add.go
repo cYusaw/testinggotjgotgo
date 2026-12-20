@@ -74,6 +74,7 @@ type AddOptions struct {
 	Yes              bool
 	DryRun           bool
 	Now              func() time.Time
+	ProjectRefs      ProjectRefs
 	SelectCandidates func(candidates []DiscoveredSkill, existingNames map[string]struct{}) ([]SelectedCandidate, error)
 	ReviewRemote     func(review RemoteReviewSummary) error
 	BeforeLockHook   func() error
@@ -742,7 +743,7 @@ func buildAddDryRun(
 		if p.overwrite {
 			var err error
 
-			affected, err = affectedProjectsStrict(opts.HomeDir, p.storeName, cfg)
+			affected, err = affectedProjectsStrict(opts.HomeDir, p.storeName, cfg, opts.ProjectRefs)
 			if err != nil {
 				return AddResult{}, err
 			}
@@ -811,7 +812,7 @@ func executeAdd(
 			continue
 		}
 
-		affected, affErr := affectedProjectsStrict(opts.HomeDir, p.storeName, cfg)
+		affected, affErr := affectedProjectsStrict(opts.HomeDir, p.storeName, cfg, opts.ProjectRefs)
 		if affErr != nil {
 			return AddResult{}, affErr
 		}

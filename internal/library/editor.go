@@ -53,6 +53,8 @@ type EditOptions struct {
 	// re-acquiring the library lock. Tests use it to simulate concurrent
 	// skill removal or replacement deterministically.
 	BeforeRelockHook func() error
+
+	ProjectRefs ProjectRefs
 }
 
 // EditResult summarizes a completed or dry-run edit operation.
@@ -421,7 +423,7 @@ func finalizeEdit(
 	}
 
 	if res.Changed || entry.Kind == schema.KindLinked {
-		if err := populatePostEditMetrics(opts.HomeDir, opts.Skill, cfg, &res); err != nil {
+		if err := populatePostEditMetrics(opts.HomeDir, opts.Skill, cfg, &res, opts.ProjectRefs); err != nil {
 			return EditResult{}, err
 		}
 	}
@@ -527,6 +529,7 @@ func populatePostEditMetrics(
 	homeDir, skillName string,
 	cfg *schema.Config,
 	res *EditResult,
+	refs ProjectRefs,
 ) error {
 	skillDir := SkillStorePath(homeDir, skillName)
 	if data, readErr := fsx.ReadFileContained(skillDir, skillMDFilename); readErr == nil {
@@ -535,7 +538,7 @@ func populatePostEditMetrics(
 		}
 	}
 
-	affected, err := affectedProjectsStrict(homeDir, skillName, cfg)
+	affected, err := affectedProjectsStrict(homeDir, skillName, cfg, refs)
 	if err != nil {
 		return err
 	}

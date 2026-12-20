@@ -120,6 +120,7 @@ func runAdd(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		Skills:       skillFlags,
 		All:          parsed.Bools[flagAll],
 		Enable:       parsed.Bools[flagEnable],
+		ProjectRefs:  libraryProjectRefs(),
 		Force:        parsed.Bools[flagForce],
 		Yes:          env.global.Yes,
 		DryRun:       env.global.DryRun,

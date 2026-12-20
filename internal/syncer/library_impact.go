@@ -16,13 +16,23 @@ import (
 
 const addStatusUpdated = "updated"
 
-// Add runs library.Add and enriches any overwritten skill results with the
-// registered projects referencing that skill.
+// Add preflights projects.json when overwriting, runs library.Add, and
+// enriches any overwritten skill results with referencing registered projects.
 func Add(ctx context.Context, opts library.AddOptions) (library.AddResult, error) {
+	if opts.Force {
+		if err := project.PreflightRegistry(opts.HomeDir); err != nil {
+			return library.AddResult{}, fmt.Errorf("validate projects.json: %w", err)
+		}
+	}
+
 	res, err := library.Add(ctx, opts)
 	if len(res.Skills) > 0 {
 		if enrichErr := enrichAddResult(opts.HomeDir, &res); enrichErr != nil && err == nil {
-			return library.AddResult{}, enrichErr
+			if opts.DryRun {
+				return library.AddResult{}, enrichErr
+			}
+
+			res.Warnings = append(res.Warnings, fmt.Sprintf("could not inspect registered projects: %v", enrichErr))
 		}
 	}
 
@@ -33,9 +43,15 @@ func Add(ctx context.Context, opts library.AddOptions) (library.AddResult, error
 	return res, nil
 }
 
-// Link runs library.Link and enriches replaced skills with referencing
-// registered projects.
+// Link preflights projects.json when forcing replacement, runs library.Link,
+// and enriches replaced skills with referencing registered projects.
 func Link(ctx context.Context, opts library.LinkOptions) (library.LinkResult, error) {
+	if opts.Force {
+		if err := project.PreflightRegistry(opts.HomeDir); err != nil {
+			return library.LinkResult{}, fmt.Errorf("validate projects.json: %w", err)
+		}
+	}
+
 	res, err := library.Link(ctx, opts)
 	if err != nil {
 		return library.LinkResult{}, err
@@ -45,9 +61,14 @@ func Link(ctx context.Context, opts library.LinkOptions) (library.LinkResult, er
 		return res, nil
 	}
 
-	affected, err := affectedProjectsStrict(opts.HomeDir, res.Skill)
-	if err != nil {
-		return library.LinkResult{}, err
+	affected, affErr := affectedProjectsStrict(opts.HomeDir, res.Skill)
+	if affErr != nil {
+		if opts.DryRun {
+			return library.LinkResult{}, affErr
+		}
+
+		res.Warnings = append(res.Warnings, fmt.Sprintf("could not inspect registered projects: %v", affErr))
+		affected = []string{}
 	}
 
 	res.AffectedProjects = affected
@@ -67,9 +88,10 @@ func Edit(ctx context.Context, opts library.EditOptions) (library.EditResult, er
 		return res, nil
 	}
 
-	affected, err := affectedProjectsStrict(opts.HomeDir, res.Skill)
-	if err != nil {
-		return library.EditResult{}, err
+	affected, affErr := affectedProjectsStrict(opts.HomeDir, res.Skill)
+	if affErr != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("could not inspect registered projects: %v", affErr))
+		affected = []string{}
 	}
 
 	res.AffectedProjects = affected

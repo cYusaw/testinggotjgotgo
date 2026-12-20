@@ -308,7 +308,7 @@ func TestRestore_ConcurrentLockDriftAborts(t *testing.T) {
 	}
 }
 
-func TestRestore_AffectedProjectsAndLintWarning(t *testing.T) {
+func TestRestore_LintWarning(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()

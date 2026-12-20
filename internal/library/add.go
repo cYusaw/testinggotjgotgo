@@ -139,7 +139,7 @@ type resolvedAddSource struct {
 // into <homeDir>/store, recording metadata in lock.json and optionally
 // enabling them in opts.ProjectRoot.
 func Add(ctx context.Context, opts AddOptions) (AddResult, error) {
-	parsed, selectors, cfg, lf, err := preflightAdd(ctx, opts)
+	parsed, selectors, _, lf, err := preflightAdd(ctx, opts)
 	if err != nil {
 		return AddResult{}, err
 	}
@@ -177,7 +177,7 @@ func Add(ctx context.Context, opts AddOptions) (AddResult, error) {
 	}
 
 	if opts.DryRun {
-		return buildAddDryRun(ctx, opts, src, plans, cfg)
+		return buildAddDryRun(ctx, opts, src, plans)
 	}
 
 	return executeAdd(ctx, opts, src, plans)
@@ -723,11 +723,8 @@ func buildAddDryRun(
 	opts AddOptions,
 	src resolvedAddSource,
 	plans []plannedAddItem,
-	cfg *schema.Config,
 ) (AddResult, error) {
 	res := newAddResult(opts.DryRun, src)
-
-	_ = cfg
 
 	for _, p := range plans {
 		kind := lockKindForSource(src.parsed.Kind)
@@ -777,8 +774,6 @@ func executeAdd(
 	now := resolveNow(opts.Now)
 	res := newAddResult(false, src)
 
-	affectedBySkill := make(map[string][]string, len(plans))
-
 	for _, p := range plans {
 		kind := lockKindForSource(src.parsed.Kind)
 
@@ -788,7 +783,7 @@ func executeAdd(
 			p,
 			kind,
 			now,
-			affectedBySkill[p.storeName],
+			[]string{},
 			lf,
 		)
 		if commitErr != nil {

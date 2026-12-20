@@ -246,7 +246,7 @@ func TestAdd_GitRepo_CollisionsPinAndForceBackup(t *testing.T) {
 	}
 
 	// Same source + different content refused without --force, succeeds with --force + add-force backup.
-	projRoot := initTestProjectWithSkill(t, homeDir, "cool-skill")
+	_ = initTestProjectWithSkill(t, homeDir, "cool-skill")
 	pushCommitToBareRepo(t, bareDir, "v2 updated body")
 
 	_, err = Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true})
@@ -256,10 +256,10 @@ func TestAdd_GitRepo_CollisionsPinAndForceBackup(t *testing.T) {
 		t.Fatalf("Add(same source changed without --force) err = %v, want same-source *AddCollisionError", err)
 	}
 
-	assertForceOverwriteBackup(t, homeDir, repoURL, "cool-skill", projRoot)
+	assertForceOverwriteBackup(t, homeDir, repoURL, "cool-skill")
 }
 
-func assertForceOverwriteBackup(t *testing.T, homeDir, repoURL, skillName, projRoot string) {
+func assertForceOverwriteBackup(t *testing.T, homeDir, repoURL, skillName string) {
 	t.Helper()
 
 	forceRes, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Force: true, Yes: true})
@@ -270,8 +270,6 @@ func assertForceOverwriteBackup(t *testing.T, homeDir, repoURL, skillName, projR
 	if len(forceRes.Skills) != 1 || forceRes.Skills[0].BackupTimestamp == "" {
 		t.Fatalf("expected add-force backup timestamp, got %+v", forceRes.Skills)
 	}
-
-	_ = projRoot
 
 	backups, _, err := ListBackups(homeDir, skillName)
 	if err != nil || len(backups) != 1 || backups[0].Reason != schema.ReasonAddForce {

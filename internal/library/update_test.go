@@ -207,7 +207,7 @@ func TestUpdate_CleanGitUpdateBackupAndProjects(t *testing.T) {
 	c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
 	installGitSkillFixture(t, homeDir, "alpha", fakeURL, "", "main", false, c1, repo.workDir)
 
-	projRoot := initTestProjectWithSkill(t, homeDir, "alpha")
+	_ = initTestProjectWithSkill(t, homeDir, "alpha")
 
 	c2 := repo.commitFiles(t, "v2", map[string]string{
 		skillMDFilename: "---\nname: alpha\ndescription: Alpha v2.\n---\n\n# Alpha v2\n",
@@ -226,8 +226,6 @@ func TestUpdate_CleanGitUpdateBackupAndProjects(t *testing.T) {
 	if item.NewCommit != c2 || item.BackupTimestamp == "" {
 		t.Fatalf("unexpected updated item: %+v", item)
 	}
-
-	_ = projRoot
 
 	assertBackupReason(t, homeDir, "alpha", schema.ReasonUpdate)
 

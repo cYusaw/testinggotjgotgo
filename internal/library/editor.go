@@ -261,7 +261,7 @@ func Edit(ctx context.Context, opts EditOptions) (EditResult, error) {
 		return buildEditDryRun(opts, skillRootDir, targetRel, editorRaw, editorTokens, entry.Kind)
 	}
 
-	return executeEdit(ctx, opts, cfg, lf, skillRootDir, targetRel, editorRaw, editorTokens)
+	return executeEdit(ctx, opts, lf, skillRootDir, targetRel, editorRaw, editorTokens)
 }
 
 // resolveAndSplitEditor resolves the configured editor and tokenizes it
@@ -309,11 +309,10 @@ func buildEditDryRun(
 
 // executeEdit captures the pre-edit snapshot (before --create), opens/creates
 // the contained target file, runs the editor unlocked, and performs post-edit
-// lock verification, hash updating, and lint/token/project reporting.
+// lock verification, hash updating, and lint/token reporting.
 func executeEdit(
 	ctx context.Context,
 	opts EditOptions,
-	cfg *schema.Config,
 	lf *schema.LockFile,
 	skillRootDir, targetRel, editorRaw string,
 	editorTokens []string,
@@ -368,16 +367,15 @@ func executeEdit(
 		}
 	}
 
-	return finalizeEdit(ctx, opts, cfg, preSnap, targetPath, editorRaw, append(slices.Clone(editorTokens), targetPath))
+	return finalizeEdit(ctx, opts, preSnap, targetPath, editorRaw, append(slices.Clone(editorTokens), targetPath))
 }
 
 // finalizeEdit re-acquires the library lock after the editor exits 0, checks
 // for concurrent removal or replacement, updates lock.json when applicable,
-// and gathers post-edit lint, metadata token, and affected-project metrics.
+// and gathers post-edit lint and metadata token metrics.
 func finalizeEdit(
 	ctx context.Context,
 	opts EditOptions,
-	cfg *schema.Config,
 	preSnap StoreSnapshot,
 	targetPath, editorRaw string,
 	editorArgs []string,
@@ -419,8 +417,6 @@ func finalizeEdit(
 	if err := applyPostEditHashPolicy(opts, lf, preSnap, &res); err != nil {
 		return EditResult{}, err
 	}
-
-	_ = cfg
 
 	if res.Changed || entry.Kind == schema.KindLinked {
 		populatePostEditMetrics(opts.HomeDir, opts.Skill, &res)

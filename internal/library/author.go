@@ -309,8 +309,7 @@ func Link(ctx context.Context, opts LinkOptions) (LinkResult, error) {
 		return LinkResult{}, err
 	}
 
-	cfg, err := preflightLibraryConfig(opts.HomeDir)
-	if err != nil {
+	if _, err := preflightLibraryConfig(opts.HomeDir); err != nil {
 		return LinkResult{}, err
 	}
 
@@ -338,10 +337,10 @@ func Link(ctx context.Context, opts LinkOptions) (LinkResult, error) {
 	}
 
 	if opts.DryRun {
-		return buildLinkDryRun(ctx, opts, storeName, originalName, canonicalTarget, replacing, cfg)
+		return buildLinkDryRun(ctx, opts, storeName, originalName, canonicalTarget, replacing)
 	}
 
-	return executeLink(ctx, opts, storeName, originalName, canonicalTarget, preSnap, cfg)
+	return executeLink(ctx, opts, storeName, originalName, canonicalTarget, preSnap)
 }
 
 // validateLinkSource verifies that sourcePath exists, is a directory containing
@@ -521,9 +520,7 @@ func buildLinkDryRun(
 	opts LinkOptions,
 	storeName, originalName, canonicalTarget string,
 	replacing bool,
-	cfg *schema.Config,
 ) (LinkResult, error) {
-	_ = cfg
 	storePath := SkillStorePath(opts.HomeDir, storeName)
 	affected := []string{}
 
@@ -550,7 +547,6 @@ func executeLink(
 	opts LinkOptions,
 	storeName, originalName, canonicalTarget string,
 	preSnap StoreSnapshot,
-	cfg *schema.Config,
 ) (LinkResult, error) {
 	lock, err := storelock.Acquire(ctx, opts.HomeDir, "link")
 	if err != nil {
@@ -573,7 +569,6 @@ func executeLink(
 	replacing := preSnap.OnDisk || preSnap.InLock
 	now := resolveNow(opts.Now)
 
-	_ = cfg
 	affected := []string{}
 
 	swapRes, err := swapLinkedEntry(opts.HomeDir, storeName, originalName, canonicalTarget, preSnap, replacing, now, lf)

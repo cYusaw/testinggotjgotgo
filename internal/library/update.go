@@ -221,7 +221,7 @@ func Update(ctx context.Context, opts UpdateOptions) (UpdateResult, error) {
 		return UpdateResult{}, err
 	}
 
-	cfg, lf, err := loadUpdateState(opts.HomeDir)
+	_, lf, err := loadUpdateState(opts.HomeDir)
 	if err != nil {
 		return UpdateResult{}, err
 	}
@@ -248,8 +248,6 @@ func Update(ctx context.Context, opts UpdateOptions) (UpdateResult, error) {
 	if err := runExecChangeGate(opts, plans); err != nil {
 		return UpdateResult{}, err
 	}
-
-	_ = cfg
 
 	if _, err := commitUpdatePlans(ctx, opts, plans); err != nil {
 		return UpdateResult{}, err

@@ -595,7 +595,7 @@ func recheckRemoveProfilesLocked(
 		if !force && len(refProfiles) > 0 {
 			return &LockDriftError{
 				Skill:  toRemove[i].Skill,
-				Detail: fmt.Sprintf("skill is now referenced by 0 project(s) and %d profile(s)", len(refProfiles)),
+				Detail: fmt.Sprintf("skill is now referenced by %d profile(s)", len(refProfiles)),
 			}
 		}
 

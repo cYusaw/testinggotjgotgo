@@ -36,7 +36,7 @@ func TestProjectsExistingDeletedAndCorrupt(t *testing.T) {
 	pf.Projects[deletedProj] = schema.ProjectEntry{LastSynced: testTS4}
 	saveTestProjects(t, homeDir, pf)
 
-	res, err := inspect.Projects(t.Context(), homeDir)
+	res, err := inspect.Projects(testCtx(t), homeDir)
 	if err != nil {
 		t.Fatalf("Projects must not fail on deleted/corrupt entries: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestProjectsEmpty(t *testing.T) {
 
 	emptyHome := t.TempDir()
 
-	emptyRes, err := inspect.Projects(t.Context(), emptyHome)
+	emptyRes, err := inspect.Projects(testCtx(t), emptyHome)
 	if err != nil {
 		t.Fatalf("Projects empty: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestProjectsCleanAndCorruptOnly(t *testing.T) {
 	pf.Projects[syncedProj] = schema.ProjectEntry{LastSynced: testTS1}
 	saveTestProjects(t, homeDir, pf)
 
-	cleanRes, err := inspect.Projects(t.Context(), homeDir)
+	cleanRes, err := inspect.Projects(testCtx(t), homeDir)
 	if err != nil {
 		t.Fatalf("Projects clean: %v", err)
 	}
@@ -124,7 +124,7 @@ func TestProjectsCleanAndCorruptOnly(t *testing.T) {
 	pf2.Projects[corruptProj] = schema.ProjectEntry{LastSynced: testTS1}
 	saveTestProjects(t, homeDir, pf2)
 
-	corruptRes, err := inspect.Projects(t.Context(), homeDir)
+	corruptRes, err := inspect.Projects(testCtx(t), homeDir)
 	if err != nil {
 		t.Fatalf("Projects corrupt-only: %v", err)
 	}

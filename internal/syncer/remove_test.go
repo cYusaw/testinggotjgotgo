@@ -24,7 +24,7 @@ func seedGuardedRemoveFixture(t *testing.T, now time.Time) (string, string) {
 	projRoot := t.TempDir()
 	staleDir := t.TempDir()
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir:     homeDir,
 		Name:        testGuardedSkill,
 		Description: "Guarded skill.",
@@ -34,7 +34,7 @@ func seedGuardedRemoveFixture(t *testing.T, now time.Time) (string, string) {
 	}
 
 	for _, dir := range []string{projRoot, staleDir} {
-		if _, err := project.Init(t.Context(), project.InitOptions{
+		if _, err := project.Init(testCtx(t), project.InitOptions{
 			HomeDir: homeDir,
 			WorkDir: dir,
 			Targets: []string{".agents/skills"},
@@ -48,7 +48,7 @@ func seedGuardedRemoveFixture(t *testing.T, now time.Time) (string, string) {
 		t.Fatalf("remove staleDir: %v", err)
 	}
 
-	if _, err := project.Enable(t.Context(), project.ActivateOptions{
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projRoot,
 		Skills:      []string{testGuardedSkill},
@@ -66,7 +66,7 @@ func TestRemove_BlocksReferencedProjectAndDetectsLockedDrift(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	homeDir, _ := seedGuardedRemoveFixture(t, now)
 
-	blockedRes, err := syncer.Remove(t.Context(), library.RemoveOptions{
+	blockedRes, err := syncer.Remove(testCtx(t), library.RemoveOptions{
 		HomeDir: homeDir,
 		Skills:  []string{testGuardedSkill},
 	})
@@ -87,7 +87,7 @@ func TestRemove_BlocksReferencedProjectAndDetectsLockedDrift(t *testing.T) {
 		t.Fatalf("expected disable detach hint, got %q", joinedHints)
 	}
 
-	forceRes, err := syncer.Remove(t.Context(), library.RemoveOptions{
+	forceRes, err := syncer.Remove(testCtx(t), library.RemoveOptions{
 		HomeDir: homeDir,
 		Skills:  []string{testGuardedSkill},
 		Force:   true,
@@ -112,7 +112,7 @@ func TestRemove_LockedRecheckDetectsConcurrentEnable(t *testing.T) {
 	projRoot := t.TempDir()
 	now := time.Date(2026, 12, 20, 12, 5, 0, 0, time.UTC)
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir:     homeDir,
 		Name:        "race-skill",
 		Description: "Race skill.",
@@ -121,7 +121,7 @@ func TestRemove_LockedRecheckDetectsConcurrentEnable(t *testing.T) {
 		t.Fatalf("library.New: %v", err)
 	}
 
-	if _, err := project.Init(t.Context(), project.InitOptions{
+	if _, err := project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projRoot,
 		Targets: []string{".agents/skills"},
@@ -130,11 +130,11 @@ func TestRemove_LockedRecheckDetectsConcurrentEnable(t *testing.T) {
 		t.Fatalf("project.Init: %v", err)
 	}
 
-	_, err := syncer.Remove(t.Context(), library.RemoveOptions{
+	_, err := syncer.Remove(testCtx(t), library.RemoveOptions{
 		HomeDir: homeDir,
 		Skills:  []string{"race-skill"},
 		BeforeLockHook: func() error {
-			_, enableErr := project.Enable(t.Context(), project.ActivateOptions{
+			_, enableErr := project.Enable(testCtx(t), project.ActivateOptions{
 				HomeDir:     homeDir,
 				ProjectRoot: projRoot,
 				Skills:      []string{"race-skill"},

@@ -45,7 +45,7 @@ func TestInit_ProfileLinkingForceAndDryRun(t *testing.T) {
 
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 
-	dryRes, err := Init(t.Context(), InitOptions{
+	dryRes, err := Init(testCtx(t), InitOptions{
 		HomeDir:  homeDir,
 		WorkDir:  projDir,
 		Profiles: []string{testProfileCore},
@@ -60,7 +60,7 @@ func TestInit_ProfileLinkingForceAndDryRun(t *testing.T) {
 		t.Fatalf("dry-run should not write ars.json")
 	}
 
-	res, err := Init(t.Context(), InitOptions{
+	res, err := Init(testCtx(t), InitOptions{
 		HomeDir:  homeDir,
 		WorkDir:  projDir,
 		Profiles: []string{testProfileCore},
@@ -85,11 +85,11 @@ func TestInit_ProfileLinkingForceAndDryRun(t *testing.T) {
 		t.Fatalf("manifest sources[pr-review] = %+v, want ref=v1.0.0", loaded.Sources[testSkillPRReview])
 	}
 
-	if _, err := Init(t.Context(), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); !errors.Is(err, ErrManifestExists) {
+	if _, err := Init(testCtx(t), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); !errors.Is(err, ErrManifestExists) {
 		t.Fatalf("second Init error = %v, want ErrManifestExists", err)
 	}
 
-	forceRes, err := Init(t.Context(), InitOptions{HomeDir: homeDir, WorkDir: projDir, Force: true, Now: now})
+	forceRes, err := Init(testCtx(t), InitOptions{HomeDir: homeDir, WorkDir: projDir, Force: true, Now: now})
 	if err != nil {
 		t.Fatalf("Init --force: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestInit_PreflightContainmentDoesNotLeaveManifest(t *testing.T) {
 	outsideDir := t.TempDir()
 	mustSymlink(t, outsideDir, filepath.Join(projDir, ".claude"))
 
-	_, err := Init(t.Context(), InitOptions{
+	_, err := Init(testCtx(t), InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		Targets: []string{testTargetClaude},
@@ -132,7 +132,7 @@ func TestInit_PreflightAndValidationEdgeCases(t *testing.T) {
 		projDir := t.TempDir()
 		mustSymlink(t, filepath.Join(t.TempDir(), "missing.json"), filepath.Join(projDir, ManifestFilename))
 
-		_, err := Init(t.Context(), InitOptions{
+		_, err := Init(testCtx(t), InitOptions{
 			HomeDir: homeDir,
 			DirFlag: projDir,
 			DryRun:  true,
@@ -149,7 +149,7 @@ func TestInit_PreflightAndValidationEdgeCases(t *testing.T) {
 		projDir := t.TempDir()
 		mustWriteFile(t, filepath.Join(homeDir, ProjectsFilename), "{not valid json")
 
-		if _, err := Init(t.Context(), InitOptions{
+		if _, err := Init(testCtx(t), InitOptions{
 			HomeDir: homeDir,
 			DirFlag: projDir,
 			DryRun:  true,
@@ -157,7 +157,7 @@ func TestInit_PreflightAndValidationEdgeCases(t *testing.T) {
 			t.Fatalf("Init(--dry-run) should fail on corrupt projects.json")
 		}
 
-		_, err := Init(t.Context(), InitOptions{
+		_, err := Init(testCtx(t), InitOptions{
 			HomeDir: homeDir,
 			DirFlag: projDir,
 		})
@@ -187,7 +187,7 @@ func TestInit_DirDefaultTargetsAndProfileErrors(t *testing.T) {
 		}
 
 		// Nonexistent --dir
-		if _, err := Init(t.Context(), InitOptions{
+		if _, err := Init(testCtx(t), InitOptions{
 			HomeDir: homeDir,
 			DirFlag: filepath.Join(t.TempDir(), "missing"),
 		}); err == nil {
@@ -200,7 +200,7 @@ func TestInit_DirDefaultTargetsAndProfileErrors(t *testing.T) {
 		filePath := filepath.Join(t.TempDir(), "file.txt")
 		mustWriteFile(t, filePath, "x")
 
-		if _, err := Init(t.Context(), InitOptions{
+		if _, err := Init(testCtx(t), InitOptions{
 			HomeDir: homeDir,
 			DirFlag: filePath,
 		}); err == nil {
@@ -212,7 +212,7 @@ func TestInit_DirDefaultTargetsAndProfileErrors(t *testing.T) {
 		projDir := t.TempDir()
 
 		// Invalid ignoreMode
-		if _, err := Init(t.Context(), InitOptions{
+		if _, err := Init(testCtx(t), InitOptions{
 			HomeDir:    homeDir,
 			DirFlag:    projDir,
 			IgnoreMode: "bogus",
@@ -221,7 +221,7 @@ func TestInit_DirDefaultTargetsAndProfileErrors(t *testing.T) {
 		}
 
 		// Unknown profile with fuzzy suggestion
-		if _, err := Init(t.Context(), InitOptions{
+		if _, err := Init(testCtx(t), InitOptions{
 			HomeDir:  homeDir,
 			DirFlag:  projDir,
 			Profiles: []string{"backnd"},
@@ -234,7 +234,7 @@ func TestInit_DirDefaultTargetsAndProfileErrors(t *testing.T) {
 		}
 
 		// DefaultTargets from config.json
-		res, err := Init(t.Context(), InitOptions{
+		res, err := Init(testCtx(t), InitOptions{
 			HomeDir: homeDir,
 			DirFlag: projDir,
 		})

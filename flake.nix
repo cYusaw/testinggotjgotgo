@@ -17,22 +17,35 @@
         "x86_64-darwin"
         "aarch64-darwin"
       ];
+      # Single source of truth shared with internal/cli via //go:embed.
+      version = nixpkgs.lib.strings.trim (builtins.readFile ./internal/cli/version.txt);
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs systems (
           system:
-          f {
-            inherit system;
+          let
             pkgs = nixpkgs.legacyPackages.${system};
+            # Override nixpkgs go_1_27 (1.27.4) to 1.27.5 to resolve stdlib
+            # vulnerabilities GO-2026-7038, GO-2026-7049, GO-2026-7051, GO-2026-7052.
+            go = pkgs.go_1_27.overrideAttrs {
+              version = "1.27.5";
+              src = pkgs.fetchurl {
+                url = "https://go.dev/dl/go1.27.5.src.tar.gz";
+                hash = "sha256-cri6xmlmaxpycG8HA7q/iTbzFhg6/UzcR5rbKlmzR3k=";
+              };
+            };
+          in
+          f {
+            inherit system pkgs go;
           }
         );
     in
     {
       packages = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, go, ... }:
         let
-          version = "0.1.0-dev";
-          ars = pkgs.buildGoModule {
+          buildGoModule = pkgs.buildGoModule.override { inherit go; };
+          ars = buildGoModule {
             pname = "ars";
             inherit version;
             src = self;
@@ -77,12 +90,14 @@
       );
 
       devShells = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, go, ... }:
         {
           default = pkgs.mkShell {
             name = "ars-dev";
-            packages = with pkgs; [
+            packages = [
               go
+            ]
+            ++ (with pkgs; [
               gopls
               golangci-lint
               govulncheck
@@ -92,7 +107,7 @@
               delve
               git
               nixfmt
-            ];
+            ]);
           };
         }
       );

@@ -40,7 +40,7 @@ External dependencies in `go.mod` are intentionally minimal: `github.com/yuin/go
 
 - JSON files (`config.json`, `lock.json`, `projects.json`, `ars.json`, `lock-entry.json`) are decoded through raw JSON maps using Go's `encoding/json/v2` and `encoding/json/jsontext` so unknown keys survive round-trips.
 - Writes go through `internal/fsx.WriteFileAtomic` (temp file in target directory, write, temp file `fsync`, atomic rename). Existing hygiene files (`.gitignore`, `.git/info/exclude`) and `ars.json` pass `preserveMode=true` to keep their existing file permissions on update, while library JSON files use `preserveMode=false` (`0o600`).
-- Concurrent library mutations are serialized with advisory locks in `~/.ars/.lock` via `internal/storelock` wrapping `internal/fsx` (`flock` on Unix, Win32 `LockFileEx` on Windows) with metadata diagnostics and configurable timeouts.
+- Concurrent library mutations are serialized with advisory locks in `~/.ars/.lock` via `internal/storelock` wrapping `internal/fsx` (`flock` on Unix, Win32 `LockFileEx` on Windows) with metadata diagnostics and a fixed 5s lock timeout (`fsx.DefaultLockTimeout`).
 - Schema validation rejects unsupported `schemaVersion` values fail-closed and writes timestamped non-colliding migration backups before upgrading.
 
 ## Key Execution Flows

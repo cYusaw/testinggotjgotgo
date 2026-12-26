@@ -19,7 +19,7 @@ func TestAddForcePopulatesAffectedProjectsAndPreflightsRegistry(t *testing.T) {
 	homeDir := t.TempDir()
 	projDir := t.TempDir()
 
-	if _, err := project.Init(t.Context(), project.InitOptions{
+	if _, err := project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		Targets: []string{schema.DefaultTarget},
@@ -30,7 +30,7 @@ func TestAddForcePopulatesAffectedProjectsAndPreflightsRegistry(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), "add-impact-skill")
 	writeSkillFixture(t, srcDir, "add-impact-skill", "v1 body")
 
-	if _, err := syncer.Add(t.Context(), library.AddOptions{
+	if _, err := syncer.Add(testCtx(t), library.AddOptions{
 		HomeDir:   homeDir,
 		RawSource: srcDir,
 		Yes:       true,
@@ -38,7 +38,7 @@ func TestAddForcePopulatesAffectedProjectsAndPreflightsRegistry(t *testing.T) {
 		t.Fatalf("initial syncer.Add: %v", err)
 	}
 
-	if _, err := project.Enable(t.Context(), project.ActivateOptions{
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{"add-impact-skill"},
@@ -48,7 +48,7 @@ func TestAddForcePopulatesAffectedProjectsAndPreflightsRegistry(t *testing.T) {
 
 	writeSkillFixture(t, srcDir, "add-impact-skill", "v2 body")
 
-	forceRes, err := syncer.Add(t.Context(), library.AddOptions{
+	forceRes, err := syncer.Add(testCtx(t), library.AddOptions{
 		HomeDir:   homeDir,
 		RawSource: srcDir,
 		Force:     true,
@@ -69,7 +69,7 @@ func TestAddForcePopulatesAffectedProjectsAndPreflightsRegistry(t *testing.T) {
 		t.Fatalf("corrupt projects.json: %v", err)
 	}
 
-	if _, err := syncer.Add(t.Context(), library.AddOptions{
+	if _, err := syncer.Add(testCtx(t), library.AddOptions{
 		HomeDir:   homeDir,
 		RawSource: srcDir,
 		Force:     true,
@@ -94,7 +94,7 @@ func TestLinkForcePopulatesAffectedProjectsAndPreflightsRegistry(t *testing.T) {
 	homeDir := t.TempDir()
 	projDir := t.TempDir()
 
-	if _, err := project.Init(t.Context(), project.InitOptions{
+	if _, err := project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		Targets: []string{schema.DefaultTarget},
@@ -105,14 +105,14 @@ func TestLinkForcePopulatesAffectedProjectsAndPreflightsRegistry(t *testing.T) {
 	srcV1 := filepath.Join(t.TempDir(), "link-impact-skill")
 	writeSkillFixture(t, srcV1, "link-impact-skill", "v1 body")
 
-	if _, err := syncer.Link(t.Context(), library.LinkOptions{
+	if _, err := syncer.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: srcV1,
 	}); err != nil {
 		t.Fatalf("initial syncer.Link: %v", err)
 	}
 
-	if _, err := project.Enable(t.Context(), project.ActivateOptions{
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{"link-impact-skill"},
@@ -123,7 +123,7 @@ func TestLinkForcePopulatesAffectedProjectsAndPreflightsRegistry(t *testing.T) {
 	srcV2 := filepath.Join(t.TempDir(), "link-impact-skill")
 	writeSkillFixture(t, srcV2, "link-impact-skill", "v2 body")
 
-	res, err := syncer.Link(t.Context(), library.LinkOptions{
+	res, err := syncer.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: srcV2,
 		Force:      true,
@@ -144,7 +144,7 @@ func TestLinkForcePopulatesAffectedProjectsAndPreflightsRegistry(t *testing.T) {
 		t.Fatalf("corrupt projects.json: %v", err)
 	}
 
-	if _, err := syncer.Link(t.Context(), library.LinkOptions{
+	if _, err := syncer.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: srcV3,
 		Force:      true,
@@ -169,7 +169,7 @@ func TestUpdateAndRestorePopulateAffectedAndStaleProjects(t *testing.T) {
 
 	writeSkillFixture(t, srcDir, "upd-skill", "v2 body")
 
-	updRes, err := syncer.Update(t.Context(), library.UpdateOptions{
+	updRes, err := syncer.Update(testCtx(t), library.UpdateOptions{
 		HomeDir: homeDir,
 		Skills:  []string{"upd-skill"},
 		Yes:     true,
@@ -202,7 +202,7 @@ func seedUpdateRestoreFixture(t *testing.T) (homeDir, projDir, staleDir, srcDir 
 	srcDir = filepath.Join(t.TempDir(), "upd-skill")
 
 	for _, dir := range []string{projDir, staleDir} {
-		if _, err := project.Init(t.Context(), project.InitOptions{
+		if _, err := project.Init(testCtx(t), project.InitOptions{
 			HomeDir: homeDir,
 			WorkDir: dir,
 			Targets: []string{schema.DefaultTarget},
@@ -213,7 +213,7 @@ func seedUpdateRestoreFixture(t *testing.T) (homeDir, projDir, staleDir, srcDir 
 
 	writeSkillFixture(t, srcDir, "upd-skill", "v1 body")
 
-	if _, err := syncer.Add(t.Context(), library.AddOptions{
+	if _, err := syncer.Add(testCtx(t), library.AddOptions{
 		HomeDir:   homeDir,
 		RawSource: srcDir,
 		Yes:       true,
@@ -221,7 +221,7 @@ func seedUpdateRestoreFixture(t *testing.T) (homeDir, projDir, staleDir, srcDir 
 		t.Fatalf("syncer.Add: %v", err)
 	}
 
-	if _, err := project.Enable(t.Context(), project.ActivateOptions{
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{"upd-skill"},
@@ -239,7 +239,7 @@ func seedUpdateRestoreFixture(t *testing.T) (homeDir, projDir, staleDir, srcDir 
 func assertRestoreAffectedProjects(t *testing.T, homeDir, projDir, skill string) {
 	t.Helper()
 
-	restRes, err := syncer.Restore(t.Context(), library.RestoreOptions{
+	restRes, err := syncer.Restore(testCtx(t), library.RestoreOptions{
 		HomeDir: homeDir,
 		Skill:   skill,
 	})

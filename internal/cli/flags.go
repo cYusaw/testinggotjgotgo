@@ -90,8 +90,13 @@ func GlobalFlagDefs() []FlagDef {
 
 // ResolveGlobalOptions extracts GlobalOptions from parsed flags and environment
 // variables, validating mutually exclusive flags such as -q and -v. The --home
-// flag takes precedence over ARS_HOME; Cwd has no environment fallback.
-func ResolveGlobalOptions(parsed *ParsedFlags) (GlobalOptions, error) {
+// flag takes precedence over ARS_HOME; Cwd has no environment fallback. A nil
+// getenv falls back to os.Getenv.
+func ResolveGlobalOptions(parsed *ParsedFlags, getenv func(string) string) (GlobalOptions, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
 	if home, ok := parsed.Strings["home"]; ok && strings.TrimSpace(home) == "" {
 		return GlobalOptions{}, &UsageError{
 			Message: "--home cannot be empty",
@@ -113,7 +118,7 @@ func ResolveGlobalOptions(parsed *ParsedFlags) (GlobalOptions, error) {
 		Quiet:   parsed.Bools["quiet"],
 		Verbose: parsed.Bools["verbose"],
 		NoColor: parsed.Bools["no-color"],
-		Home:    cmp.Or(parsed.Strings["home"], os.Getenv("ARS_HOME")),
+		Home:    cmp.Or(parsed.Strings["home"], getenv("ARS_HOME")),
 		Cwd:     parsed.Strings["cwd"],
 		Help:    parsed.Bools[cmdHelpName],
 		Version: parsed.Bools[cmdVersionName],
@@ -130,17 +135,22 @@ func ResolveGlobalOptions(parsed *ParsedFlags) (GlobalOptions, error) {
 
 // ColorEnabled reports whether ANSI color output should be enabled for stdout.
 // Per no-color.org, a non-empty NO_COLOR disables color while empty NO_COLOR=""
-// does not. Color is also disabled on non-TTY stdout or TERM=dumb.
-func (g GlobalOptions) ColorEnabled(stdoutIsTTY bool) bool {
+// does not. Color is also disabled on non-TTY stdout or TERM=dumb. A nil getenv
+// falls back to os.Getenv.
+func (g GlobalOptions) ColorEnabled(stdoutIsTTY bool, getenv func(string) string) bool {
 	if g.NoColor || g.JSON || !stdoutIsTTY {
 		return false
 	}
 
-	if os.Getenv("NO_COLOR") != "" {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	if getenv("NO_COLOR") != "" {
 		return false
 	}
 
-	if os.Getenv("TERM") == "dumb" {
+	if getenv("TERM") == "dumb" {
 		return false
 	}
 

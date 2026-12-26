@@ -22,7 +22,7 @@ func TestTargets_ListAddRemove(t *testing.T) {
 
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 
-	if _, err := Init(t.Context(), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); err != nil {
+	if _, err := Init(testCtx(t), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 
@@ -36,7 +36,7 @@ func TestTargets_ListAddRemove(t *testing.T) {
 	m.Enabled = []string{testSkillAlpha}
 	mustSaveManifest(t, projDir, homeDir, m)
 
-	addRes, err := AddTargets(t.Context(), TargetsOptions{
+	addRes, err := AddTargets(testCtx(t), TargetsOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Targets:     []string{"./.claude/skills/"},
@@ -54,7 +54,7 @@ func TestTargets_ListAddRemove(t *testing.T) {
 
 	assertListTargetsAfterAdd(t, projDir, homeDir, mPath)
 
-	addRes2, err := AddTargets(t.Context(), TargetsOptions{
+	addRes2, err := AddTargets(testCtx(t), TargetsOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Targets:     []string{testTargetClaude},
@@ -74,7 +74,7 @@ func TestTargets_ListAddRemove(t *testing.T) {
 func assertRemoveTargetsCases(t *testing.T, homeDir, projDir string, now time.Time) {
 	t.Helper()
 
-	_, err := RemoveTargets(t.Context(), TargetsOptions{
+	_, err := RemoveTargets(testCtx(t), TargetsOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Targets:     []string{".claude/skils"},
@@ -86,7 +86,7 @@ func assertRemoveTargetsCases(t *testing.T, homeDir, projDir string, now time.Ti
 		t.Fatalf("suggestions = %v, want %s", unkErr.Suggestions, testTargetClaude)
 	}
 
-	rmRes, err := RemoveTargets(t.Context(), TargetsOptions{
+	rmRes, err := RemoveTargets(testCtx(t), TargetsOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Targets:     []string{testTargetClaude, ".nonexistent/skills"},
@@ -101,7 +101,7 @@ func assertRemoveTargetsCases(t *testing.T, homeDir, projDir string, now time.Ti
 		t.Fatalf("partial result = (removed=%v, unknown=%v)", rmRes.Removed, rmRes.UnknownTargets)
 	}
 
-	rmLast, err := RemoveTargets(t.Context(), TargetsOptions{
+	rmLast, err := RemoveTargets(testCtx(t), TargetsOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Targets:     []string{testTargetAgents},
@@ -127,7 +127,7 @@ func TestTargets_PreflightPreventsPartialMutation(t *testing.T) {
 		initGitRepoForTest(t, projDir)
 
 		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
-		if _, err := Init(t.Context(), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); err != nil {
+		if _, err := Init(testCtx(t), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); err != nil {
 			t.Fatalf("Init: %v", err)
 		}
 
@@ -135,7 +135,7 @@ func TestTargets_PreflightPreventsPartialMutation(t *testing.T) {
 		mustWriteFile(t, extFile, "secret\n")
 		mustSymlink(t, extFile, filepath.Join(projDir, gitignoreFilename))
 
-		_, err := AddTargets(t.Context(), TargetsOptions{
+		_, err := AddTargets(testCtx(t), TargetsOptions{
 			HomeDir:     homeDir,
 			ProjectRoot: projDir,
 			Targets:     []string{testTargetClaude},
@@ -164,7 +164,7 @@ func TestTargets_PreflightPreventsPartialMutation(t *testing.T) {
 		createTestStoreSkill(t, homeDir, testSkillAlpha)
 
 		now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
-		if _, err := Init(t.Context(), InitOptions{
+		if _, err := Init(testCtx(t), InitOptions{
 			HomeDir: homeDir,
 			WorkDir: projDir,
 			Targets: []string{testTargetAgents, testTargetClaude},
@@ -187,7 +187,7 @@ func TestTargets_PreflightPreventsPartialMutation(t *testing.T) {
 		escapeDir := t.TempDir()
 		mustSymlink(t, escapeDir, filepath.Join(projDir, ".claude"))
 
-		_, err := RemoveTargets(t.Context(), TargetsOptions{
+		_, err := RemoveTargets(testCtx(t), TargetsOptions{
 			HomeDir:     homeDir,
 			ProjectRoot: projDir,
 			Targets:     []string{testTargetAgents, testTargetClaude},
@@ -231,13 +231,13 @@ func TestTargets_DryRunPreflightRejectsCorruptRegistry(t *testing.T) {
 	projDir := t.TempDir()
 
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
-	if _, err := Init(t.Context(), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); err != nil {
+	if _, err := Init(testCtx(t), InitOptions{HomeDir: homeDir, WorkDir: projDir, Now: now}); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 
 	mustWriteFile(t, filepath.Join(homeDir, ProjectsFilename), "{corrupt")
 
-	if _, err := AddTargets(t.Context(), TargetsOptions{
+	if _, err := AddTargets(testCtx(t), TargetsOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Targets:     []string{testTargetClaude},
@@ -247,7 +247,7 @@ func TestTargets_DryRunPreflightRejectsCorruptRegistry(t *testing.T) {
 		t.Fatalf("AddTargets(--dry-run) err = %v, want ErrCorruptJSON", err)
 	}
 
-	if _, err := RemoveTargets(t.Context(), TargetsOptions{
+	if _, err := RemoveTargets(testCtx(t), TargetsOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Targets:     []string{testTargetAgents},

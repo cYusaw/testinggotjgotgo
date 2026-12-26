@@ -100,43 +100,55 @@ func TestParseFlags_Errors(t *testing.T) {
 }
 
 func TestColorEnabled(t *testing.T) {
-	t.Run("NO_COLOR non-empty disables color", func(t *testing.T) {
-		t.Setenv("NO_COLOR", "1")
-		t.Setenv("TERM", "xterm-256color")
+	t.Parallel()
 
-		var g cli.GlobalOptions
-		if g.ColorEnabled(true) {
-			t.Error("ColorEnabled(true) = true with NO_COLOR=1, want false")
-		}
-	})
+	const (
+		envNoColor = "NO_COLOR"
+		envTerm    = "TERM"
+	)
 
-	t.Run("NO_COLOR empty does not disable color", func(t *testing.T) {
-		t.Setenv("NO_COLOR", "")
-		t.Setenv("TERM", "xterm-256color")
+	tests := []struct {
+		name        string
+		env         map[string]string
+		stdoutIsTTY bool
+		want        bool
+	}{
+		{
+			name:        "NO_COLOR non-empty disables color",
+			env:         map[string]string{envNoColor: "1", envTerm: "xterm-256color"},
+			stdoutIsTTY: true,
+			want:        false,
+		},
+		{
+			name:        "NO_COLOR empty does not disable color",
+			env:         map[string]string{envNoColor: "", envTerm: "xterm-256color"},
+			stdoutIsTTY: true,
+			want:        true,
+		},
+		{
+			name:        "TERM=dumb disables color",
+			env:         map[string]string{envNoColor: "", envTerm: "dumb"},
+			stdoutIsTTY: true,
+			want:        false,
+		},
+		{
+			name:        "non-TTY stdout disables color",
+			env:         map[string]string{envNoColor: "", envTerm: "xterm-256color"},
+			stdoutIsTTY: false,
+			want:        false,
+		},
+	}
 
-		var g cli.GlobalOptions
-		if !g.ColorEnabled(true) {
-			t.Error("ColorEnabled(true) = false with NO_COLOR=\"\", want true")
-		}
-	})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	t.Run("TERM=dumb disables color", func(t *testing.T) {
-		t.Setenv("NO_COLOR", "")
-		t.Setenv("TERM", "dumb")
+			var g cli.GlobalOptions
 
-		var g cli.GlobalOptions
-		if g.ColorEnabled(true) {
-			t.Error("ColorEnabled(true) = true with TERM=dumb, want false")
-		}
-	})
-
-	t.Run("non-TTY stdout disables color", func(t *testing.T) {
-		t.Setenv("NO_COLOR", "")
-		t.Setenv("TERM", "xterm-256color")
-
-		var g cli.GlobalOptions
-		if g.ColorEnabled(false) {
-			t.Error("ColorEnabled(false) = true on non-TTY, want false")
-		}
-	})
+			getenv := func(k string) string { return tc.env[k] }
+			if got := g.ColorEnabled(tc.stdoutIsTTY, getenv); got != tc.want {
+				t.Errorf("ColorEnabled(%v) = %v, want %v", tc.stdoutIsTTY, got, tc.want)
+			}
+		})
+	}
 }

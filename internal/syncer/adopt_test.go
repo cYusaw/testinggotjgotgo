@@ -36,7 +36,7 @@ func writeSkill(t *testing.T, dir, name, body string) {
 func runGitCmd(t *testing.T, dir string, args ...string) {
 	t.Helper()
 
-	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper runs fixed git binary
+	cmd := exec.CommandContext(testCtx(t), "git", args...) //nolint:gosec // test helper runs fixed git binary
 	cmd.Dir = dir
 
 	cmd.Env = append(os.Environ(),
@@ -71,7 +71,7 @@ func TestInitWithAdoptRefusesExistingManifestEvenWithYes(t *testing.T) {
 
 	confirmCalled := false
 
-	_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+	_, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		DirFlag: projDir,
@@ -104,7 +104,7 @@ func TestInitWithAdoptYesOnUninitializedGitRepo(t *testing.T) {
 	runGitCmd(t, projDir, "commit", "-m", "add committed skill")
 
 	// Without --yes or --force in non-TTY: must fail with GitTrackedConfirmError and leave zero mutations.
-	_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+	_, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		DirFlag: projDir,
@@ -119,7 +119,7 @@ func TestInitWithAdoptYesOnUninitializedGitRepo(t *testing.T) {
 	}
 
 	// With --yes: adopts skill, omits sourcePath, writes ars.json, and links across all targets.
-	res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+	res, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		DirFlag: projDir,
@@ -168,7 +168,7 @@ func TestInitOfferAdoptAndYesNeverImpliesAdopt(t *testing.T) {
 
 		offerCalled := false
 
-		res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		res, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 			HomeDir: homeDir,
 			WorkDir: projDir,
 			DirFlag: projDir,
@@ -200,7 +200,7 @@ func TestInitOfferAdoptAndYesNeverImpliesAdopt(t *testing.T) {
 		skillDir := filepath.Join(projDir, schema.DefaultTarget, "local-two")
 		writeSkill(t, skillDir, "local-two", "Local skill")
 
-		res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		res, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 			HomeDir: homeDir,
 			WorkDir: projDir,
 			DirFlag: projDir,
@@ -229,7 +229,7 @@ func TestInitOfferAdoptAndYesNeverImpliesAdopt(t *testing.T) {
 	t.Run("on-conflict without adopt is rejected", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		_, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 			HomeDir:    t.TempDir(),
 			WorkDir:    t.TempDir(),
 			OnConflict: library.ConflictReplace,
@@ -250,7 +250,7 @@ func TestInitWithAdoptMultiTargetRenameDeduplicatesIdenticalCopies(t *testing.T)
 	existing := filepath.Join(t.TempDir(), "alpha")
 	writeSkill(t, existing, "alpha", "Store v1")
 
-	if _, err := library.Import(t.Context(), library.ImportOptions{
+	if _, err := library.Import(testCtx(t), library.ImportOptions{
 		HomeDir: homeDir,
 		Path:    existing,
 	}); err != nil {
@@ -261,7 +261,7 @@ func TestInitWithAdoptMultiTargetRenameDeduplicatesIdenticalCopies(t *testing.T)
 	writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "alpha"), "alpha", "Project v2")
 	writeSkill(t, filepath.Join(projDir, testCodexTarget, "alpha"), "alpha", "Project v2")
 
-	res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+	res, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 		HomeDir:    homeDir,
 		WorkDir:    projDir,
 		DirFlag:    projDir,
@@ -302,7 +302,7 @@ func TestInitWithAdoptValidationAndDryRunBatchConflicts(t *testing.T) {
 		projDir := t.TempDir()
 		writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "a-skill"), "a-skill", "Body")
 
-		_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		_, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 			HomeDir:    homeDir,
 			WorkDir:    projDir,
 			DirFlag:    projDir,
@@ -327,7 +327,7 @@ func TestInitWithAdoptValidationAndDryRunBatchConflicts(t *testing.T) {
 		writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "conflict-skill"), "conflict-skill", "Version A")
 		writeSkill(t, filepath.Join(projDir, testCodexTarget, "conflict-skill"), "conflict-skill", "Version B")
 
-		res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		res, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 			HomeDir: homeDir,
 			WorkDir: projDir,
 			DirFlag: projDir,
@@ -360,7 +360,7 @@ func TestInitWithAdoptValidationAndDryRunBatchConflicts(t *testing.T) {
 
 		writeSkill(t, filepath.Join(projDir, schema.DefaultTarget, "prof-skill"), "prof-skill", "From target")
 
-		_, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+		_, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 			HomeDir:  homeDir,
 			WorkDir:  projDir,
 			DirFlag:  projDir,
@@ -418,7 +418,7 @@ func TestInitWithAdoptDryRunThreeTargetRenameAndReplaceDedup(t *testing.T) {
 			writeSkill(t, filepath.Join(projDir, targets[1], "tri-skill"), "tri-skill", "Version B")
 			writeSkill(t, filepath.Join(projDir, targets[2], "tri-skill"), "tri-skill", "Version B")
 
-			res, err := syncer.InitWithAdopt(t.Context(), syncer.InitAdoptOptions{
+			res, err := syncer.InitWithAdopt(testCtx(t), syncer.InitAdoptOptions{
 				HomeDir:    homeDir,
 				WorkDir:    projDir,
 				DirFlag:    projDir,

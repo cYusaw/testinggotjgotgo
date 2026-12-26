@@ -1151,6 +1151,7 @@ func assertAC32NoOpEdit(t *testing.T, env *e2eEnv) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(true),
+		getenv:      emptyEnv,
 	})
 	if code != ExitOK || !strings.Contains(stdout.String()+stderr.String(), "No changes.") {
 		t.Fatalf("no-op edit: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
@@ -1252,6 +1253,7 @@ func assertAC27NewEditAndLintFix(t *testing.T, env *e2eEnv) {
 			stderr:      &stderr,
 			stdinIsTTY:  new(true),
 			stdoutIsTTY: new(true),
+			getenv:      emptyEnv,
 		})
 		if code != ExitOK {
 			t.Fatalf("tty %v: exit %d\nout=%s\nerr=%s", args, code, stdout.String(), stderr.String())

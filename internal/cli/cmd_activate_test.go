@@ -88,6 +88,7 @@ func runCLIWithTTY(t *testing.T, args []string, stdin string, isTTY bool) (int, 
 		stderr:      &stderrBuf,
 		stdinIsTTY:  new(isTTY),
 		stdoutIsTTY: new(isTTY),
+		getenv:      emptyEnv,
 	})
 
 	return code, stdoutBuf.String(), stderrBuf.String()

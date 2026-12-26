@@ -19,7 +19,7 @@ func TestRemove_ReferenceGuardAndStaleProjects(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: testSharedSkillName}); err != nil {
+	if _, err := New(testCtx(t), NewOptions{HomeDir: homeDir, Name: testSharedSkillName}); err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
@@ -57,7 +57,7 @@ func registerStaleProject(t *testing.T, homeDir string) {
 func assertBlockedRemoveWithStale(t *testing.T, homeDir, skillName, _ string) {
 	t.Helper()
 
-	res, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}})
+	res, err := Remove(testCtx(t), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}})
 	if err != nil {
 		t.Fatalf("Remove(referenced): %v", err)
 	}
@@ -75,7 +75,7 @@ func assertBlockedRemoveWithStale(t *testing.T, homeDir, skillName, _ string) {
 func assertForcedRemoveAndRestore(t *testing.T, homeDir, skillName, _ string) {
 	t.Helper()
 
-	forceRes, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}, Force: true})
+	forceRes, err := Remove(testCtx(t), RemoveOptions{HomeDir: homeDir, Skills: []string{skillName}, Force: true})
 	if err != nil {
 		t.Fatalf("Remove(--force): %v", err)
 	}
@@ -93,7 +93,7 @@ func assertForcedRemoveAndRestore(t *testing.T, homeDir, skillName, _ string) {
 		t.Fatalf("expected affected project and profile, got %+v", rm)
 	}
 
-	if _, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skillName}); err != nil {
+	if _, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skillName}); err != nil {
 		t.Fatalf("Restore after remove: %v", err)
 	}
 }
@@ -105,7 +105,7 @@ func TestRemove_EditedGitCreatesRemoveEditedBackup(t *testing.T) {
 	repoURL := "https://github.com/acme/git-skill.git"
 	configureOfflineGitRedirects(t, map[string]string{repoURL: bareDir})
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true}); err != nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true}); err != nil {
 		t.Fatalf("Add(git): %v", err)
 	}
 
@@ -114,7 +114,7 @@ func TestRemove_EditedGitCreatesRemoveEditedBackup(t *testing.T) {
 		t.Fatalf("edit SKILL.md: %v", err)
 	}
 
-	res, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{"git-skill"}})
+	res, err := Remove(testCtx(t), RemoveOptions{HomeDir: homeDir, Skills: []string{"git-skill"}})
 	if err != nil {
 		t.Fatalf("Remove(edited git): %v", err)
 	}
@@ -136,11 +136,11 @@ func TestRemove_LinkedSkillNeverDeletesExternalTarget(t *testing.T) {
 	extDir := filepath.Join(t.TempDir(), "ext-skill")
 	writeTestSkill(t, extDir, "ext-skill", "External linked skill.")
 
-	if _, err := Link(t.Context(), LinkOptions{HomeDir: homeDir, SourcePath: extDir}); err != nil {
+	if _, err := Link(testCtx(t), LinkOptions{HomeDir: homeDir, SourcePath: extDir}); err != nil {
 		t.Fatalf("Link: %v", err)
 	}
 
-	res, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{"ext-skill"}})
+	res, err := Remove(testCtx(t), RemoveOptions{HomeDir: homeDir, Skills: []string{"ext-skill"}})
 	if err != nil {
 		t.Fatalf("Remove(linked): %v", err)
 	}
@@ -162,18 +162,18 @@ func TestRemove_UnknownAndPartialFailure(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "real-skill"}); err != nil {
+	if _, err := New(testCtx(t), NewOptions{HomeDir: homeDir, Name: "real-skill"}); err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
-	_, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{"real-skil"}})
+	_, err := Remove(testCtx(t), RemoveOptions{HomeDir: homeDir, Skills: []string{"real-skil"}})
 
 	unknownErr, ok := errors.AsType[*AllUnknownRemoveError](err)
 	if !ok || len(unknownErr.Unknown) != 1 || !slices.Contains(unknownErr.Unknown[0].Suggestions, "real-skill") {
 		t.Fatalf("Remove(all unknown) err = %v, want *AllUnknownRemoveError suggesting real-skill", err)
 	}
 
-	res, err := Remove(t.Context(), RemoveOptions{
+	res, err := Remove(testCtx(t), RemoveOptions{
 		HomeDir:  homeDir,
 		Skills:   []string{"real-skill", "ghost-skill"},
 		NoBackup: true,
@@ -195,11 +195,11 @@ func TestRemove_DryRunLeavesStoreUntouched(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "keep-me"}); err != nil {
+	if _, err := New(testCtx(t), NewOptions{HomeDir: homeDir, Name: "keep-me"}); err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
-	res, err := Remove(t.Context(), RemoveOptions{
+	res, err := Remove(testCtx(t), RemoveOptions{
 		HomeDir: homeDir,
 		Skills:  []string{"keep-me"},
 		DryRun:  true,
@@ -224,11 +224,11 @@ func TestRemove_ConcurrentGitEditTriggersLockDrift(t *testing.T) {
 	repoURL := "https://github.com/acme/drift-git.git"
 	configureOfflineGitRedirects(t, map[string]string{repoURL: bareDir})
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true}); err != nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true}); err != nil {
 		t.Fatalf("Add(git): %v", err)
 	}
 
-	_, err := Remove(t.Context(), RemoveOptions{
+	_, err := Remove(testCtx(t), RemoveOptions{
 		HomeDir: homeDir,
 		Skills:  []string{"drift-git"},
 		BeforeLockHook: func() error {
@@ -263,7 +263,7 @@ func TestRemove_LockOnlyOmitsStoreRemovalAction(t *testing.T) {
 		t.Fatalf("SaveLockFile: %v", err)
 	}
 
-	res, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{"ghost-lock"}})
+	res, err := Remove(testCtx(t), RemoveOptions{HomeDir: homeDir, Skills: []string{"ghost-lock"}})
 	if err != nil {
 		t.Fatalf("Remove(lock-only): %v", err)
 	}
@@ -279,11 +279,11 @@ func TestRemove_NoBackupAndDanglingLinkedSymlink(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "no-bk"}); err != nil {
+	if _, err := New(testCtx(t), NewOptions{HomeDir: homeDir, Name: "no-bk"}); err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
-	nbRes, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{"no-bk"}, NoBackup: true})
+	nbRes, err := Remove(testCtx(t), RemoveOptions{HomeDir: homeDir, Skills: []string{"no-bk"}, NoBackup: true})
 	if err != nil {
 		t.Fatalf("Remove(--no-backup): %v", err)
 	}
@@ -295,7 +295,7 @@ func TestRemove_NoBackupAndDanglingLinkedSymlink(t *testing.T) {
 	extDir := filepath.Join(t.TempDir(), "dangling-ext")
 	writeTestSkill(t, extDir, "dangling-ext", "Will be deleted.")
 
-	if _, err := Link(t.Context(), LinkOptions{HomeDir: homeDir, SourcePath: extDir}); err != nil {
+	if _, err := Link(testCtx(t), LinkOptions{HomeDir: homeDir, SourcePath: extDir}); err != nil {
 		t.Fatalf("Link: %v", err)
 	}
 
@@ -303,7 +303,7 @@ func TestRemove_NoBackupAndDanglingLinkedSymlink(t *testing.T) {
 		t.Fatalf("remove extDir: %v", err)
 	}
 
-	dlRes, err := Remove(t.Context(), RemoveOptions{HomeDir: homeDir, Skills: []string{"dangling-ext"}})
+	dlRes, err := Remove(testCtx(t), RemoveOptions{HomeDir: homeDir, Skills: []string{"dangling-ext"}})
 	if err != nil || len(dlRes.Removed) != 1 {
 		t.Fatalf("Remove(dangling symlink) = (%+v, %v), want 1 removed", dlRes, err)
 	}
@@ -313,11 +313,11 @@ func TestRemove_BeforeLockProfileReferenceTriggersLockDrift(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "toctou-skill"}); err != nil {
+	if _, err := New(testCtx(t), NewOptions{HomeDir: homeDir, Name: "toctou-skill"}); err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
-	_, err := Remove(t.Context(), RemoveOptions{
+	_, err := Remove(testCtx(t), RemoveOptions{
 		HomeDir: homeDir,
 		Skills:  []string{"toctou-skill"},
 		BeforeLockHook: func() error {

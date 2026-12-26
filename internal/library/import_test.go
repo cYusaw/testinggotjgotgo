@@ -34,7 +34,7 @@ func writeTestSkillDir(t *testing.T, dir, name, body string) {
 func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 
-	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper runs fixed git binary
+	cmd := exec.CommandContext(testCtx(t), "git", args...) //nolint:gosec // test helper runs fixed git binary
 	cmd.Dir = dir
 
 	cmd.Env = append(os.Environ(),
@@ -53,14 +53,14 @@ func runGit(t *testing.T, dir string, args ...string) {
 func initTestProject(t *testing.T, homeDir, projDir string, targets []string) {
 	t.Helper()
 
-	lock, err := storelock.Acquire(t.Context(), homeDir, "test-init")
+	lock, err := storelock.Acquire(testCtx(t), homeDir, "test-init")
 	if err != nil {
 		t.Fatalf("acquire lock: %v", err)
 	}
 
 	defer func() { _ = lock.Unlock() }()
 
-	_, err = project.Init(t.Context(), project.InitOptions{
+	_, err = project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		DirFlag: projDir,
@@ -80,7 +80,7 @@ func TestImportCopyModeAndEnable(t *testing.T) {
 	skillDir := filepath.Join(srcRoot, "code-review")
 	writeTestSkillDir(t, skillDir, "code-review", "Review code carefully.")
 
-	res, err := library.Import(t.Context(), library.ImportOptions{
+	res, err := library.Import(testCtx(t), library.ImportOptions{
 		HomeDir: homeDir,
 		Path:    skillDir,
 		Enable:  true,
@@ -123,7 +123,7 @@ func TestImportLiveHashDeduplication(t *testing.T) {
 	srcA := filepath.Join(t.TempDir(), "alpha")
 	writeTestSkillDir(t, srcA, "alpha", "Original body")
 
-	if _, err := library.Import(t.Context(), library.ImportOptions{
+	if _, err := library.Import(testCtx(t), library.ImportOptions{
 		HomeDir: homeDir,
 		Path:    srcA,
 	}); err != nil {
@@ -140,7 +140,7 @@ func TestImportLiveHashDeduplication(t *testing.T) {
 		srcB := filepath.Join(t.TempDir(), "beta")
 		writeRawSkillMD(t, srcB, editedContent)
 
-		res, err := library.Import(t.Context(), library.ImportOptions{
+		res, err := library.Import(testCtx(t), library.ImportOptions{
 			HomeDir:     homeDir,
 			Path:        srcB,
 			Enable:      true,
@@ -165,7 +165,7 @@ func TestImportLiveHashDeduplication(t *testing.T) {
 		gammaDir := filepath.Join(projDir, schema.DefaultTarget, "gamma")
 		writeRawSkillMD(t, gammaDir, editedContent)
 
-		moveRes, err := syncer.Import(t.Context(), library.ImportOptions{
+		moveRes, err := syncer.Import(testCtx(t), library.ImportOptions{
 			HomeDir:     homeDir,
 			Path:        gammaDir,
 			Move:        true,
@@ -216,7 +216,7 @@ func TestImportMoveGitTrackedGuardAndOmitSourcePath(t *testing.T) {
 	targetPath := filepath.Join(projDir, schema.DefaultTarget)
 
 	// Non-TTY without --yes or --force must fail with GitTrackedConfirmError and zero mutations.
-	_, err := syncer.Import(t.Context(), library.ImportOptions{
+	_, err := syncer.Import(testCtx(t), library.ImportOptions{
 		HomeDir:     homeDir,
 		Path:        targetPath,
 		Move:        true,
@@ -233,7 +233,7 @@ func TestImportMoveGitTrackedGuardAndOmitSourcePath(t *testing.T) {
 	}
 
 	// With --yes: moves into store, omits sourcePath, replaces with managed symlink, links all targets.
-	res, err := syncer.Import(t.Context(), library.ImportOptions{
+	res, err := syncer.Import(testCtx(t), library.ImportOptions{
 		HomeDir:     homeDir,
 		Path:        targetPath,
 		Move:        true,
@@ -251,7 +251,7 @@ func TestImportMoveGitTrackedGuardAndOmitSourcePath(t *testing.T) {
 	assertMovedSkillState(t, homeDir, projDir, "tracked-skill", []string{schema.DefaultTarget, testSecondaryTarget})
 
 	// Re-importing the same target directory skips managed symlinks cleanly as no-op.
-	resAgain, err := syncer.Import(t.Context(), library.ImportOptions{
+	resAgain, err := syncer.Import(testCtx(t), library.ImportOptions{
 		HomeDir:     homeDir,
 		Path:        targetPath,
 		Move:        true,
@@ -295,7 +295,7 @@ func TestImportConflictModesAndLinkedReplaceSafety(t *testing.T) {
 	extDir := filepath.Join(t.TempDir(), "my-skill")
 	writeTestSkillDir(t, extDir, "my-skill", "External linked content v1")
 
-	if _, err := library.Link(t.Context(), library.LinkOptions{
+	if _, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:     homeDir,
 		SourcePath:  extDir,
 		ProjectRoot: projDir,
@@ -304,14 +304,14 @@ func TestImportConflictModesAndLinkedReplaceSafety(t *testing.T) {
 		t.Fatalf("library.Link failed: %v", err)
 	}
 
-	if _, err := project.Enable(t.Context(), project.ActivateOptions{HomeDir: homeDir, ProjectRoot: projDir, Skills: []string{"my-skill"}}); err != nil {
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{HomeDir: homeDir, ProjectRoot: projDir, Skills: []string{"my-skill"}}); err != nil {
 		t.Fatalf("project.Enable failed: %v", err)
 	}
 
 	conflictDirV2 := filepath.Join(t.TempDir(), "my-skill")
 	writeTestSkillDir(t, conflictDirV2, "my-skill", "Different local content v2")
 
-	skipRes, err := library.Import(t.Context(), library.ImportOptions{
+	skipRes, err := library.Import(testCtx(t), library.ImportOptions{
 		HomeDir:    homeDir,
 		Path:       conflictDirV2,
 		OnConflict: library.ConflictSkip,
@@ -320,7 +320,7 @@ func TestImportConflictModesAndLinkedReplaceSafety(t *testing.T) {
 		t.Fatalf("expected SkippedCount=1, got %+v err=%v", skipRes, err)
 	}
 
-	renameRes, err := library.Import(t.Context(), library.ImportOptions{
+	renameRes, err := library.Import(testCtx(t), library.ImportOptions{
 		HomeDir:    homeDir,
 		Path:       conflictDirV2,
 		OnConflict: library.ConflictRename,
@@ -336,7 +336,7 @@ func TestImportConflictModesAndLinkedReplaceSafety(t *testing.T) {
 	conflictDirV3 := filepath.Join(t.TempDir(), "my-skill")
 	writeTestSkillDir(t, conflictDirV3, "my-skill", "Different local content v3")
 
-	replaceRes, err := syncer.Import(t.Context(), library.ImportOptions{
+	replaceRes, err := syncer.Import(testCtx(t), library.ImportOptions{
 		HomeDir:    homeDir,
 		Path:       conflictDirV3,
 		OnConflict: library.ConflictReplace,
@@ -380,7 +380,7 @@ func TestImportMoveOutsideTargetRejected(t *testing.T) {
 	outsideSkill := filepath.Join(projDir, "other-dir", "foo")
 	writeTestSkillDir(t, outsideSkill, "foo", "Outside target")
 
-	_, err := syncer.Import(t.Context(), library.ImportOptions{
+	_, err := syncer.Import(testCtx(t), library.ImportOptions{
 		HomeDir:     homeDir,
 		Path:        outsideSkill,
 		Move:        true,
@@ -398,7 +398,7 @@ func TestImportDryRunZeroMutations(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "dry-skill")
 	writeTestSkillDir(t, src, "dry-skill", "Dry run body")
 
-	res, err := library.Import(t.Context(), library.ImportOptions{
+	res, err := library.Import(testCtx(t), library.ImportOptions{
 		HomeDir: homeDir,
 		Path:    src,
 		DryRun:  true,
@@ -443,7 +443,7 @@ func TestImportInvalidPathReturnsTypedError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := library.Import(t.Context(), library.ImportOptions{
+			_, err := library.Import(testCtx(t), library.ImportOptions{
 				HomeDir: homeDir,
 				Path:    tc.path,
 			})
@@ -461,14 +461,14 @@ func TestImportDuplicateRenameTargetRejected(t *testing.T) {
 	src1 := filepath.Join(t.TempDir(), "dup-skill")
 	writeTestSkillDir(t, src1, "dup-skill", "v1")
 
-	if _, err := library.Import(t.Context(), library.ImportOptions{HomeDir: homeDir, Path: src1}); err != nil {
+	if _, err := library.Import(testCtx(t), library.ImportOptions{HomeDir: homeDir, Path: src1}); err != nil {
 		t.Fatalf("initial import: %v", err)
 	}
 
 	src2 := filepath.Join(t.TempDir(), "dup-skill")
 	writeTestSkillDir(t, src2, "dup-skill", "v2")
 
-	_, err := library.Import(t.Context(), library.ImportOptions{
+	_, err := library.Import(testCtx(t), library.ImportOptions{
 		HomeDir: homeDir,
 		Path:    src2,
 		ResolveConflict: func(_, _ string, _ schema.SkillKind, _ map[string]struct{}) (library.ConflictMode, string, error) {
@@ -491,7 +491,7 @@ func TestImportMoveDryRunMultiTargetLinksAndPreservesDedupKind(t *testing.T) {
 	skillDir := filepath.Join(projDir, schema.DefaultTarget, "multi-dry")
 	writeTestSkillDir(t, skillDir, "multi-dry", "Body")
 
-	res, err := syncer.Import(t.Context(), library.ImportOptions{
+	res, err := syncer.Import(testCtx(t), library.ImportOptions{
 		HomeDir:     homeDir,
 		Path:        skillDir,
 		Move:        true,
@@ -528,7 +528,7 @@ func TestImportMovePreflightUnwritableManifestPreservesStoreAndOriginal(t *testi
 		t.Fatalf("write v99 manifest: %v", err)
 	}
 
-	_, err := syncer.Import(t.Context(), library.ImportOptions{
+	_, err := syncer.Import(testCtx(t), library.ImportOptions{
 		HomeDir:     homeDir,
 		Path:        skillDir,
 		Move:        true,

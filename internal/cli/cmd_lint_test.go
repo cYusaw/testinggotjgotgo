@@ -68,6 +68,7 @@ func runTestCLI(t *testing.T, args []string, stdinText string) (int, string, str
 		stderr:      &stderr,
 		stdinIsTTY:  new(false),
 		stdoutIsTTY: new(false),
+		getenv:      emptyEnv,
 	})
 
 	return code, stdout.String(), stderr.String()

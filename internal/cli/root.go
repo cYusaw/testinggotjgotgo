@@ -12,6 +12,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -20,11 +21,22 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/not-lucky/ars/internal/gitx"
 	"github.com/not-lucky/ars/internal/naming"
 )
 
-// Version is overridden at build time via ldflags.
-var Version = "0.1.0-dev"
+//go:embed version.txt
+var embeddedVersion string
+
+// Version is overridden at build time via ldflags; when unset it defaults to
+// the version stored in internal/cli/version.txt.
+var Version string
+
+func init() {
+	if Version == "" {
+		Version = strings.TrimSpace(embeddedVersion)
+	}
+}
 
 // cmdVersionName is the canonical name of the built-in version command.
 const cmdVersionName = "version"
@@ -40,18 +52,20 @@ type commandSpec struct {
 	run     func(ctx context.Context, env *runEnv, parsed *ParsedFlags) error
 }
 
-// runOptions configures streams and optional TTY overrides for runWithOptions.
-// Nil TTY pointers fall back to os.ModeCharDevice detection on the stream.
+// runOptions configures streams, optional TTY overrides, and environment
+// lookups for runWithOptions. Nil TTY pointers fall back to os.ModeCharDevice
+// detection on the stream; a nil getenv falls back to os.Getenv.
 type runOptions struct {
 	stdin       io.Reader
 	stdout      io.Writer
 	stderr      io.Writer
 	stdinIsTTY  *bool
 	stdoutIsTTY *bool
+	getenv      func(string) string
 }
 
-// runEnv carries resolved I/O streams, TTY state, global flags, and the command
-// registry for a single CLI invocation.
+// runEnv carries resolved I/O streams, TTY state, environment lookup, global
+// flags, and the command registry for a single CLI invocation.
 type runEnv struct {
 	stdin        io.Reader
 	stdinScanner *bufio.Scanner
@@ -59,6 +73,7 @@ type runEnv struct {
 	stderr       io.Writer
 	stdinIsTTY   bool
 	stdoutIsTTY  bool
+	getenv       func(string) string
 	global       GlobalOptions
 	registry     map[string]commandSpec
 }
@@ -101,12 +116,20 @@ func runWithOptions(ctx context.Context, args []string, opts runOptions) int {
 		return code
 	}
 
+	getenv := opts.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	ctx = gitx.WithEnvLookup(ctx, getenv)
+
 	env := &runEnv{
 		stdin:       opts.stdin,
 		stdout:      opts.stdout,
 		stderr:      opts.stderr,
 		stdinIsTTY:  resolveTTY(opts.stdin, opts.stdinIsTTY),
 		stdoutIsTTY: resolveTTY(opts.stdout, opts.stdoutIsTTY),
+		getenv:      getenv,
 		registry:    defaultRegistry(),
 	}
 
@@ -216,7 +239,7 @@ func dispatch(ctx context.Context, env *runEnv, args []string) int {
 		return handleCommandError(ctx, env, err, hasJSONFlag(rest, defs))
 	}
 
-	global, err := ResolveGlobalOptions(parsed)
+	global, err := ResolveGlobalOptions(parsed, env.getenv)
 	if err != nil {
 		return handleCommandError(ctx, env, err, parsed.Bools["json"])
 	}
@@ -259,7 +282,7 @@ func dispatchHiddenCommand(ctx context.Context, env *runEnv, spec commandSpec, r
 		return ExitOK
 	}
 
-	global, err := ResolveGlobalOptions(parsed)
+	global, err := ResolveGlobalOptions(parsed, env.getenv)
 	if err != nil || global.Help || global.Version {
 		return ExitOK
 	}
@@ -299,7 +322,7 @@ func dispatchNoCommand(ctx context.Context, env *runEnv, args []string) int {
 		return handleCommandError(ctx, env, err, hasJSONFlag(args, GlobalFlagDefs()))
 	}
 
-	global, err := ResolveGlobalOptions(parsed)
+	global, err := ResolveGlobalOptions(parsed, env.getenv)
 	if err != nil {
 		return handleCommandError(ctx, env, err, parsed.Bools["json"])
 	}

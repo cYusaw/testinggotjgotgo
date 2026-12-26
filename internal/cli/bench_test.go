@@ -109,7 +109,12 @@ func runFixtureCLI(tb testing.TB, arsHome, projDir string, wantCode int, args ..
 
 	var stdout, stderr bytes.Buffer
 
-	code := Run(tb.Context(), fullArgs, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(tb.Context(), fullArgs, runOptions{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		getenv: emptyEnv,
+	})
 	if code != wantCode {
 		tb.Fatalf("ars %v: exit %d, want %d\nstdout:\n%s\nstderr:\n%s", args, code, wantCode, stdout.String(), stderr.String())
 	}

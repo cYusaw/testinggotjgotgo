@@ -122,6 +122,7 @@ func runCLIForTest(t *testing.T, args []string, stdinText string, isTTY bool) (i
 		stderr:      &stderr,
 		stdinIsTTY:  &tty,
 		stdoutIsTTY: &tty,
+		getenv:      emptyEnv,
 	})
 
 	return code, stdout.String(), stderr.String()

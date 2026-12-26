@@ -86,7 +86,7 @@ func (r updateTestRepo) tag(t *testing.T, name string) {
 func runGitTest(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 
-	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // offline test helper invokes git with test-controlled args
+	cmd := exec.CommandContext(testCtx(t), "git", args...) //nolint:gosec // offline test helper invokes git with test-controlled args
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -167,7 +167,7 @@ func mapRepoFetch(repoByURL map[string]string, calls *atomic.Int32) FetchFunc {
 func mustUpdate(t *testing.T, opts UpdateOptions) UpdateResult {
 	t.Helper()
 
-	res, err := Update(t.Context(), opts)
+	res, err := Update(testCtx(t), opts)
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
@@ -389,7 +389,7 @@ func TestUpdate_MonorepoSingleFetchAndMixedRepoReject(t *testing.T) {
 		t.Fatalf("expected 1 deduplicated git fetch for 3 monorepo skills, got %d", got)
 	}
 
-	_, err := Update(t.Context(), UpdateOptions{
+	_, err := Update(testCtx(t), UpdateOptions{
 		HomeDir: homeDir,
 		Skills:  []string{"skill-a", "other"},
 		Ref:     "v1.1.0",
@@ -406,7 +406,7 @@ func TestUpdate_LocalSourcePathRefreshGuardAndBareSkip(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), "local-skill")
 	writeTestSkill(t, srcDir, "local-skill", "Local v1.")
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
 		t.Fatalf("Add local: %v", err)
 	}
 
@@ -484,7 +484,7 @@ func TestUpdate_BatchExecChangeGate(t *testing.T) {
 	}, nil)
 
 	// 1. Non-TTY without --yes/--force: *ExecChangeApprovalError with zero store mutations.
-	_, err := Update(t.Context(), UpdateOptions{HomeDir: homeDir, FetchFunc: fetchFn})
+	_, err := Update(testCtx(t), UpdateOptions{HomeDir: homeDir, FetchFunc: fetchFn})
 	if execErr, ok := errors.AsType[*ExecChangeApprovalError](err); !ok || len(execErr.Items) != 1 || execErr.Items[0].Skill != "exec-skill" {
 		t.Fatalf("non-TTY exec gate err = %v, want *ExecChangeApprovalError for exec-skill", err)
 	}
@@ -574,7 +574,7 @@ func TestUpdate_ValidationErrors(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), localSkill)
 	writeTestSkill(t, srcDir, localSkill, "Local skill.")
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
 		t.Fatalf("Add local: %v", err)
 	}
 
@@ -612,14 +612,14 @@ func TestUpdate_ValidationErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := Update(t.Context(), tc.opts)
+			_, err := Update(testCtx(t), tc.opts)
 			if _, ok := errors.AsType[*UpdateUsageError](err); !ok {
 				t.Fatalf("Update(%s) err = %v, want *UpdateUsageError", tc.name, err)
 			}
 		})
 	}
 
-	_, err := Update(t.Context(), UpdateOptions{HomeDir: homeDir, Skills: []string{"locc"}})
+	_, err := Update(testCtx(t), UpdateOptions{HomeDir: homeDir, Skills: []string{"locc"}})
 	if notFound, ok := errors.AsType[*SkillNotFoundError](err); !ok {
 		t.Fatalf("unknown skill err = %v, want *SkillNotFoundError", err)
 	} else if len(notFound.Suggestions) == 0 || notFound.Suggestions[0] != localSkill {
@@ -634,7 +634,7 @@ func TestUpdate_LocalSourcePathEdgeCases(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), "local-edge")
 	writeTestSkill(t, srcDir, "local-edge", "v1.")
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
@@ -693,7 +693,7 @@ func TestUpdate_ContainmentRejectsEscapingSymlink(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), "escape-skill")
 	writeTestSkill(t, srcDir, "escape-skill", "v1.")
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
@@ -717,7 +717,7 @@ func TestUpdate_DiffOnLocallyEditedAndZeroWrites(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), "diff-edited")
 	writeTestSkill(t, srcDir, "diff-edited", "v1.")
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
@@ -827,7 +827,7 @@ func TestUpdate_LocalRelativeSourcePathAndEmptyHash(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), "rel-skill")
 	writeTestSkill(t, srcDir, "rel-skill", "v1.")
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
@@ -861,7 +861,7 @@ func TestUpdate_DiffOnMatchingLocalEditAndMixedURLDedupe(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), "same-edit")
 	writeTestSkill(t, srcDir, "same-edit", "v1.")
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcDir}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
 
@@ -960,7 +960,7 @@ func TestUpdate_MidBatchSwapErrorPreservesOtherSkills(t *testing.T) {
 		"c/" + skillMDFilename: "---\nname: sc\ndescription: C v2.\n---\n",
 	}, nil)
 
-	res, err := Update(t.Context(), UpdateOptions{
+	res, err := Update(testCtx(t), UpdateOptions{
 		HomeDir: homeDir,
 		Skills:  []string{"sa", "sb", "sc"},
 		BeforeLockHook: func() error {

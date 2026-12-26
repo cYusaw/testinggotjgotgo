@@ -142,7 +142,8 @@ func IsValidIgnoreMode(mode string) bool {
 }
 
 // EnvOverrides returns a non-nil map of active tracked environment variables.
-// Only variables with non-empty values are included.
+// Only variables with non-empty values are included. A nil getenv disables
+// environment lookups and returns an empty map.
 func EnvOverrides(getenv func(string) string) map[string]string {
 	overrides := map[string]string{}
 	if getenv == nil {
@@ -159,7 +160,8 @@ func EnvOverrides(getenv func(string) string) map[string]string {
 }
 
 // ResolveConfigValue computes the effective value and origin for key using
-// env overrides, cfg overrides, and built-in defaults.
+// env overrides, cfg overrides, and built-in defaults. A nil getenv disables
+// environment lookups.
 func ResolveConfigValue(cfg *Config, key string, getenv func(string) string) (ResolvedConfigValue, error) {
 	if err := checkConfigKey(key); err != nil {
 		return ResolvedConfigValue{}, err
@@ -173,7 +175,7 @@ func ResolveConfigValue(cfg *Config, key string, getenv func(string) string) (Re
 }
 
 // ResolveAllConfigValues returns all 8 effective global config entries in
-// canonical sorted key order.
+// canonical sorted key order. A nil getenv disables environment lookups.
 func ResolveAllConfigValues(cfg *Config, getenv func(string) string) []ResolvedConfigValue {
 	if cfg == nil {
 		cfg = NewConfig()
@@ -246,7 +248,8 @@ func resolveIgnoreMode(cfg *Config) ResolvedConfigValue {
 // ARS_EDITOR > non-empty cfg.Editor > VISUAL > EDITOR > DefaultEditor ("").
 // All candidate values are whitespace-trimmed; an explicit empty or
 // whitespace-only cfg.Editor falls through to VISUAL/EDITOR so clearing the
-// override restores standard shell editor detection.
+// override restores standard shell editor detection. A nil getenv disables
+// environment lookups.
 func ResolveEditor(cfg *Config, getenv func(string) string) ResolvedConfigValue {
 	if getenv != nil {
 		if v := strings.TrimSpace(getenv("ARS_EDITOR")); v != "" {

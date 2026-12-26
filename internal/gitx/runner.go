@@ -36,11 +36,39 @@ const (
 	gitWaitDelay    = 2 * time.Second
 )
 
+type envLookupKey struct{}
+
+// WithEnvLookup returns a derived context that supplies getenv to Git
+// subprocess configuration lookups (such as ARS_GIT_TIMEOUT). A nil getenv
+// falls back to os.Getenv.
+func WithEnvLookup(ctx context.Context, getenv func(string) string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	return context.WithValue(ctx, envLookupKey{}, getenv)
+}
+
+func envLookupFromContext(ctx context.Context) func(string) string {
+	if ctx != nil {
+		if fn, ok := ctx.Value(envLookupKey{}).(func(string) string); ok && fn != nil {
+			return fn
+		}
+	}
+
+	return os.Getenv
+}
+
 // GitTimeout returns the effective Git subprocess timeout from ARS_GIT_TIMEOUT
-// or DefaultGitTimeout when unset. Returns ErrInvalidTimeout if the configured
-// value is malformed or non-positive.
-func GitTimeout() (time.Duration, error) {
-	raw := strings.TrimSpace(os.Getenv(EnvGitTimeout))
+// or DefaultGitTimeout when unset. A nil getenv falls back to os.Getenv.
+// Returns ErrInvalidTimeout if the configured value is malformed or
+// non-positive.
+func GitTimeout(getenv func(string) string) (time.Duration, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	raw := strings.TrimSpace(getenv(EnvGitTimeout))
 	if raw == "" {
 		return DefaultGitTimeout, nil
 	}
@@ -597,7 +625,7 @@ func isRelPathTracked(normRel string, trackedFiles []string) bool {
 // sanitized repository environment, non-interactive prompting disabled, and an
 // explicit timeout.
 func runGit(ctx context.Context, dir string, args ...string) (string, string, error) {
-	timeout, err := GitTimeout()
+	timeout, err := GitTimeout(envLookupFromContext(ctx))
 	if err != nil {
 		return "", "", err
 	}

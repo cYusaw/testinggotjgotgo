@@ -51,6 +51,7 @@ func TestCLIImportMoveGitTrackedAndConflicts(t *testing.T) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(false),
 		stdoutIsTTY: new(false),
+		getenv:      emptyEnv,
 	})
 	if code != ExitOK {
 		t.Fatalf("init failed: code=%d stderr=%s", code, stderr.String())
@@ -74,6 +75,7 @@ func TestCLIImportMoveGitTrackedAndConflicts(t *testing.T) {
 			stderr:      &stderr,
 			stdinIsTTY:  new(false),
 			stdoutIsTTY: new(false),
+			getenv:      emptyEnv,
 		},
 	)
 	if code != ExitUsage {
@@ -93,6 +95,7 @@ func TestCLIImportMoveGitTrackedAndConflicts(t *testing.T) {
 			stderr:      &stderr,
 			stdinIsTTY:  new(false),
 			stdoutIsTTY: new(false),
+			getenv:      emptyEnv,
 		},
 	)
 	if code != ExitOK {
@@ -124,6 +127,7 @@ func TestCLIImportMoveGitTrackedAndConflicts(t *testing.T) {
 			stderr:      &stderr,
 			stdinIsTTY:  new(false),
 			stdoutIsTTY: new(false),
+			getenv:      emptyEnv,
 		},
 	)
 	if code != ExitFindings {
@@ -153,6 +157,7 @@ func TestCLIInitAdoptAndTTYOffer(t *testing.T) {
 				stderr:      &stderr,
 				stdinIsTTY:  new(true),
 				stdoutIsTTY: new(false),
+				getenv:      emptyEnv,
 			},
 		)
 		if code != ExitOK {
@@ -191,6 +196,7 @@ func TestCLIInitAdoptAndTTYOffer(t *testing.T) {
 				stderr:      &stderr,
 				stdinIsTTY:  new(false),
 				stdoutIsTTY: new(false),
+				getenv:      emptyEnv,
 			},
 		)
 		if code != ExitFindings {
@@ -212,6 +218,7 @@ func TestCLIInitAdoptAndTTYOffer(t *testing.T) {
 				stderr:      &stderr,
 				stdinIsTTY:  new(false),
 				stdoutIsTTY: new(false),
+				getenv:      emptyEnv,
 			},
 		)
 		if code != ExitUsage {
@@ -237,6 +244,7 @@ func TestCLISyncAllProjectsJSONEmptyAndFlagConflicts(t *testing.T) {
 				stderr:      &stderr,
 				stdinIsTTY:  new(false),
 				stdoutIsTTY: new(false),
+				getenv:      emptyEnv,
 			},
 		)
 		if code != ExitUsage {
@@ -258,6 +266,7 @@ func TestCLISyncAllProjectsJSONEmptyAndFlagConflicts(t *testing.T) {
 				stderr:      &stderr,
 				stdinIsTTY:  new(false),
 				stdoutIsTTY: new(false),
+				getenv:      emptyEnv,
 			},
 		)
 		if code != ExitOK {
@@ -314,6 +323,7 @@ func TestCLISyncAllProjectsPruneJSON(t *testing.T) {
 			stderr:      &stderr,
 			stdinIsTTY:  new(false),
 			stdoutIsTTY: new(false),
+			getenv:      emptyEnv,
 		},
 	)
 	if code != ExitOK {
@@ -368,6 +378,7 @@ func TestCLIImportUsageExitCodes(t *testing.T) {
 				stderr:      &stderr,
 				stdinIsTTY:  new(false),
 				stdoutIsTTY: new(false),
+				getenv:      emptyEnv,
 			})
 			if code != ExitUsage {
 				t.Fatalf("expected exit 2 for %s, got %d (stderr=%s)", tc.name, code, stderr.String())
@@ -390,6 +401,7 @@ func TestCLISyncEmptyRegistryJSONIncludesProjectsKey(t *testing.T) {
 			stderr:      &stderr,
 			stdinIsTTY:  new(false),
 			stdoutIsTTY: new(false),
+			getenv:      emptyEnv,
 		},
 	)
 	if code != ExitOK {
@@ -420,6 +432,7 @@ func TestCLIImportOutsideProjectJSONIncludesHintWarning(t *testing.T) {
 			stderr:      &stderr,
 			stdinIsTTY:  new(false),
 			stdoutIsTTY: new(false),
+			getenv:      emptyEnv,
 		},
 	)
 	if code != ExitOK {

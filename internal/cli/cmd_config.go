@@ -131,7 +131,9 @@ func runConfig(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 
 	switch sub {
 	case configSubList:
-		return runConfigList(env, homeDir, args, parsed.Strings["home"] != "")
+		_, hasHomeFlag := parsed.Strings["home"]
+
+		return runConfigList(env, homeDir, args, hasHomeFlag)
 	case configSubGet:
 		return runConfigGet(env, homeDir, args)
 	case configSubSet:
@@ -168,9 +170,9 @@ func runConfigList(env *runEnv, homeDir string, args []string, homeFlagSet bool)
 		return err
 	}
 
-	resolved := schema.ResolveAllConfigValues(cfg, os.Getenv)
+	resolved := schema.ResolveAllConfigValues(cfg, env.getenv)
 
-	envOverrides := schema.EnvOverrides(os.Getenv)
+	envOverrides := schema.EnvOverrides(env.getenv)
 	// An explicit --home flag overrides ARS_HOME, so omit ARS_HOME from the
 	// reported active environment overrides.
 	if homeFlagSet {
@@ -255,7 +257,7 @@ func runConfigGet(env *runEnv, homeDir string, args []string) error {
 		return err
 	}
 
-	resolved, err := schema.ResolveConfigValue(cfg, key, os.Getenv)
+	resolved, err := schema.ResolveConfigValue(cfg, key, env.getenv)
 	if err != nil {
 		return mapSchemaConfigError(key, err)
 	}

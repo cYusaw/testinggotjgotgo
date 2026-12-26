@@ -63,7 +63,7 @@ func TestProfileListAndShow(t *testing.T) {
 		t.Fatalf("SaveConfig: %v", err)
 	}
 
-	if _, err := Init(t.Context(), InitOptions{
+	if _, err := Init(testCtx(t), InitOptions{
 		HomeDir:  homeDir,
 		WorkDir:  projDir,
 		Profiles: []string{testProfileCore},
@@ -318,7 +318,7 @@ func TestProfileDeleteStaleDirAndForceOverride(t *testing.T) {
 		Skills:  []string{testSkillAlpha},
 	})
 
-	if _, err := Init(t.Context(), InitOptions{
+	if _, err := Init(testCtx(t), InitOptions{
 		HomeDir:  homeDir,
 		WorkDir:  proj2,
 		Profiles: []string{testProfileCore},

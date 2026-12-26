@@ -26,7 +26,7 @@ func TestRefreshGitHygiene_NormalRepoAndModeSwitching(t *testing.T) {
 	excludePath := filepath.Join(repoDir, ".git", "info", "exclude")
 	wantBlock := "# >>> ars managed (root: .) >>>\n/.agents/skills/alpha\n/.agents/skills/beta\n# <<< ars managed (root: .) <<<\n"
 
-	res, err := RefreshGitHygiene(t.Context(), repoDir, targets, skills, schema.IgnoreModeExclude, false)
+	res, err := RefreshGitHygiene(testCtx(t), repoDir, targets, skills, schema.IgnoreModeExclude, false)
 	if err != nil {
 		t.Fatalf("RefreshGitHygiene exclude: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestRefreshGitHygiene_NormalRepoAndModeSwitching(t *testing.T) {
 	m := schema.NewManifest()
 	m.Targets = targets
 
-	if stale, reason, staleErr := IsGitHygieneStale(t.Context(), repoDir, m, skills, schema.IgnoreModeExclude); staleErr != nil || stale {
+	if stale, reason, staleErr := IsGitHygieneStale(testCtx(t), repoDir, m, skills, schema.IgnoreModeExclude); staleErr != nil || stale {
 		t.Fatalf("IsGitHygieneStale = (%v, %q, %v), want (false, \"\", nil)", stale, reason, staleErr)
 	}
 
@@ -57,7 +57,7 @@ func assertHygieneModeSwitches(
 ) {
 	t.Helper()
 
-	if _, err := RefreshGitHygiene(t.Context(), repoDir, targets, skills, schema.IgnoreModeGitignore, false); err != nil {
+	if _, err := RefreshGitHygiene(testCtx(t), repoDir, targets, skills, schema.IgnoreModeGitignore, false); err != nil {
 		t.Fatalf("RefreshGitHygiene gitignore: %v", err)
 	}
 
@@ -69,7 +69,7 @@ func assertHygieneModeSwitches(
 		t.Fatalf(".gitignore missing user content or managed block:\n%s", got)
 	}
 
-	if _, err := RefreshGitHygiene(t.Context(), repoDir, targets, skills, schema.IgnoreModeNone, false); err != nil {
+	if _, err := RefreshGitHygiene(testCtx(t), repoDir, targets, skills, schema.IgnoreModeNone, false); err != nil {
 		t.Fatalf("RefreshGitHygiene none: %v", err)
 	}
 
@@ -92,11 +92,11 @@ func TestRefreshGitHygiene_NestedMonorepoAndLinkedWorktree(t *testing.T) {
 
 	targets := []string{testTargetAgents}
 
-	if _, err := RefreshGitHygiene(t.Context(), pkgA, targets, []string{testSkillPRReview}, schema.IgnoreModeExclude, false); err != nil {
+	if _, err := RefreshGitHygiene(testCtx(t), pkgA, targets, []string{testSkillPRReview}, schema.IgnoreModeExclude, false); err != nil {
 		t.Fatalf("RefreshGitHygiene pkgA: %v", err)
 	}
 
-	if _, err := RefreshGitHygiene(t.Context(), pkgB, targets, []string{"ui-kit"}, schema.IgnoreModeExclude, false); err != nil {
+	if _, err := RefreshGitHygiene(testCtx(t), pkgB, targets, []string{"ui-kit"}, schema.IgnoreModeExclude, false); err != nil {
 		t.Fatalf("RefreshGitHygiene pkgB: %v", err)
 	}
 
@@ -112,7 +112,7 @@ func TestRefreshGitHygiene_NestedMonorepoAndLinkedWorktree(t *testing.T) {
 	wtDir := filepath.Join(t.TempDir(), "wt")
 	runGitForTest(t, repoDir, "worktree", "add", "-b", "wt-branch", wtDir)
 
-	wtRes, err := RefreshGitHygiene(t.Context(), wtDir, targets, []string{testSkillPRReview}, schema.IgnoreModeExclude, false)
+	wtRes, err := RefreshGitHygiene(testCtx(t), wtDir, targets, []string{testSkillPRReview}, schema.IgnoreModeExclude, false)
 	if err != nil {
 		t.Fatalf("RefreshGitHygiene worktree: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestRefreshGitHygiene_NonGitDir(t *testing.T) {
 
 	dir := t.TempDir()
 
-	res, err := RefreshGitHygiene(t.Context(), dir, []string{testTargetAgents}, []string{testSkillAlpha}, schema.IgnoreModeExclude, false)
+	res, err := RefreshGitHygiene(testCtx(t), dir, []string{testTargetAgents}, []string{testSkillAlpha}, schema.IgnoreModeExclude, false)
 	if err != nil {
 		t.Fatalf("RefreshGitHygiene non-git exclude: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestRefreshGitHygiene_NonGitDir(t *testing.T) {
 		t.Fatalf("expected silent no-op outside git repo, got %+v", res)
 	}
 
-	resGI, err := RefreshGitHygiene(t.Context(), dir, []string{testTargetAgents}, []string{testSkillAlpha}, schema.IgnoreModeGitignore, false)
+	resGI, err := RefreshGitHygiene(testCtx(t), dir, []string{testTargetAgents}, []string{testSkillAlpha}, schema.IgnoreModeGitignore, false)
 	if err != nil {
 		t.Fatalf("RefreshGitHygiene non-git gitignore: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestRefreshGitHygiene_RefusesSymlinkedGitignore(t *testing.T) {
 	mustSymlink(t, secretPath, giPath)
 
 	_, err := RefreshGitHygiene(
-		t.Context(),
+		testCtx(t),
 		projDir,
 		[]string{testTargetAgents},
 		[]string{testSkillAlpha},
@@ -189,7 +189,7 @@ func TestRefreshGitHygiene_PreservesCRLFOutsideBlock(t *testing.T) {
 	skills := []string{testSkillAlpha}
 
 	if _, err := RefreshGitHygiene(
-		t.Context(),
+		testCtx(t),
 		projDir,
 		targets,
 		skills,
@@ -207,7 +207,7 @@ func TestRefreshGitHygiene_PreservesCRLFOutsideBlock(t *testing.T) {
 	m := schema.NewManifest()
 	m.Targets = targets
 
-	stale, reason, err := IsGitHygieneStale(t.Context(), projDir, m, skills, schema.IgnoreModeGitignore)
+	stale, reason, err := IsGitHygieneStale(testCtx(t), projDir, m, skills, schema.IgnoreModeGitignore)
 	if err != nil || stale {
 		t.Fatalf("IsGitHygieneStale on CRLF file = (%v, %q, %v), want (false, \"\", nil)", stale, reason, err)
 	}
@@ -225,7 +225,7 @@ func TestHygiene_UnclosedAndDuplicateBlocks(t *testing.T) {
 		mustWriteFile(t, giPath, original)
 
 		_, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			[]string{testTargetAgents},
 			[]string{testSkillAlpha},
@@ -254,7 +254,7 @@ func TestHygiene_UnclosedAndDuplicateBlocks(t *testing.T) {
 		mustWriteFile(t, giPath, dup)
 
 		if _, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			[]string{testTargetAgents},
 			[]string{testSkillAlpha},
@@ -276,7 +276,7 @@ func TestHygiene_UnclosedAndDuplicateBlocks(t *testing.T) {
 		}
 
 		if _, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			[]string{testTargetAgents},
 			[]string{testSkillAlpha},
@@ -306,7 +306,7 @@ func TestHygiene_EscapesMetacharactersAndStaleAndErrors(t *testing.T) {
 		mustMkdirAll(t, appDir)
 
 		if _, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			appDir,
 			[]string{testTargetAgents},
 			[]string{testSkillAlpha},
@@ -334,7 +334,7 @@ func TestHygiene_EscapesMetacharactersAndStaleAndErrors(t *testing.T) {
 		m.Targets = []string{testTargetAgents}
 
 		stale, reason, err := IsGitHygieneStale(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			m,
 			[]string{testSkillAlpha},
@@ -346,7 +346,7 @@ func TestHygiene_EscapesMetacharactersAndStaleAndErrors(t *testing.T) {
 
 		// DryRun should report action without creating .gitignore.
 		dryRes, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			m.Targets,
 			[]string{testSkillAlpha},
@@ -363,7 +363,7 @@ func TestHygiene_EscapesMetacharactersAndStaleAndErrors(t *testing.T) {
 
 		// Write gitignore, then check staleness under mode=none (inactive leftover).
 		if _, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			m.Targets,
 			[]string{testSkillAlpha},
@@ -374,7 +374,7 @@ func TestHygiene_EscapesMetacharactersAndStaleAndErrors(t *testing.T) {
 		}
 
 		stale, reason, err = IsGitHygieneStale(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			m,
 			[]string{testSkillAlpha},
@@ -394,7 +394,7 @@ func TestHygiene_UnsupportedModeAndDirectoryGitignore(t *testing.T) {
 
 		projDir := t.TempDir()
 		if _, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			[]string{testTargetAgents},
 			[]string{testSkillAlpha},
@@ -407,7 +407,7 @@ func TestHygiene_UnsupportedModeAndDirectoryGitignore(t *testing.T) {
 		mustMkdirAll(t, filepath.Join(projDir, gitignoreFilename))
 
 		if _, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			[]string{testTargetAgents},
 			[]string{testSkillAlpha},
@@ -430,7 +430,7 @@ func TestHygiene_NoTrailingNewlineAndNestedStartMarker(t *testing.T) {
 		mustWriteFile(t, giPath, "dist/")
 
 		if _, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			[]string{testTargetAgents},
 			[]string{testSkillAlpha},
@@ -455,7 +455,7 @@ func TestHygiene_NoTrailingNewlineAndNestedStartMarker(t *testing.T) {
 		mustWriteFile(t, giPath, nested)
 
 		if _, err := RefreshGitHygiene(
-			t.Context(),
+			testCtx(t),
 			projDir,
 			[]string{testTargetAgents},
 			[]string{testSkillAlpha},

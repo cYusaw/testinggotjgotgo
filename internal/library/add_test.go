@@ -28,7 +28,7 @@ func TestAdd_LocalSingleAndNormalization(t *testing.T) {
 
 	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 
-	res, err := Add(t.Context(), AddOptions{
+	res, err := Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir,
 		RawSource: skillDir,
 		Now:       func() time.Time { return now },
@@ -44,7 +44,7 @@ func TestAdd_LocalSingleAndNormalization(t *testing.T) {
 	assertLocalLockEntry(t, homeDir, skillDir, "pr-review", "PR_Review")
 
 	// Re-adding identical local source is an idempotent no-op.
-	res2, err := Add(t.Context(), AddOptions{
+	res2, err := Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir,
 		RawSource: skillDir,
 		Now:       func() time.Time { return now },
@@ -96,25 +96,25 @@ func TestAdd_MultiSkillDiscoveryAndSelectors(t *testing.T) {
 	writeTestSkill(t, filepath.Join(srcRoot, "node_modules", "ignored-nm"), "ignored-nm", "Ignored.")
 	writeTestSkill(t, filepath.Join(srcRoot, ".venv", "ignored-venv"), "ignored-venv", "Ignored.")
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcRoot}); err == nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcRoot}); err == nil {
 		t.Fatalf("expected SelectorRequiredError")
 	} else if _, ok := errors.AsType[*SelectorRequiredError](err); !ok {
 		t.Fatalf("Add(multi without selector) err = %v, want *SelectorRequiredError", err)
 	}
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcRoot, Skills: []string{"alpha"}, All: true}); err == nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcRoot, Skills: []string{"alpha"}, All: true}); err == nil {
 		t.Fatalf("expected SelectorFlagConflictError")
 	} else if _, ok := errors.AsType[*SelectorFlagConflictError](err); !ok {
 		t.Fatalf("Add(--skill + --all) err = %v, want *SelectorFlagConflictError", err)
 	}
 
-	if _, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcRoot, All: true, NameOverride: "only-one"}); err == nil {
+	if _, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcRoot, All: true, NameOverride: "only-one"}); err == nil {
 		t.Fatalf("expected NameOverrideMultipleError")
 	} else if _, ok := errors.AsType[*NameOverrideMultipleError](err); !ok {
 		t.Fatalf("Add(--all --name) err = %v, want *NameOverrideMultipleError", err)
 	}
 
-	res, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcRoot, Skills: []string{"custom-beta"}})
+	res, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcRoot, Skills: []string{"custom-beta"}})
 	if err != nil {
 		t.Fatalf("Add(--skill custom-beta): %v", err)
 	}
@@ -125,7 +125,7 @@ func TestAdd_MultiSkillDiscoveryAndSelectors(t *testing.T) {
 
 	singleDir := filepath.Join(srcRoot, "alpha")
 
-	_, err = Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: singleDir, Skills: []string{"nonexistent"}})
+	_, err = Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: singleDir, Skills: []string{"nonexistent"}})
 	if _, ok := errors.AsType[*SkillSelectorError](err); !ok {
 		t.Fatalf("Add(single with wrong --skill) err = %v, want *SkillSelectorError", err)
 	}
@@ -139,12 +139,12 @@ func TestAdd_DuplicateNormalizedNamesAndAmbiguousSelector(t *testing.T) {
 	writeTestSkill(t, filepath.Join(srcRoot, "a", "My_Skill"), "my-skill", "First.")
 	writeTestSkill(t, filepath.Join(srcRoot, "b", "my-skill"), "my-skill", "Second.")
 
-	_, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcRoot, All: true})
+	_, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcRoot, All: true})
 	if _, ok := errors.AsType[*DuplicateStoreNameError](err); !ok {
 		t.Fatalf("Add(duplicate normalized) err = %v, want *DuplicateStoreNameError", err)
 	}
 
-	_, err = Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcRoot, Skills: []string{"my-skill"}})
+	_, err = Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcRoot, Skills: []string{"my-skill"}})
 
 	selErr, ok := errors.AsType[*SkillSelectorError](err)
 	if !ok || len(selErr.Matches) != 2 {
@@ -161,7 +161,7 @@ func TestAdd_GitRepo_ReviewAndDryRun(t *testing.T) {
 	// 1. Dry-run on remote skips review and leaves ~/.ars completely untouched.
 	dryHome := filepath.Join(t.TempDir(), "fresh-home")
 
-	dryRes, err := Add(t.Context(), AddOptions{HomeDir: dryHome, RawSource: repoURL, DryRun: true})
+	dryRes, err := Add(testCtx(t), AddOptions{HomeDir: dryHome, RawSource: repoURL, DryRun: true})
 	if err != nil {
 		t.Fatalf("Add(remote --dry-run): %v", err)
 	}
@@ -177,7 +177,7 @@ func TestAdd_GitRepo_ReviewAndDryRun(t *testing.T) {
 	homeDir := t.TempDir()
 
 	// 2. Non-TTY without --yes -> RemoteReviewRequiredError.
-	_, err = Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL})
+	_, err = Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: repoURL})
 	if _, ok := errors.AsType[*RemoteReviewRequiredError](err); !ok {
 		t.Fatalf("Add(remote non-TTY no --yes) err = %v, want *RemoteReviewRequiredError", err)
 	}
@@ -187,7 +187,7 @@ func TestAdd_GitRepo_ReviewAndDryRun(t *testing.T) {
 
 	declineErr := errors.New("user declined")
 
-	_, err = Add(t.Context(), AddOptions{
+	_, err = Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir,
 		RawSource: repoURL,
 		ReviewRemote: func(r RemoteReviewSummary) error {
@@ -218,7 +218,7 @@ func TestAdd_GitRepo_CollisionsPinAndForceBackup(t *testing.T) {
 		otherURL: otherBareDir,
 	})
 
-	res, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true})
+	res, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true})
 	if err != nil {
 		t.Fatalf("Add(remote --yes): %v", err)
 	}
@@ -228,7 +228,7 @@ func TestAdd_GitRepo_CollisionsPinAndForceBackup(t *testing.T) {
 	}
 
 	// Same source + same content + explicit --ref updates pin in lock.json.
-	pinRes, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Ref: "main", Yes: true})
+	pinRes, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: repoURL, Ref: "main", Yes: true})
 	if err != nil {
 		t.Fatalf("Add(remote pin update): %v", err)
 	}
@@ -238,7 +238,7 @@ func TestAdd_GitRepo_CollisionsPinAndForceBackup(t *testing.T) {
 	}
 
 	// Different source collision is refused EVEN WITH --force.
-	_, err = Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: otherURL, Force: true, Yes: true})
+	_, err = Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: otherURL, Force: true, Yes: true})
 
 	colErr, ok := errors.AsType[*AddCollisionError](err)
 	if !ok || colErr.SameSource {
@@ -249,7 +249,7 @@ func TestAdd_GitRepo_CollisionsPinAndForceBackup(t *testing.T) {
 	_ = initTestProjectWithSkill(t, homeDir, "cool-skill")
 	pushCommitToBareRepo(t, bareDir, "v2 updated body")
 
-	_, err = Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true})
+	_, err = Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: repoURL, Yes: true})
 
 	sameColErr, ok := errors.AsType[*AddCollisionError](err)
 	if !ok || !sameColErr.SameSource {
@@ -262,7 +262,7 @@ func TestAdd_GitRepo_CollisionsPinAndForceBackup(t *testing.T) {
 func assertForceOverwriteBackup(t *testing.T, homeDir, repoURL, skillName string) {
 	t.Helper()
 
-	forceRes, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: repoURL, Force: true, Yes: true})
+	forceRes, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: repoURL, Force: true, Yes: true})
 	if err != nil {
 		t.Fatalf("Add(same source changed --force): %v", err)
 	}
@@ -289,7 +289,7 @@ func TestAdd_WebURLDefaultBranchAndSkillsShSelector(t *testing.T) {
 	homeDir := t.TempDir()
 
 	// Web URL on default branch "main" leaves pinned=false.
-	resMain, err := Add(t.Context(), AddOptions{
+	resMain, err := Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir,
 		RawSource: "https://github.com/acme/skills/tree/main/skills/pr-review",
 		Yes:       true,
@@ -303,7 +303,7 @@ func TestAdd_WebURLDefaultBranchAndSkillsShSelector(t *testing.T) {
 	}
 
 	// Web URL on non-default branch "release" sets pinned=true.
-	resRel, err := Add(t.Context(), AddOptions{
+	resRel, err := Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir,
 		RawSource: "https://github.com/acme/skills/tree/release/skills/go-lint",
 		Yes:       true,
@@ -319,7 +319,7 @@ func TestAdd_WebURLDefaultBranchAndSkillsShSelector(t *testing.T) {
 	// 3-segment skills.sh URL installs matching skill with zero HTTP calls to skills.sh.
 	homeDir2 := t.TempDir()
 
-	resSh, err := Add(t.Context(), AddOptions{
+	resSh, err := Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir2,
 		RawSource: "https://skills.sh/acme/skills/pr-review",
 		Yes:       true,
@@ -350,7 +350,7 @@ func TestAdd_EscapingSymlinkRejected(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	_, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: skillDir})
+	_, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: skillDir})
 	if !errors.Is(err, fsx.ErrPathEscape) {
 		t.Fatalf("Add(escaping symlink) err = %v, want fsx.ErrPathEscape", err)
 	}
@@ -367,7 +367,7 @@ func TestAdd_EnableInsideAndOutsideProject(t *testing.T) {
 	skillDir := filepath.Join(t.TempDir(), "helper-skill")
 	writeTestSkill(t, skillDir, "helper-skill", "Helper skill.")
 
-	resOut, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: skillDir, Enable: true})
+	resOut, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: skillDir, Enable: true})
 	if err != nil {
 		t.Fatalf("Add(--enable outside project): %v", err)
 	}
@@ -378,7 +378,7 @@ func TestAdd_EnableInsideAndOutsideProject(t *testing.T) {
 
 	projRoot := initEmptyTestProject(t, homeDir)
 
-	resIn, err := Add(t.Context(), AddOptions{
+	resIn, err := Add(testCtx(t), AddOptions{
 		HomeDir:     homeDir,
 		RawSource:   skillDir,
 		ProjectRoot: projRoot,
@@ -392,7 +392,7 @@ func TestAdd_EnableInsideAndOutsideProject(t *testing.T) {
 		t.Fatalf("library.Add must not enable directly, got %+v", resIn)
 	}
 
-	resHint, err := Add(t.Context(), AddOptions{
+	resHint, err := Add(testCtx(t), AddOptions{
 		HomeDir:     homeDir,
 		RawSource:   skillDir,
 		ProjectRoot: projRoot,
@@ -412,7 +412,7 @@ func TestAdd_SkillsShSelectorConflict(t *testing.T) {
 
 	homeDir := t.TempDir()
 
-	_, err := Add(t.Context(), AddOptions{
+	_, err := Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir,
 		RawSource: "https://skills.sh/acme/skills/pr-review",
 		All:       true,
@@ -421,7 +421,7 @@ func TestAdd_SkillsShSelectorConflict(t *testing.T) {
 		t.Fatalf("Add(3-seg skills.sh + --all) err = %v, want ErrInvalidSource", err)
 	}
 
-	_, err = Add(t.Context(), AddOptions{
+	_, err = Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir,
 		RawSource: "https://skills.sh/acme/skills/pr-review",
 		Skills:    []string{"other"},
@@ -574,7 +574,7 @@ func initEmptyTestProject(t *testing.T, homeDir string) string {
 
 	projDir := t.TempDir()
 
-	_, err := project.Init(t.Context(), project.InitOptions{
+	_, err := project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 	})
@@ -595,14 +595,14 @@ func initTestProjectWithSkill(t *testing.T, homeDir, skillName string) string {
 
 	projRoot := initEmptyTestProject(t, homeDir)
 
-	lock, err := storelock.Acquire(t.Context(), homeDir, "test-enable")
+	lock, err := storelock.Acquire(testCtx(t), homeDir, "test-enable")
 	if err != nil {
 		t.Fatalf("AcquireLibraryLock: %v", err)
 	}
 
 	defer func() { _ = lock.Unlock() }()
 
-	if _, err := project.Enable(t.Context(), project.ActivateOptions{
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projRoot,
 		Skills:      []string{skillName},
@@ -617,11 +617,11 @@ func TestAdd_RejectsLocalSourceInsideStore(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "inside-store"}); err != nil {
+	if _, err := New(testCtx(t), NewOptions{HomeDir: homeDir, Name: "inside-store"}); err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
-	_, err := Add(t.Context(), AddOptions{
+	_, err := Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir,
 		RawSource: SkillStorePath(homeDir, "inside-store"),
 	})
@@ -658,7 +658,7 @@ func TestAdd_DuplicateNormalizedNameCheckedBeforeCollision(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	if _, err := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "my-skill"}); err != nil {
+	if _, err := New(testCtx(t), NewOptions{HomeDir: homeDir, Name: "my-skill"}); err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
@@ -666,7 +666,7 @@ func TestAdd_DuplicateNormalizedNameCheckedBeforeCollision(t *testing.T) {
 	writeTestSkill(t, filepath.Join(srcRoot, "a", "My_Skill"), "my-skill", "First.")
 	writeTestSkill(t, filepath.Join(srcRoot, "b", "my-skill"), "my-skill", "Second.")
 
-	_, err := Add(t.Context(), AddOptions{HomeDir: homeDir, RawSource: srcRoot, All: true})
+	_, err := Add(testCtx(t), AddOptions{HomeDir: homeDir, RawSource: srcRoot, All: true})
 	if _, ok := errors.AsType[*DuplicateStoreNameError](err); !ok {
 		t.Fatalf("expected DuplicateStoreNameError before AddCollisionError, got %v", err)
 	}
@@ -679,11 +679,11 @@ func TestAdd_BeforeLockHookTriggersLockDrift(t *testing.T) {
 	skillDir := filepath.Join(t.TempDir(), "race-skill")
 	writeTestSkill(t, skillDir, "race-skill", "Race skill.")
 
-	_, err := Add(t.Context(), AddOptions{
+	_, err := Add(testCtx(t), AddOptions{
 		HomeDir:   homeDir,
 		RawSource: skillDir,
 		BeforeLockHook: func() error {
-			_, newErr := New(t.Context(), NewOptions{HomeDir: homeDir, Name: "race-skill"})
+			_, newErr := New(testCtx(t), NewOptions{HomeDir: homeDir, Name: "race-skill"})
 
 			return newErr
 		},
@@ -691,4 +691,10 @@ func TestAdd_BeforeLockHookTriggersLockDrift(t *testing.T) {
 	if !errors.Is(err, ErrLockDrift) {
 		t.Fatalf("Add(BeforeLockHook drift) err = %v, want ErrLockDrift", err)
 	}
+}
+
+func testCtx(t *testing.T) context.Context {
+	t.Helper()
+
+	return gitx.WithEnvLookup(t.Context(), func(string) string { return "" })
 }

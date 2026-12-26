@@ -20,7 +20,7 @@ func TestCompletionCommand_AllShellsAndErrors(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			code := Run(t.Context(), []string{cmdCompletionName, shell, testFlagQuiet}, strings.NewReader(""), &stdout, &stderr)
+			code := runWithOptions(t.Context(), []string{cmdCompletionName, shell, testFlagQuiet}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 			if code != ExitOK {
 				t.Fatalf("completion %s exit = %d, want 0 (stderr: %s)", shell, code, stderr.String())
 			}
@@ -52,7 +52,7 @@ func TestCompletionCommand_AllShellsAndErrors(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			code := Run(t.Context(), tt.args, strings.NewReader(""), &stdout, &stderr)
+			code := runWithOptions(t.Context(), tt.args, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 			if code != ExitUsage {
 				t.Errorf("args %v exit = %d, want %d", tt.args, code, ExitUsage)
 			}
@@ -153,7 +153,7 @@ func TestHiddenCompleteCommand_TopicsAndSilentFailure(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			code := Run(t.Context(), tt.args, strings.NewReader(""), &stdout, &stderr)
+			code := runWithOptions(t.Context(), tt.args, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 
 			if code != ExitOK {
 				t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr.String())
@@ -172,7 +172,7 @@ func TestHiddenCompleteCommand_TopicsAndSilentFailure(t *testing.T) {
 	// --json rejected with exit 2.
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{testFlagHome, homeDir, cmdHiddenCompleteName, completion.TopicSkills, testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{testFlagHome, homeDir, cmdHiddenCompleteName, completion.TopicSkills, testJSONArg}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitUsage {
 		t.Errorf("__complete --json exit = %d, want %d", code, ExitUsage)
 	}
@@ -183,7 +183,7 @@ func TestHiddenComplete_NotVisibleInHelp(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{"--help"}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{"--help"}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitOK {
 		t.Fatalf("--help exit = %d, want 0", code)
 	}
@@ -195,7 +195,7 @@ func TestHiddenComplete_NotVisibleInHelp(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdHelpName, cmdHiddenCompleteName}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdHelpName, cmdHiddenCompleteName}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitUsage {
 		t.Errorf("help __complete exit = %d, want %d", code, ExitUsage)
 	}
@@ -229,7 +229,7 @@ func TestHiddenComplete_EdgeCasesAndCorruptFiles(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			code := Run(t.Context(), tc.args, strings.NewReader(""), &stdout, &stderr)
+			code := runWithOptions(t.Context(), tc.args, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 			if code != ExitOK || stderr.Len() != 0 || stdout.String() != tc.want {
 				t.Errorf("Run(%v) = (code=%d, stdout=%q, stderr=%q), want (0, %q, \"\")", tc.args, code, stdout.String(), stderr.String(), tc.want)
 			}
@@ -239,7 +239,7 @@ func TestHiddenComplete_EdgeCasesAndCorruptFiles(t *testing.T) {
 	// Leading --json before __complete is rejected with ExitUsage.
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{testJSONArg, cmdHiddenCompleteName, completion.TopicSkills}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{testJSONArg, cmdHiddenCompleteName, completion.TopicSkills}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitUsage {
 		t.Errorf("leading --json __complete exit = %d, want %d", code, ExitUsage)
 	}
@@ -248,7 +248,7 @@ func TestHiddenComplete_EdgeCasesAndCorruptFiles(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{"__comple"}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{"__comple"}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitUsage {
 		t.Errorf("typo __comple exit = %d, want %d", code, ExitUsage)
 	}
@@ -277,7 +277,7 @@ func TestHiddenComplete_CorruptFilesSilent(t *testing.T) {
 	for _, topic := range []string{completion.TopicSkills, completion.TopicProfiles, completion.TopicTargets} {
 		var stdout, stderr bytes.Buffer
 
-		code := Run(t.Context(), []string{testFlagHome, corruptHome, testFlagCwd, projDir, cmdHiddenCompleteName, topic}, strings.NewReader(""), &stdout, &stderr)
+		code := runWithOptions(t.Context(), []string{testFlagHome, corruptHome, testFlagCwd, projDir, cmdHiddenCompleteName, topic}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 		if code != ExitOK || stdout.Len() != 0 || stderr.Len() != 0 {
 			t.Errorf("corrupt %s = (code=%d, out=%q, err=%q), want silent exit 0", topic, code, stdout.String(), stderr.String())
 		}
@@ -285,6 +285,8 @@ func TestHiddenComplete_CorruptFilesSilent(t *testing.T) {
 }
 
 func TestHiddenComplete_EnvHomeAndFlagOverride(t *testing.T) {
+	t.Parallel()
+
 	envHome := t.TempDir()
 	flagHome := t.TempDir()
 
@@ -296,11 +298,16 @@ func TestHiddenComplete_EnvHomeAndFlagOverride(t *testing.T) {
 		t.Fatalf("write flag lock: %v", err)
 	}
 
-	t.Setenv("ARS_HOME", envHome)
+	env := mapEnv(map[string]string{testEnvHome: envHome})
 
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{cmdHiddenCompleteName, completion.TopicSkills}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{cmdHiddenCompleteName, completion.TopicSkills}, runOptions{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		getenv: env,
+	})
 	if code != ExitOK || stdout.String() != "env-skill\n" {
 		t.Errorf("ARS_HOME __complete = (%d, %q), want (0, env-skill\\n)", code, stdout.String())
 	}
@@ -308,7 +315,12 @@ func TestHiddenComplete_EnvHomeAndFlagOverride(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{testFlagHome, flagHome, cmdHiddenCompleteName, completion.TopicSkills}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{testFlagHome, flagHome, cmdHiddenCompleteName, completion.TopicSkills}, runOptions{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		getenv: env,
+	})
 	if code != ExitOK || stdout.String() != "flag-skill\n" {
 		t.Errorf("--home override __complete = (%d, %q), want (0, flag-skill\\n)", code, stdout.String())
 	}

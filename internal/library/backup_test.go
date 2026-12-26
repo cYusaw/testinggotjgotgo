@@ -203,7 +203,7 @@ func TestBackups_MigrationsIsolation(t *testing.T) {
 	}
 
 	// Prune --all must empty backups/skills/ while leaving backups/migrations/ untouched.
-	res, err := PruneBackups(t.Context(), PruneOptions{
+	res, err := PruneBackups(testCtx(t), PruneOptions{
 		HomeDir: homeDir,
 		All:     true,
 	})
@@ -246,7 +246,7 @@ func TestPruneBackups_DryRunKeepAndValidation(t *testing.T) {
 	}
 
 	// --keep + --all conflict.
-	if _, err := PruneBackups(t.Context(), PruneOptions{
+	if _, err := PruneBackups(testCtx(t), PruneOptions{
 		HomeDir: homeDir,
 		Keep:    2,
 		KeepSet: true,
@@ -258,7 +258,7 @@ func TestPruneBackups_DryRunKeepAndValidation(t *testing.T) {
 	}
 
 	// Negative --keep.
-	if _, err := PruneBackups(t.Context(), PruneOptions{
+	if _, err := PruneBackups(testCtx(t), PruneOptions{
 		HomeDir: homeDir,
 		Keep:    -1,
 		KeepSet: true,
@@ -269,7 +269,7 @@ func TestPruneBackups_DryRunKeepAndValidation(t *testing.T) {
 	}
 
 	// Dry-run keep=2 reports 2 deletions without touching disk.
-	dryRes, err := PruneBackups(t.Context(), PruneOptions{
+	dryRes, err := PruneBackups(testCtx(t), PruneOptions{
 		HomeDir: homeDir,
 		Keep:    2,
 		KeepSet: true,
@@ -297,7 +297,7 @@ func TestPruneBackups_CanceledContext(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	canceledCtx, cancel := context.WithCancel(t.Context())
+	canceledCtx, cancel := context.WithCancel(testCtx(t))
 	cancel()
 
 	if _, err := PruneBackups(canceledCtx, PruneOptions{HomeDir: homeDir, DryRun: true}); !errors.Is(err, context.Canceled) {
@@ -327,7 +327,7 @@ func TestBackups_RejectsSymlinkedAncestorDir(t *testing.T) {
 		t.Fatalf("expected AllocateBackupDir to reject symlinked ancestor, got %v", err)
 	}
 
-	if _, err := PruneBackups(t.Context(), PruneOptions{HomeDir: homeDir, All: true}); err == nil || !strings.Contains(err.Error(), "must be a real directory") {
+	if _, err := PruneBackups(testCtx(t), PruneOptions{HomeDir: homeDir, All: true}); err == nil || !strings.Contains(err.Error(), "must be a real directory") {
 		t.Fatalf("expected PruneBackups to reject symlinked ancestor, got %v", err)
 	}
 }

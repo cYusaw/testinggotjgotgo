@@ -55,7 +55,7 @@ func TestRestore_OverExistingStoreCreatesPreRestoreBackup(t *testing.T) {
 	}
 	_, bakTS := seedBackup(t, homeDir, skill, t1, schema.ReasonUpdate, bakEntry, "version-one")
 
-	res, err := Restore(t.Context(), RestoreOptions{
+	res, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir:        homeDir,
 		Skill:          skill,
 		BackupSelector: bakTS,
@@ -124,7 +124,7 @@ func TestRestore_WhenStoreMissing(t *testing.T) {
 	}
 	seedBackup(t, homeDir, skill, t1, schema.ReasonRemove, bakEntry, "recovered-body")
 
-	res, err := Restore(t.Context(), RestoreOptions{
+	res, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir: homeDir,
 		Skill:   skill,
 	})
@@ -182,7 +182,7 @@ func TestRestore_OverLinkedSkillPreservesExternalDir(t *testing.T) {
 		UpdatedAt:   t1.Format(time.RFC3339),
 	}, "authored-backup")
 
-	res, err := Restore(t.Context(), RestoreOptions{
+	res, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir: homeDir,
 		Skill:   skill,
 		Now:     func() time.Time { return t1.Add(time.Hour) },
@@ -226,7 +226,7 @@ func TestRestore_LinkedBackupMissingTargetWarnsDoctor(t *testing.T) {
 		InstalledAt: t1.Format(time.RFC3339),
 	}, "")
 
-	res, err := Restore(t.Context(), RestoreOptions{
+	res, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir: homeDir,
 		Skill:   skill,
 	})
@@ -281,7 +281,7 @@ func TestRestore_ConcurrentLockDriftAborts(t *testing.T) {
 	}, "v1")
 
 	// Simulate another process updating lock.json right before Restore acquires .lock.
-	_, err := Restore(t.Context(), RestoreOptions{
+	_, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir: homeDir,
 		Skill:   skill,
 		BeforeLockHook: func() error {
@@ -358,7 +358,7 @@ func TestRestore_LintWarning(t *testing.T) {
 		t.Fatalf("write bad SKILL.md: %v", err)
 	}
 
-	res, err := Restore(t.Context(), RestoreOptions{
+	res, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir: homeDir,
 		Skill:   skill,
 	})
@@ -388,7 +388,7 @@ func TestRestore_DiffAndDryRun(t *testing.T) {
 		UpdatedAt:   t1.Format(time.RFC3339),
 	}, "backup-line")
 
-	diffRes, err := Restore(t.Context(), RestoreOptions{
+	diffRes, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir:  homeDir,
 		Skill:    skill,
 		DiffOnly: true,
@@ -405,7 +405,7 @@ func TestRestore_DiffAndDryRun(t *testing.T) {
 		t.Fatalf("unexpected diff output:\n%s", diffRes.DiffText)
 	}
 
-	dryRes, err := Restore(t.Context(), RestoreOptions{
+	dryRes, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir: homeDir,
 		Skill:   skill,
 		DryRun:  true,
@@ -441,7 +441,7 @@ func TestRestore_PromptWindowDriftAborts(t *testing.T) {
 
 	// Store is initially absent, so ConfirmOverwrite sees storeExists=false.
 	// Simulate a concurrent install arriving during the prompt window.
-	_, err := Restore(t.Context(), RestoreOptions{
+	_, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir: homeDir,
 		Skill:   skill,
 		ConfirmOverwrite: func(_ string, storeExists bool) error {
@@ -498,11 +498,11 @@ func TestRestore_RejectsSymlinkedBackupContent(t *testing.T) {
 		t.Fatalf("symlink content: %v", err)
 	}
 
-	if _, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill}); err == nil {
+	if _, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skill}); err == nil {
 		t.Fatalf("expected error rejecting symlinked backup content/ directory")
 	}
 
-	if _, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true}); err == nil {
+	if _, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true}); err == nil {
 		t.Fatalf("expected --diff error rejecting symlinked backup content/ directory")
 	}
 }
@@ -522,7 +522,7 @@ func TestRestore_FailsFastOnCorruptConfigAndCanceledContext(t *testing.T) {
 	}, "v1")
 
 	// Canceled context aborts immediately.
-	canceledCtx, cancel := context.WithCancel(t.Context())
+	canceledCtx, cancel := context.WithCancel(testCtx(t))
 	cancel()
 
 	if _, err := Restore(canceledCtx, RestoreOptions{HomeDir: homeDir, Skill: skill}); !errors.Is(err, context.Canceled) {
@@ -534,7 +534,7 @@ func TestRestore_FailsFastOnCorruptConfigAndCanceledContext(t *testing.T) {
 		t.Fatalf("write bad config.json: %v", err)
 	}
 
-	if _, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill}); !errors.Is(err, schema.ErrUnsupportedSchemaVersion) {
+	if _, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skill}); !errors.Is(err, schema.ErrUnsupportedSchemaVersion) {
 		t.Fatalf("expected ErrUnsupportedSchemaVersion, got %v", err)
 	}
 }
@@ -553,7 +553,7 @@ func TestRestore_DetectsBackupContentDriftBeforeLock(t *testing.T) {
 		UpdatedAt:   testLibTimeStr,
 	}, "original-backup")
 
-	_, err := Restore(t.Context(), RestoreOptions{
+	_, err := Restore(testCtx(t), RestoreOptions{
 		HomeDir: homeDir,
 		Skill:   skill,
 		BeforeLockHook: func() error {
@@ -618,14 +618,14 @@ func TestRestore_LinkedDiffSummaries(t *testing.T) {
 		InstalledAt: testLibTimeStr,
 	}, "")
 
-	resAbsent, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
+	resAbsent, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
 	if err != nil || !strings.Contains(resAbsent.DiffText, "(absent)") || !strings.Contains(resAbsent.DiffText, extDir) {
 		t.Fatalf("unexpected linked diff (absent): err=%v diff=%q", err, resAbsent.DiffText)
 	}
 
 	writeTestSkillDir(t, SkillStorePath(homeDir, skill), skill, "regular")
 
-	resReg, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
+	resReg, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
 	if err != nil || !strings.Contains(resReg.DiffText, "directory (store copy)") || !strings.Contains(resReg.DiffText, extDir) {
 		t.Fatalf("unexpected linked diff (regular): err=%v diff=%q", err, resReg.DiffText)
 	}
@@ -654,7 +654,7 @@ func TestRestore_OverDanglingStoreSymlink(t *testing.T) {
 		UpdatedAt:   testLibTimeStr,
 	}, "restored-over-dangling")
 
-	res, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill})
+	res, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skill})
 	if err != nil || res.PreRestoreBackup == "" {
 		t.Fatalf("restore over dangling symlink failed: err=%v res=%+v", err, res)
 	}
@@ -689,7 +689,7 @@ func TestRestore_LinkedDiffIdenticalAndDriftedDir(t *testing.T) {
 	}
 
 	// Identical linked target produces empty diff.
-	resSame, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
+	resSame, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
 	if err != nil || resSame.DiffText != "" {
 		t.Fatalf("expected empty diff for identical linked target, got err=%v diff=%q", err, resSame.DiffText)
 	}
@@ -712,7 +712,7 @@ func TestRestore_LinkedDiffIdenticalAndDriftedDir(t *testing.T) {
 		t.Fatalf("save lockfile: %v", err)
 	}
 
-	resDrift, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
+	resDrift, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skill, DiffOnly: true})
 	if err != nil || !strings.Contains(resDrift.DiffText, "directory (store copy; lock.json expects symlink") {
 		t.Fatalf("expected drifted dir diff description, got err=%v diff=%q", err, resDrift.DiffText)
 	}
@@ -722,7 +722,7 @@ func TestRestore_MissingLinkedTargetNoDuplicateLintWarningAndLockGuard(t *testin
 	t.Parallel()
 
 	// Empty HomeDir rejected.
-	if _, err := Restore(t.Context(), RestoreOptions{Skill: testLibSkillAlpha}); err == nil {
+	if _, err := Restore(testCtx(t), RestoreOptions{Skill: testLibSkillAlpha}); err == nil {
 		t.Fatalf("expected error for empty HomeDir")
 	}
 
@@ -734,7 +734,7 @@ func TestRestore_MissingLinkedTargetNoDuplicateLintWarningAndLockGuard(t *testin
 		t.Fatalf("symlink .lock: %v", err)
 	}
 
-	if _, err := storelock.Acquire(t.Context(), homeLock, "test"); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
+	if _, err := storelock.Acquire(testCtx(t), homeLock, "test"); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
 		t.Fatalf("expected symlinked .lock rejection, got %v", err)
 	}
 
@@ -750,7 +750,7 @@ func TestRestore_MissingLinkedTargetNoDuplicateLintWarningAndLockGuard(t *testin
 		InstalledAt: testLibTimeStr,
 	}, "")
 
-	res, err := Restore(t.Context(), RestoreOptions{HomeDir: homeDir, Skill: skill})
+	res, err := Restore(testCtx(t), RestoreOptions{HomeDir: homeDir, Skill: skill})
 	if err != nil {
 		t.Fatalf("restore linked missing target: %v", err)
 	}

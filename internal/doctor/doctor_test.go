@@ -1,6 +1,7 @@
 package doctor_test
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/gitx"
 
 	"github.com/not-lucky/ars/internal/doctor"
 	"github.com/not-lucky/ars/internal/fsx"
@@ -22,12 +25,12 @@ const testDefaultTarget = ".agents/skills"
 func runDoctorWithFix(t *testing.T, opts doctor.Options) (doctor.Result, error) {
 	t.Helper()
 
-	res, err := doctor.Run(t.Context(), opts)
+	res, err := doctor.Run(testCtx(t), opts)
 	if err != nil {
 		return doctor.Result{}, err
 	}
 
-	if err := syncer.ApplyDoctorFixes(t.Context(), opts.HomeDir, opts.ProjectRoot, &res); err != nil {
+	if err := syncer.ApplyDoctorFixes(testCtx(t), opts.HomeDir, opts.ProjectRoot, &res); err != nil {
 		return doctor.Result{}, err
 	}
 
@@ -199,7 +202,7 @@ func TestRun_AllFifteenChecksDetected(t *testing.T) {
 
 	homeDir, projDir := setupAllFifteenFixture(t)
 
-	res, err := doctor.Run(t.Context(), doctor.Options{
+	res, err := doctor.Run(testCtx(t), doctor.Options{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 	})
@@ -628,7 +631,7 @@ func TestRun_UnknownIgnoreAndSymlinkPreflight(t *testing.T) {
 	t.Run("unknown ignore id returns suggestions", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := doctor.Run(t.Context(), doctor.Options{
+		_, err := doctor.Run(testCtx(t), doctor.Options{
 			HomeDir: t.TempDir(),
 			Ignore:  []string{"unmanaged-symlnk"},
 		})
@@ -646,7 +649,7 @@ func TestRun_UnknownIgnoreAndSymlinkPreflight(t *testing.T) {
 	t.Run("symlink preflight failure stops immediately", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := doctor.Run(t.Context(), doctor.Options{
+		_, err := doctor.Run(testCtx(t), doctor.Options{
 			HomeDir: t.TempDir(),
 			CheckSymlink: func(_ string) error {
 				return fsx.ErrSymlinkUnsupported
@@ -664,7 +667,7 @@ func TestRun_OutsideProjectRunsLibraryChecksOnly(t *testing.T) {
 	homeDir := t.TempDir()
 	mustMkdirAll(t, filepath.Join(homeDir, ".staging", "stage-outside"))
 
-	res, err := doctor.Run(t.Context(), doctor.Options{
+	res, err := doctor.Run(testCtx(t), doctor.Options{
 		HomeDir: homeDir,
 	})
 	if err != nil {
@@ -734,7 +737,7 @@ func TestRun_EdgeCases_MispointedMissingStore_NonDirProjectRoot_DualPreflight(t 
 			t.Fatalf("save projects.json: %v", err)
 		}
 
-		res, err := doctor.Run(t.Context(), doctor.Options{HomeDir: homeDir})
+		res, err := doctor.Run(testCtx(t), doctor.Options{HomeDir: homeDir})
 		if err != nil {
 			t.Fatalf("doctor.Run: %v", err)
 		}
@@ -757,7 +760,7 @@ func TestRun_EdgeCases_MispointedMissingStore_NonDirProjectRoot_DualPreflight(t 
 
 		var probed []string
 
-		_, err := doctor.Run(t.Context(), doctor.Options{
+		_, err := doctor.Run(testCtx(t), doctor.Options{
 			HomeDir:     homeDir,
 			ProjectRoot: projDir,
 			CheckSymlink: func(dir string) error {
@@ -813,7 +816,7 @@ func TestRun_BrokenLinkedSkillAndGitSymlinkBoundaries(t *testing.T) {
 		t.Fatalf("save lockfile: %v", err)
 	}
 
-	res, err := doctor.Run(t.Context(), doctor.Options{HomeDir: homeDir})
+	res, err := doctor.Run(testCtx(t), doctor.Options{HomeDir: homeDir})
 	if err != nil {
 		t.Fatalf("doctor.Run: %v", err)
 	}
@@ -943,4 +946,10 @@ func TestRun_CorruptIgnoreBlockReportedAsGitHygieneStale(t *testing.T) {
 	if string(after) != corruptContent {
 		t.Errorf(".gitignore was mutated despite corrupt markers: got %q", string(after))
 	}
+}
+
+func testCtx(t *testing.T) context.Context {
+	t.Helper()
+
+	return gitx.WithEnvLookup(t.Context(), func(string) string { return "" })
 }

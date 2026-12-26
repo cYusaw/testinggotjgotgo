@@ -92,7 +92,7 @@ func mustLoadManifestForTest(t *testing.T, projDir string) *schema.Manifest {
 func mustEnable(t *testing.T, opts ActivateOptions) ActivateResult {
 	t.Helper()
 
-	res, err := Enable(t.Context(), opts)
+	res, err := Enable(testCtx(t), opts)
 	if err != nil {
 		t.Fatalf("Enable(%+v) failed: %v", opts, err)
 	}
@@ -103,7 +103,7 @@ func mustEnable(t *testing.T, opts ActivateOptions) ActivateResult {
 func mustDisable(t *testing.T, opts ActivateOptions) ActivateResult {
 	t.Helper()
 
-	res, err := Disable(t.Context(), opts)
+	res, err := Disable(testCtx(t), opts)
 	if err != nil {
 		t.Fatalf("Disable(%+v) failed: %v", opts, err)
 	}
@@ -141,7 +141,7 @@ func setupActivateProject(t *testing.T) (string, string) {
 		t.Fatalf("SaveLockFile: %v", err)
 	}
 
-	_, err := Init(t.Context(), InitOptions{
+	_, err := Init(testCtx(t), InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		Targets: []string{testTargetAgents, testTargetClaude},
@@ -398,7 +398,7 @@ func TestEnableProfilePreservesExistingDisabledMutes(t *testing.T) {
 		t.Fatalf("SaveManifest: %v", err)
 	}
 
-	res, err := Enable(t.Context(), ActivateOptions{
+	res, err := Enable(testCtx(t), ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Profiles:    []string{testProfileCore},
@@ -426,7 +426,7 @@ func TestEnableAndDisableLeaveUnmanagedUntouched(t *testing.T) {
 	mustMkdirAll(t, unmanagedDir)
 	mustWriteFile(t, filepath.Join(unmanagedDir, "custom.txt"), "keep me")
 
-	res, err := Enable(t.Context(), ActivateOptions{
+	res, err := Enable(testCtx(t), ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha},
@@ -474,7 +474,7 @@ func TestEnableDisablePartialFailuresAndAllUnknown(t *testing.T) {
 	homeDir, projDir := setupActivateProject(t)
 
 	// Multiple all-unknown -> AllUnknownActivateError lists all names and provides fuzzy suggestions.
-	_, err := Enable(t.Context(), ActivateOptions{
+	_, err := Enable(testCtx(t), ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{"alpa", "bta"},
@@ -502,7 +502,7 @@ func TestEnableDisablePartialFailuresAndAllUnknown(t *testing.T) {
 	}
 
 	// Partial failure: valid + unknown -> valid succeeds, unknown reported.
-	res, err := Enable(t.Context(), ActivateOptions{
+	res, err := Enable(testCtx(t), ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha, "does-not-exist"},
@@ -520,7 +520,7 @@ func TestEnableDisablePartialFailuresAndAllUnknown(t *testing.T) {
 	}
 
 	// Disable with all-unknown also returns AllUnknownActivateError.
-	_, err = Disable(t.Context(), ActivateOptions{
+	_, err = Disable(testCtx(t), ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{"nope"},
@@ -564,7 +564,7 @@ func TestEnableBudgetDeltaAndPortabilityNotes(t *testing.T) {
 		t.Fatalf("SaveConfig: %v", err)
 	}
 
-	res, err := Enable(t.Context(), ActivateOptions{
+	res, err := Enable(testCtx(t), ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{testSkillAlpha, testSkillBeta},

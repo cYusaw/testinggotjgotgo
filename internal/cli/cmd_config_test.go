@@ -33,9 +33,16 @@ const (
 	testKeyDefaultTargets = "defaultTargets"
 	testKeyMaxBodyLines   = "lint.maxBodyLines"
 	testKeyIgnoreRules    = "lint.ignoreRules"
+	testEditorNvim        = "nvim"
 )
 
 func runConfigTestCLI(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+
+	return runConfigTestCLIWithEnv(t, nil, args...)
+}
+
+func runConfigTestCLIWithEnv(t *testing.T, env map[string]string, args ...string) (int, string, string) {
 	t.Helper()
 
 	var stdout, stderr bytes.Buffer
@@ -46,6 +53,7 @@ func runConfigTestCLI(t *testing.T, args ...string) (int, string, string) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(false),
 		stdoutIsTTY: new(false),
+		getenv:      mapEnv(env),
 	})
 
 	return code, stdout.String(), stderr.String()
@@ -263,13 +271,17 @@ func TestConfigUnknownKeyProfilesHintAndCorruptJSON(t *testing.T) {
 }
 
 func TestConfigListReportsEnvOverrides(t *testing.T) {
-	homeDir := t.TempDir()
-	t.Setenv("ARS_HOME", homeDir)
-	t.Setenv("ARS_EDITOR", "nvim")
-	t.Setenv("ARS_GIT_TIMEOUT", "90s")
-	t.Setenv("NO_COLOR", "1")
+	t.Parallel()
 
-	code, out, errOut := runConfigTestCLI(t, testCmdConfig, testSubList, testFlagJSON)
+	homeDir := t.TempDir()
+	env := map[string]string{
+		testEnvHome:       homeDir,
+		testEnvEditor:     testEditorNvim,
+		"ARS_GIT_TIMEOUT": "90s",
+		testEnvNoColor:    "1",
+	}
+
+	code, out, errOut := runConfigTestCLIWithEnv(t, env, testCmdConfig, testSubList, testFlagJSON)
 	assertExitCode(t, code, ExitOK, errOut)
 
 	var payload ConfigListOutput
@@ -281,21 +293,21 @@ func TestConfigListReportsEnvOverrides(t *testing.T) {
 		t.Fatalf("scope = %q, want global", payload.Scope)
 	}
 
-	if payload.Values["editor"] != "nvim" {
+	if payload.Values["editor"] != testEditorNvim {
 		t.Fatalf("values[editor] = %v, want nvim", payload.Values["editor"])
 	}
 
-	if payload.EnvOverrides["ARS_HOME"] != homeDir ||
-		payload.EnvOverrides["ARS_EDITOR"] != "nvim" ||
+	if payload.EnvOverrides[testEnvHome] != homeDir ||
+		payload.EnvOverrides[testEnvEditor] != testEditorNvim ||
 		payload.EnvOverrides["ARS_GIT_TIMEOUT"] != "90s" ||
-		payload.EnvOverrides["NO_COLOR"] != "1" {
+		payload.EnvOverrides[testEnvNoColor] != "1" {
 		t.Fatalf("unexpected envOverrides: %+v", payload.EnvOverrides)
 	}
 
-	code, humanOut, errOut := runConfigTestCLI(t, testCmdConfig)
+	code, humanOut, errOut := runConfigTestCLIWithEnv(t, env, testCmdConfig)
 	assertExitCode(t, code, ExitOK, errOut)
 
-	for _, want := range []string{"Active environment overrides:", "ARS_EDITOR", "ARS_GIT_TIMEOUT", "NO_COLOR"} {
+	for _, want := range []string{"Active environment overrides:", testEnvEditor, "ARS_GIT_TIMEOUT", testEnvNoColor} {
 		if !strings.Contains(humanOut, want) {
 			t.Errorf("human config list missing %q:\n%s", want, humanOut)
 		}
@@ -329,11 +341,14 @@ func TestConfigSetInvalidValueDoesNotCreateLockAndSuggestsLintRule(t *testing.T)
 }
 
 func TestConfigSetEditorReportsPersistedValueNotEnvOverride(t *testing.T) {
-	homeDir := t.TempDir()
-	t.Setenv("ARS_EDITOR", "nvim")
+	t.Parallel()
 
-	code, out, errOut := runConfigTestCLI(
+	homeDir := t.TempDir()
+	envVars := map[string]string{testEnvEditor: testEditorNvim}
+
+	code, out, errOut := runConfigTestCLIWithEnv(
 		t,
+		envVars,
 		testCmdConfig, testSubSet, "editor", "vim",
 		testFlagHome, homeDir, testFlagJSON,
 	)
@@ -350,11 +365,13 @@ func TestConfigSetEditorReportsPersistedValueNotEnvOverride(t *testing.T) {
 }
 
 func TestConfigCLIHardenedBehaviors(t *testing.T) {
+	t.Parallel()
+
 	homeDir := filepath.Join(t.TempDir(), "fresh-ars-home")
-	t.Setenv("ARS_HOME", "/should/be/overridden")
+	env := map[string]string{testEnvHome: "/should/be/overridden"}
 
 	// --home flag overrides ARS_HOME, so ARS_HOME must not appear in envOverrides.
-	code, out, errOut := runConfigTestCLI(t, testCmdConfig, testSubList, testFlagHome, homeDir, testFlagJSON)
+	code, out, errOut := runConfigTestCLIWithEnv(t, env, testCmdConfig, testSubList, testFlagHome, homeDir, testFlagJSON)
 	assertExitCode(t, code, ExitOK, errOut)
 
 	var listPayload ConfigListOutput
@@ -362,7 +379,7 @@ func TestConfigCLIHardenedBehaviors(t *testing.T) {
 		t.Fatalf("unmarshal list payload: %v", err)
 	}
 
-	if _, present := listPayload.EnvOverrides["ARS_HOME"]; present {
+	if _, present := listPayload.EnvOverrides[testEnvHome]; present {
 		t.Fatalf("expected ARS_HOME omitted from envOverrides when --home passed, got %+v", listPayload.EnvOverrides)
 	}
 
@@ -439,12 +456,15 @@ func TestConfigMutationLockContentionReturnsExitRuntime(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := Run(
+	code := runWithOptions(
 		ctx,
 		[]string{testCmdConfig, testSubSet, schema.KeyIgnoreMode, schema.IgnoreModeGitignore, testFlagHome, homeDir},
-		strings.NewReader(""),
-		&stdout,
-		&stderr,
+		runOptions{
+			stdin:  strings.NewReader(""),
+			stdout: &stdout,
+			stderr: &stderr,
+			getenv: emptyEnv,
+		},
 	)
 	if code != ExitRuntime && code != ExitSIGINT {
 		t.Fatalf("contended canceled lock exit = %d, want ExitRuntime or ExitSIGINT (stderr=%q)", code, stderr.String())

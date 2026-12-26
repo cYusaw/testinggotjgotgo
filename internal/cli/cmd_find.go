@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/not-lucky/ars/internal/library"
@@ -76,8 +75,8 @@ func runFind(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 	}
 
 	client, err := skillssh.NewClient(skillssh.ClientOptions{
-		BaseURL: os.Getenv(skillssh.EnvBaseURL),
-		Timeout: os.Getenv(skillssh.EnvHTTPTimeout),
+		BaseURL: env.getenv(skillssh.EnvBaseURL),
+		Timeout: env.getenv(skillssh.EnvHTTPTimeout),
 	})
 	if err != nil {
 		return mapFindError(err)

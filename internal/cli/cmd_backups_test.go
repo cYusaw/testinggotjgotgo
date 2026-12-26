@@ -75,6 +75,7 @@ func runTestCLITTY(t *testing.T, args []string, stdinText string) (int, string, 
 		stderr:      &stderr,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(false),
+		getenv:      emptyEnv,
 	})
 
 	return code, stdout.String(), stderr.String()
@@ -542,6 +543,7 @@ func TestCLI_Backups_SubcommandTyposVerboseAndNilStdin(t *testing.T) {
 		stderr:      &errBuf,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(false),
+		getenv:      emptyEnv,
 	})
 	if code != ExitFindings || !strings.Contains(errBuf.String(), "Aborted.") {
 		t.Fatalf("expected clean abort on nil stdin, got code=%d stderr=%q", code, errBuf.String())
@@ -750,6 +752,7 @@ func TestCLI_Restore_ConcurrentLockDriftExitsFindings(t *testing.T) {
 		stderr:      errWriter,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(false),
+		getenv:      emptyEnv,
 	})
 	if driftErr != nil {
 		t.Fatalf("save drifted lockfile: %v", driftErr)

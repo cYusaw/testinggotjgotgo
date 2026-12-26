@@ -14,7 +14,7 @@ func TestMutateConfig_AppliesAndDryRuns(t *testing.T) {
 	homeDir := t.TempDir()
 
 	// Dry-run should not persist changes to disk.
-	_, changedDry, err := MutateConfig(t.Context(), homeDir, "config-set", true, func(cfg *schema.Config) (bool, error) {
+	_, changedDry, err := MutateConfig(testCtx(t), homeDir, "config-set", true, func(cfg *schema.Config) (bool, error) {
 		cfg.Editor = new("nano")
 
 		return true, nil
@@ -33,7 +33,7 @@ func TestMutateConfig_AppliesAndDryRuns(t *testing.T) {
 	}
 
 	// Real mutation should persist config.json under lock.
-	gotPath, changed, err := MutateConfig(t.Context(), homeDir, "config-set", false, func(cfg *schema.Config) (bool, error) {
+	gotPath, changed, err := MutateConfig(testCtx(t), homeDir, "config-set", false, func(cfg *schema.Config) (bool, error) {
 		cfg.Editor = new("nano")
 
 		return true, nil
@@ -76,7 +76,7 @@ func TestMutateProjectIgnoreMode_PersistsMode(t *testing.T) {
 		t.Fatalf("SaveManifest: %v", err)
 	}
 
-	res, err := MutateProjectIgnoreMode(t.Context(), projDir, homeDir, "config-set", false, func(m *schema.Manifest) bool {
+	res, err := MutateProjectIgnoreMode(testCtx(t), projDir, homeDir, "config-set", false, func(m *schema.Manifest) bool {
 		m.IgnoreMode = new(schema.IgnoreModeGitignore)
 
 		return true

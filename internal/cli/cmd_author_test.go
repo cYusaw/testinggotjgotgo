@@ -20,12 +20,14 @@ const (
 )
 
 func TestCLINewFlagsAndDryRun(t *testing.T) {
+	t.Parallel()
+
 	homeDir := t.TempDir()
-	t.Setenv("ARS_EDITOR", "echo")
+	echoEnv := mapEnv(map[string]string{testEnvEditor: "echo"})
 
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{cmdNewName, testSkillMySkill, testFlagEdit, testJSONArg, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{cmdNewName, testSkillMySkill, testFlagEdit, testJSONArg, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitUsage {
 		t.Fatalf("new --edit --json exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
 	}
@@ -33,7 +35,7 @@ func TestCLINewFlagsAndDryRun(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdNewName, testSkillMySkill, testFlagEdit, testFlagDryRun, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdNewName, testSkillMySkill, testFlagEdit, testFlagDryRun, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: echoEnv})
 	if code != ExitOK {
 		t.Fatalf("new --edit --dry-run exit = %d, want %d (stderr=%s)", code, ExitOK, stderr.String())
 	}
@@ -49,7 +51,7 @@ func TestCLINewFlagsAndDryRun(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdNewName, testSkillMySkill, testJSONArg, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdNewName, testSkillMySkill, testJSONArg, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitOK {
 		t.Fatalf("new --json exit = %d, want %d (stderr=%s)", code, ExitOK, stderr.String())
 	}
@@ -66,7 +68,7 @@ func TestCLINewFlagsAndDryRun(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdNewName, testSkillMySkill, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdNewName, testSkillMySkill, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitFindings {
 		t.Fatalf("duplicate new exit = %d, want %d (stderr=%s)", code, ExitFindings, stderr.String())
 	}
@@ -92,7 +94,7 @@ func TestCLILinkAndPathAtomicStdin(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{cmdLinkName, extDir, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{cmdLinkName, extDir, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitOK {
 		t.Fatalf("link exit = %d, want %d (stderr=%s)", code, ExitOK, stderr.String())
 	}
@@ -100,13 +102,12 @@ func TestCLILinkAndPathAtomicStdin(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(
-		t.Context(),
-		[]string{cmdPathName, "-", testFlagHome, homeDir},
-		strings.NewReader("demo-skill\r\nunknown-skill\r\n"),
-		&stdout,
-		&stderr,
-	)
+	code = runWithOptions(t.Context(), []string{cmdPathName, "-", testFlagHome, homeDir}, runOptions{
+		stdin:  strings.NewReader("demo-skill\r\nunknown-skill\r\n"),
+		stdout: &stdout,
+		stderr: &stderr,
+		getenv: emptyEnv,
+	})
 	if code != ExitUsage {
 		t.Fatalf("path - with unknown exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
 	}
@@ -118,13 +119,12 @@ func TestCLILinkAndPathAtomicStdin(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(
-		t.Context(),
-		[]string{cmdPathName, "-", testJSONArg, testFlagHome, homeDir},
-		strings.NewReader("\n   \r\n"),
-		&stdout,
-		&stderr,
-	)
+	code = runWithOptions(t.Context(), []string{cmdPathName, "-", testJSONArg, testFlagHome, homeDir}, runOptions{
+		stdin:  strings.NewReader("\n   \r\n"),
+		stdout: &stdout,
+		stderr: &stderr,
+		getenv: emptyEnv,
+	})
 	if code != ExitOK {
 		t.Fatalf("path - empty stdin exit = %d, want %d", code, ExitOK)
 	}
@@ -141,13 +141,12 @@ func TestCLILinkAndPathAtomicStdin(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(
-		t.Context(),
-		[]string{cmdPathName, "demo-skill", testJSONArg, testFlagHome, homeDir},
-		strings.NewReader(""),
-		&stdout,
-		&stderr,
-	)
+	code = runWithOptions(t.Context(), []string{cmdPathName, "demo-skill", testJSONArg, testFlagHome, homeDir}, runOptions{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		getenv: emptyEnv,
+	})
 	if code != ExitOK {
 		t.Fatalf("path demo-skill --json exit = %d, want %d (stderr=%s)", code, ExitOK, stderr.String())
 	}
@@ -162,6 +161,8 @@ func TestCLILinkAndPathAtomicStdin(t *testing.T) {
 }
 
 func TestCLIEditGuardsAndConfigPrecedence(t *testing.T) {
+	t.Parallel()
+
 	homeDir := t.TempDir()
 
 	if _, err := library.New(t.Context(), library.NewOptions{
@@ -178,13 +179,11 @@ func TestCLIEditGuardsAndConfigPrecedence(t *testing.T) {
 		t.Fatalf("SaveConfig() error = %v", err)
 	}
 
-	t.Setenv("ARS_EDITOR", "")
-	t.Setenv("VISUAL", "")
-	t.Setenv("EDITOR", "env-editor")
+	editorEnv := mapEnv(map[string]string{"EDITOR": "env-editor"})
 
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{cmdEditName, testSkillEditMe, testJSONArg, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{cmdEditName, testSkillEditMe, testJSONArg, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitUsage {
 		t.Fatalf("edit --json exit = %d, want %d", code, ExitUsage)
 	}
@@ -192,7 +191,7 @@ func TestCLIEditGuardsAndConfigPrecedence(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdEditName, testSkillEditMe, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdEditName, testSkillEditMe, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitUsage {
 		t.Fatalf("edit non-TTY exit = %d, want %d", code, ExitUsage)
 	}
@@ -200,7 +199,7 @@ func TestCLIEditGuardsAndConfigPrecedence(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdEditName, testSkillEditMe, testFlagDryRun, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdEditName, testSkillEditMe, testFlagDryRun, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: editorEnv})
 	if code != ExitOK {
 		t.Fatalf("edit --dry-run exit = %d, want %d (stderr=%s)", code, ExitOK, stderr.String())
 	}
@@ -219,8 +218,6 @@ func TestCLIEditGuardsAndConfigPrecedence(t *testing.T) {
 		t.Fatalf("Chmod(noop.sh) error = %v", err)
 	}
 
-	t.Setenv("ARS_EDITOR", noopScript)
-
 	stdout.Reset()
 	stderr.Reset()
 
@@ -230,6 +227,7 @@ func TestCLIEditGuardsAndConfigPrecedence(t *testing.T) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(true),
+		getenv:      mapEnv(map[string]string{testEnvEditor: noopScript}),
 	})
 	if code != ExitOK {
 		t.Fatalf("interactive edit exit = %d, want %d (stderr=%s)", code, ExitOK, stderr.String())
@@ -241,15 +239,14 @@ func TestCLIEditGuardsAndConfigPrecedence(t *testing.T) {
 }
 
 func TestCLINewEditNonTTYAndMissingEditorPreflight(t *testing.T) {
+	t.Parallel()
+
 	homeDir := t.TempDir()
-	t.Setenv("ARS_EDITOR", "")
-	t.Setenv("VISUAL", "")
-	t.Setenv("EDITOR", "")
 
 	var stdout, stderr bytes.Buffer
 
 	// Non-TTY new --edit must exit 2 without creating the skill.
-	code := Run(t.Context(), []string{cmdNewName, "non-tty-skill", testFlagEdit, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{cmdNewName, "non-tty-skill", testFlagEdit, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitUsage {
 		t.Fatalf("new --edit non-TTY exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
 	}
@@ -268,6 +265,7 @@ func TestCLINewEditNonTTYAndMissingEditorPreflight(t *testing.T) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(true),
+		getenv:      emptyEnv,
 	})
 	if code != ExitUsage {
 		t.Fatalf("new --edit no editor exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
@@ -279,6 +277,8 @@ func TestCLINewEditNonTTYAndMissingEditorPreflight(t *testing.T) {
 }
 
 func TestCLIPathNoArgsQuietAndEditNonZeroExit(t *testing.T) {
+	t.Parallel()
+
 	homeDir := t.TempDir()
 
 	if _, err := library.New(t.Context(), library.NewOptions{
@@ -291,7 +291,7 @@ func TestCLIPathNoArgsQuietAndEditNonZeroExit(t *testing.T) {
 	// 1. ars path with no args prints canonical homeDir.
 	var stdout, stderr bytes.Buffer
 
-	code := Run(t.Context(), []string{cmdPathName, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{cmdPathName, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitOK || strings.TrimSpace(stdout.String()) == "" {
 		t.Fatalf("path no-args exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
@@ -300,7 +300,7 @@ func TestCLIPathNoArgsQuietAndEditNonZeroExit(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdPathName, "-q", "path-skill", testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdPathName, "-q", "path-skill", testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitOK || !strings.HasSuffix(strings.TrimSpace(stdout.String()), "path-skill") {
 		t.Fatalf("path -q exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
@@ -316,8 +316,6 @@ func TestCLIPathNoArgsQuietAndEditNonZeroExit(t *testing.T) {
 		t.Fatalf("Chmod(fail.sh) error = %v", err)
 	}
 
-	t.Setenv("ARS_EDITOR", failScript)
-
 	stdout.Reset()
 	stderr.Reset()
 
@@ -327,6 +325,7 @@ func TestCLIPathNoArgsQuietAndEditNonZeroExit(t *testing.T) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(true),
+		getenv:      mapEnv(map[string]string{testEnvEditor: failScript}),
 	})
 	if code != ExitRuntime {
 		t.Fatalf("edit failing editor exit = %d, want %d (stderr=%s)", code, ExitRuntime, stderr.String())
@@ -334,12 +333,12 @@ func TestCLIPathNoArgsQuietAndEditNonZeroExit(t *testing.T) {
 }
 
 func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
+	t.Parallel()
+
 	homeDir := t.TempDir()
 	projDir := t.TempDir()
 
 	// 1. Malformed editor command (unclosed quote) must exit 2 without creating skill.
-	t.Setenv("ARS_EDITOR", `code "--wait`)
-
 	var stdout, stderr bytes.Buffer
 
 	code := runWithOptions(t.Context(), []string{cmdNewName, "bad-ed-skill", testFlagEdit, testFlagHome, homeDir}, runOptions{
@@ -348,6 +347,7 @@ func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(true),
+		getenv:      mapEnv(map[string]string{testEnvEditor: `code "--wait`}),
 	})
 	if code != ExitUsage {
 		t.Fatalf("new --edit malformed editor exit = %d, want %d (stderr=%s)", code, ExitUsage, stderr.String())
@@ -361,7 +361,7 @@ func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitOK {
 		t.Fatalf("init exit = %d (stderr=%s)", code, stderr.String())
 	}
@@ -374,7 +374,7 @@ func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdNewName, "cskill", testFlagEnable, testFlagDryRun, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdNewName, "cskill", testFlagEnable, testFlagDryRun, testFlagHome, homeDir, "-C", projDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitFindings {
 		t.Fatalf("new --enable --dry-run conflict exit = %d, want %d (stderr=%s)", code, ExitFindings, stderr.String())
 	}
@@ -392,8 +392,6 @@ func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
 		t.Fatalf("Chmod(touch.sh) error = %v", err)
 	}
 
-	t.Setenv("ARS_EDITOR", edScript)
-
 	stdout.Reset()
 	stderr.Reset()
 
@@ -403,6 +401,7 @@ func TestCLINewEditMalformedEditorAndEnableConflict(t *testing.T) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(true),
+		getenv:      mapEnv(map[string]string{testEnvEditor: edScript}),
 	})
 	if code != ExitFindings {
 		t.Fatalf("new --enable --edit conflict exit = %d, want %d (stderr=%s)", code, ExitFindings, stderr.String())
@@ -421,7 +420,7 @@ func TestLinkJSONAndIdempotentBranches(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	if code := Run(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+	if code := runWithOptions(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); code != ExitOK {
 		t.Fatalf("init exit = %d (stderr=%s)", code, stderr.String())
 	}
 
@@ -430,7 +429,7 @@ func TestLinkJSONAndIdempotentBranches(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code := Run(t.Context(), []string{cmdLinkName, extA, testFlagEnable, testFlagJSON, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	code := runWithOptions(t.Context(), []string{cmdLinkName, extA, testFlagEnable, testFlagJSON, testFlagHome, homeDir, "-C", projDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitOK || !strings.Contains(stdout.String(), `"command":"link"`) || !strings.Contains(stdout.String(), `"actions"`) {
 		t.Fatalf("link --json --enable exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
@@ -440,7 +439,7 @@ func TestLinkJSONAndIdempotentBranches(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdLinkName, extA, testFlagEnable, testFlagHome, homeDir, "-C", outsideDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdLinkName, extA, testFlagEnable, testFlagHome, homeDir, "-C", outsideDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitOK || !strings.Contains(stdout.String(), "already linked") || !strings.Contains(stdout.String(), "ars init") {
 		t.Fatalf("idempotent link exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
@@ -454,7 +453,7 @@ func TestLinkConflictAndForceBranches(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	if code := Run(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+	if code := runWithOptions(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); code != ExitOK {
 		t.Fatalf("init exit = %d (stderr=%s)", code, stderr.String())
 	}
 
@@ -462,28 +461,28 @@ func TestLinkConflictAndForceBranches(t *testing.T) {
 
 	extB := writeCLISkill(t, t.TempDir(), "my-link", "---\nname: my-link\ndescription: External B.\n---\n")
 
-	if code := Run(t.Context(), []string{cmdLinkName, extA, testFlagEnable, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+	if code := runWithOptions(t.Context(), []string{cmdLinkName, extA, testFlagEnable, testFlagHome, homeDir, "-C", projDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); code != ExitOK {
 		t.Fatalf("initial link exit = %d (stderr=%s)", code, stderr.String())
 	}
 
 	stdout.Reset()
 	stderr.Reset()
 
-	if code := Run(t.Context(), []string{cmdLinkName, extB, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); code != ExitFindings || !strings.Contains(stderr.String(), testFlagForce) {
+	if code := runWithOptions(t.Context(), []string{cmdLinkName, extB, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); code != ExitFindings || !strings.Contains(stderr.String(), testFlagForce) {
 		t.Fatalf("link conflict human exit = %d stderr=%q", code, stderr.String())
 	}
 
 	stdout.Reset()
 	stderr.Reset()
 
-	if code := Run(t.Context(), []string{cmdLinkName, extB, testFlagJSON, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); code != ExitFindings || !strings.Contains(stdout.String(), `"errors"`) {
+	if code := runWithOptions(t.Context(), []string{cmdLinkName, extB, testFlagJSON, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); code != ExitFindings || !strings.Contains(stdout.String(), `"errors"`) {
 		t.Fatalf("link conflict json exit = %d stdout=%q", code, stdout.String())
 	}
 
 	stdout.Reset()
 	stderr.Reset()
 
-	if code := Run(t.Context(), []string{cmdLinkName, extB, testFlagForce, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK || !strings.Contains(stdout.String(), "Saved link-replace backup:") || !strings.Contains(stdout.String(), "Affected registered projects: 1") {
+	if code := runWithOptions(t.Context(), []string{cmdLinkName, extB, testFlagForce, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); code != ExitOK || !strings.Contains(stdout.String(), "Saved link-replace backup:") || !strings.Contains(stdout.String(), "Affected registered projects: 1") {
 		t.Fatalf("link --force exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
@@ -496,7 +495,7 @@ func TestAuthorJSONConflictsAndExitMappings(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 
-	if code := Run(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+	if code := runWithOptions(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); code != ExitOK {
 		t.Fatalf("init exit = %d (stderr=%s)", code, stderr.String())
 	}
 
@@ -510,6 +509,7 @@ func TestAuthorJSONConflictsAndExitMappings(t *testing.T) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(true),
+		getenv:      emptyEnv,
 	})
 	if code != ExitOK || !strings.Contains(stderr.String(), "No skills installed yet") {
 		t.Fatalf("empty picker exit = %d stderr=%q", code, stderr.String())
@@ -523,7 +523,7 @@ func TestAuthorJSONConflictsAndExitMappings(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	code = Run(t.Context(), []string{cmdNewName, "jconf", testFlagEnable, testFlagJSON, testFlagHome, homeDir, "-C", projDir}, strings.NewReader(""), &stdout, &stderr)
+	code = runWithOptions(t.Context(), []string{cmdNewName, "jconf", testFlagEnable, testFlagJSON, testFlagHome, homeDir, "-C", projDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 	if code != ExitFindings || !strings.Contains(stdout.String(), `"errors"`) {
 		t.Fatalf("new --enable --json conflict exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
@@ -532,7 +532,7 @@ func TestAuthorJSONConflictsAndExitMappings(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	if c := Run(t.Context(), []string{cmdLinkName, filepath.Join(t.TempDir(), "missing"), testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); c != ExitUsage {
+	if c := runWithOptions(t.Context(), []string{cmdLinkName, filepath.Join(t.TempDir(), "missing"), testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); c != ExitUsage {
 		t.Fatalf("link missing target exit = %d, want %d", c, ExitUsage)
 	}
 
@@ -543,21 +543,23 @@ func TestAuthorJSONConflictsAndExitMappings(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 
-	if c := Run(t.Context(), []string{cmdPathName, "dangling", testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); c != ExitRuntime {
+	if c := runWithOptions(t.Context(), []string{cmdPathName, "dangling", testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); c != ExitRuntime {
 		t.Fatalf("path dangling exit = %d, want %d (stderr=%s)", c, ExitRuntime, stderr.String())
 	}
 }
 
 func TestEditCLIUsageAndSavedSummary(t *testing.T) {
+	t.Parallel()
+
 	homeDir := t.TempDir()
 
 	var stdout, stderr bytes.Buffer
 
-	if code := Run(t.Context(), []string{cmdNewName, testSkillEditMe, testFlagHome, homeDir}, strings.NewReader(""), &stdout, &stderr); code != ExitOK {
+	if code := runWithOptions(t.Context(), []string{cmdNewName, testSkillEditMe, testFlagHome, homeDir}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv}); code != ExitOK {
 		t.Fatalf("new exit = %d (stderr=%s)", code, stderr.String())
 	}
 
-	t.Setenv("ARS_EDITOR", "true")
+	trueEnv := mapEnv(map[string]string{testEnvEditor: "true"})
 
 	for _, args := range [][]string{
 		{cmdEditName, "a", "b", "c", testFlagHome, homeDir},
@@ -567,7 +569,7 @@ func TestEditCLIUsageAndSavedSummary(t *testing.T) {
 		stdout.Reset()
 		stderr.Reset()
 
-		if c := Run(t.Context(), args, strings.NewReader(""), &stdout, &stderr); c != ExitUsage {
+		if c := runWithOptions(t.Context(), args, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: trueEnv}); c != ExitUsage {
 			t.Fatalf("args %v exit = %d, want %d (stderr=%s)", args, c, ExitUsage, stderr.String())
 		}
 	}
@@ -582,7 +584,6 @@ func TestEditCLIUsageAndSavedSummary(t *testing.T) {
 		t.Fatalf("Chmod(append.sh) error = %v", err)
 	}
 
-	t.Setenv("ARS_EDITOR", editScript)
 	stdout.Reset()
 	stderr.Reset()
 
@@ -592,6 +593,7 @@ func TestEditCLIUsageAndSavedSummary(t *testing.T) {
 		stderr:      &stderr,
 		stdinIsTTY:  new(true),
 		stdoutIsTTY: new(true),
+		getenv:      mapEnv(map[string]string{testEnvEditor: editScript}),
 	})
 	if code != ExitOK || !strings.Contains(stdout.String(), "Saved ") {
 		t.Fatalf("edit saved exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())

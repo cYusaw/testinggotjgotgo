@@ -34,7 +34,7 @@ func createLocalSkillInStore(t *testing.T, homeDir, name, body string) {
 	src := filepath.Join(t.TempDir(), name)
 	writeSkill(t, src, name, body)
 
-	if _, err := library.Import(t.Context(), library.ImportOptions{
+	if _, err := library.Import(testCtx(t), library.ImportOptions{
 		HomeDir: homeDir,
 		Path:    src,
 	}); err != nil {
@@ -118,7 +118,7 @@ func TestSyncIdempotenceAndPruneAndRefreshSnapshots(t *testing.T) {
 	writeSkill(t, unmanagedDir, "keep-me", "Unmanaged")
 
 	// 1. Default sync links active skills, leaves orphan symlink, emits --prune hint.
-	res1, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+	res1, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 	})
@@ -131,7 +131,7 @@ func TestSyncIdempotenceAndPruneAndRefreshSnapshots(t *testing.T) {
 	}
 
 	// 2. Second default sync is strictly idempotent (zero link actions).
-	res2, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+	res2, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 	})
@@ -145,7 +145,7 @@ func TestSyncIdempotenceAndPruneAndRefreshSnapshots(t *testing.T) {
 
 	// 3. sync --prune --refresh-snapshots removes orphan symlink, preserves unmanaged dir,
 	// updates testSyncCore snapshot, and preserves teammate-only snapshot "team-only".
-	res3, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+	res3, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:          homeDir,
 		ProjectRoot:      projDir,
 		Prune:            true,
@@ -228,7 +228,7 @@ func TestSyncFetchAndPreflightZeroMutationOrdering(t *testing.T) {
 
 	// 1. Non-TTY sync --apply without --yes must fail with RemoteReviewRequiredError
 	// AND leave stale-one completely untouched (zero mutations).
-	_, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+	_, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:          homeDir,
 		ProjectRoot:      projDir,
 		Apply:            true,
@@ -245,7 +245,7 @@ func TestSyncFetchAndPreflightZeroMutationOrdering(t *testing.T) {
 
 	// 2. sync --apply --yes installs custom-name (with originalName="orig-skill" and pinned=true),
 	// prunes stale-one, and sets HasFindings=true because manual-only has no source.
-	res, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+	res, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Apply:       true,
@@ -287,7 +287,7 @@ func TestSyncAllProjectsEmptyMissingAndCrossProjectConflict(t *testing.T) {
 	t.Run("empty registry reports EmptyRegistry", func(t *testing.T) {
 		t.Parallel()
 
-		res, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+		res, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 			HomeDir:     t.TempDir(),
 			AllProjects: true,
 		})
@@ -347,7 +347,7 @@ func TestSyncAllProjectsEmptyMissingAndCrossProjectConflict(t *testing.T) {
 			},
 		})
 
-		res, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+		res, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 			HomeDir:     homeDir,
 			AllProjects: true,
 			Fetch:       true,
@@ -406,7 +406,7 @@ func TestSyncFetchRejectsDisallowedManifestTransport(t *testing.T) {
 		t.Fatalf("write raw manifest: %v", err)
 	}
 
-	_, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+	_, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Fetch:       true,
@@ -438,7 +438,7 @@ func TestSyncFetchNonTTYSkipsNetwork(t *testing.T) {
 
 	fetchCalled := false
 
-	_, err = syncer.Sync(t.Context(), syncer.SyncOptions{
+	_, err = syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Fetch:       true,
@@ -496,7 +496,7 @@ func TestSyncFetchInteractiveDeclineLeavesZeroMutations(t *testing.T) {
 
 	declineErr := errors.New("declined by user")
 
-	_, err = syncer.Sync(t.Context(), syncer.SyncOptions{
+	_, err = syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:          homeDir,
 		ProjectRoot:      projDir,
 		Fetch:            true,
@@ -546,7 +546,7 @@ func TestSyncFetchDryRunPreviewsLinks(t *testing.T) {
 		t.Fatalf("save manifest: %v", err)
 	}
 
-	dryRes, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+	dryRes, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Fetch:       true,
@@ -606,7 +606,7 @@ func TestSyncRefreshSnapshotsIdempotent(t *testing.T) {
 		t.Fatalf("save manifest: %v", err)
 	}
 
-	if _, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+	if _, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:          homeDir,
 		ProjectRoot:      projDir,
 		RefreshSnapshots: true,
@@ -614,7 +614,7 @@ func TestSyncRefreshSnapshotsIdempotent(t *testing.T) {
 		t.Fatalf("first refresh-snapshots failed: %v", err)
 	}
 
-	second, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+	second, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 		HomeDir:          homeDir,
 		ProjectRoot:      projDir,
 		RefreshSnapshots: true,
@@ -652,7 +652,7 @@ func TestSyncFetchSubpathEscapeAndRootSubpathOriginalName(t *testing.T) {
 			t.Fatalf("save manifest: %v", err)
 		}
 
-		_, err = syncer.Sync(t.Context(), syncer.SyncOptions{
+		_, err = syncer.Sync(testCtx(t), syncer.SyncOptions{
 			HomeDir:     homeDir,
 			ProjectRoot: projDir,
 			Fetch:       true,
@@ -693,7 +693,7 @@ func TestSyncFetchSubpathEscapeAndRootSubpathOriginalName(t *testing.T) {
 			t.Fatalf("save manifest: %v", err)
 		}
 
-		if _, err := syncer.Sync(t.Context(), syncer.SyncOptions{
+		if _, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
 			HomeDir:     homeDir,
 			ProjectRoot: projDir,
 			Fetch:       true,
@@ -721,11 +721,17 @@ func TestSyncFetchSubpathEscapeAndRootSubpathOriginalName(t *testing.T) {
 func initSyncProject(t *testing.T, homeDir, projDir string) {
 	t.Helper()
 
-	if _, err := project.Init(t.Context(), project.InitOptions{
+	if _, err := project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		DirFlag: projDir,
 	}); err != nil {
 		t.Fatalf("init sync project: %v", err)
 	}
+}
+
+func testCtx(t *testing.T) context.Context {
+	t.Helper()
+
+	return gitx.WithEnvLookup(t.Context(), func(string) string { return "" })
 }

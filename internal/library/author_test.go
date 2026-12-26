@@ -1,6 +1,7 @@
 package library_test
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/not-lucky/ars/internal/gitx"
 
 	"github.com/not-lucky/ars/internal/library"
 	"github.com/not-lucky/ars/internal/lint"
@@ -28,7 +31,7 @@ func TestNewScaffoldPassesStrictLint(t *testing.T) {
 	homeDir := t.TempDir()
 	now := time.Date(2026, 3, 15, 10, 0, 0, 0, time.UTC)
 
-	res, err := library.New(t.Context(), library.NewOptions{
+	res, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir:     homeDir,
 		Name:        "pr-review",
 		Description: "Review pull requests for correctness and style.",
@@ -60,7 +63,7 @@ func TestNewScaffoldPassesStrictLint(t *testing.T) {
 		t.Fatalf("unexpected timestamps: %+v", entry)
 	}
 
-	lintRes, err := lint.Run(t.Context(), lint.Options{
+	lintRes, err := lint.Run(testCtx(t), lint.Options{
 		HomeDir:         homeDir,
 		Skills:          []string{"pr-review"},
 		LockFile:        lf,
@@ -80,7 +83,7 @@ func TestNewRefusesExistingAndHandlesEnableOutsideProject(t *testing.T) {
 
 	homeDir := t.TempDir()
 
-	res, err := library.New(t.Context(), library.NewOptions{
+	res, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    testSkillMySkill,
 		Enable:  true,
@@ -93,7 +96,7 @@ func TestNewRefusesExistingAndHandlesEnableOutsideProject(t *testing.T) {
 		t.Fatalf("library.New must not set OutsideProjectHint directly, got %q", res.OutsideProjectHint)
 	}
 
-	_, err = library.New(t.Context(), library.NewOptions{
+	_, err = library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    testSkillMySkill,
 	})
@@ -113,7 +116,7 @@ func TestNewDryRunLeavesDiskUntouched(t *testing.T) {
 
 	homeDir := t.TempDir()
 
-	res, err := library.New(t.Context(), library.NewOptions{
+	res, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    "dry-skill",
 		DryRun:  true,
@@ -138,7 +141,7 @@ func TestLinkValidationAndSelfLinkRejection(t *testing.T) {
 	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
 	noSkillMD := t.TempDir()
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    "stored-skill",
 	}); err != nil {
@@ -160,7 +163,7 @@ func TestLinkValidationAndSelfLinkRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := library.Link(t.Context(), library.LinkOptions{
+			_, err := library.Link(testCtx(t), library.LinkOptions{
 				HomeDir:    homeDir,
 				SourcePath: tc.path,
 			})
@@ -183,7 +186,7 @@ func TestLinkNormalizationIdempotenceForceBackupAndRestoreRoundTrip(t *testing.T
 	writeExternalSkill(t, extDir, testSkillMySkill, "Linked replacement skill.")
 
 	// Linking without --force must refuse with SkillExistsError(AllowForce=true).
-	_, err := library.Link(t.Context(), library.LinkOptions{
+	_, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: extDir,
 		Now:        func() time.Time { return now.Add(time.Minute) },
@@ -195,7 +198,7 @@ func TestLinkNormalizationIdempotenceForceBackupAndRestoreRoundTrip(t *testing.T
 	}
 
 	// Linking with --force creates a link-replace backup, swaps to symlink, and reports affected project.
-	linkRes, err := syncer.Link(t.Context(), library.LinkOptions{
+	linkRes, err := syncer.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: extDir,
 		Force:      true,
@@ -212,7 +215,7 @@ func TestLinkNormalizationIdempotenceForceBackupAndRestoreRoundTrip(t *testing.T
 func seedAuthoredSkillInProject(t *testing.T, homeDir, skillName string, now time.Time) {
 	t.Helper()
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir:     homeDir,
 		Name:        skillName,
 		Description: "Original authored skill.",
@@ -222,7 +225,7 @@ func seedAuthoredSkillInProject(t *testing.T, homeDir, skillName string, now tim
 	}
 
 	projDir := t.TempDir()
-	if _, err := project.Init(t.Context(), project.InitOptions{
+	if _, err := project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		Targets: []string{".claude/skills"},
@@ -231,7 +234,7 @@ func seedAuthoredSkillInProject(t *testing.T, homeDir, skillName string, now tim
 		t.Fatalf("project.Init() error = %v", err)
 	}
 
-	lock, err := storelock.Acquire(t.Context(), homeDir, "test-enable")
+	lock, err := storelock.Acquire(testCtx(t), homeDir, "test-enable")
 	if err != nil {
 		t.Fatalf("storelock.Acquire() error = %v", err)
 	}
@@ -240,7 +243,7 @@ func seedAuthoredSkillInProject(t *testing.T, homeDir, skillName string, now tim
 		_ = lock.Unlock()
 	}()
 
-	if _, err := project.Enable(t.Context(), project.ActivateOptions{
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
 		HomeDir:     homeDir,
 		ProjectRoot: projDir,
 		Skills:      []string{skillName},
@@ -280,7 +283,7 @@ func assertLinkReplaceState(t *testing.T, homeDir string, linkRes library.LinkRe
 func assertIdempotentLinkAndRestore(t *testing.T, homeDir, extDir, backupTS string, now time.Time) {
 	t.Helper()
 
-	idemRes, err := library.Link(t.Context(), library.LinkOptions{
+	idemRes, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: extDir,
 		Now:        func() time.Time { return now.Add(3 * time.Minute) },
@@ -293,7 +296,7 @@ func assertIdempotentLinkAndRestore(t *testing.T, homeDir, extDir, backupTS stri
 		t.Fatalf("expected idempotent no-op, got %+v", idemRes)
 	}
 
-	restoreRes, err := library.Restore(t.Context(), library.RestoreOptions{
+	restoreRes, err := library.Restore(testCtx(t), library.RestoreOptions{
 		HomeDir:        homeDir,
 		Skill:          testSkillMySkill,
 		BackupSelector: backupTS,
@@ -322,7 +325,7 @@ func TestPathAtomicValidationAndLinkedResolution(t *testing.T) {
 		t.Fatalf("Path(nil) = %v, %v", homePaths, err)
 	}
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    testSkillAlpha,
 	}); err != nil {
@@ -332,7 +335,7 @@ func TestPathAtomicValidationAndLinkedResolution(t *testing.T) {
 	extDir := filepath.Join(t.TempDir(), "beta")
 	writeExternalSkill(t, extDir, "beta", "External beta skill.")
 
-	if _, err := library.Link(t.Context(), library.LinkOptions{
+	if _, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: extDir,
 	}); err != nil {
@@ -415,7 +418,7 @@ func TestLinkForceOverExistingLinkedRespectsINV2(t *testing.T) {
 	dirB := filepath.Join(t.TempDir(), "linked-skill")
 	writeExternalSkill(t, dirB, "linked-skill", "Replacement external dir B.")
 
-	if _, err := library.Link(t.Context(), library.LinkOptions{
+	if _, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: dirA,
 		Now:        func() time.Time { return now },
@@ -423,7 +426,7 @@ func TestLinkForceOverExistingLinkedRespectsINV2(t *testing.T) {
 		t.Fatalf("initial Link(dirA) error = %v", err)
 	}
 
-	res, err := library.Link(t.Context(), library.LinkOptions{
+	res, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: dirB,
 		Force:      true,
@@ -474,7 +477,7 @@ func TestNewAndIdempotentLinkEnableInsideProjectAndConflict(t *testing.T) {
 	projDir := t.TempDir()
 	now := time.Date(2026, 3, 16, 12, 0, 0, 0, time.UTC)
 
-	if _, err := project.Init(t.Context(), project.InitOptions{
+	if _, err := project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		Targets: []string{".claude/skills"},
@@ -484,7 +487,7 @@ func TestNewAndIdempotentLinkEnableInsideProjectAndConflict(t *testing.T) {
 	}
 
 	// 1. New --enable inside project succeeds cleanly.
-	newRes, err := library.New(t.Context(), library.NewOptions{
+	newRes, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir:     homeDir,
 		Name:        "enabled-new",
 		ProjectRoot: projDir,
@@ -499,7 +502,7 @@ func TestNewAndIdempotentLinkEnableInsideProjectAndConflict(t *testing.T) {
 	extDir := filepath.Join(t.TempDir(), "conflict-skill")
 	writeExternalSkill(t, extDir, "conflict-skill", "Conflict test skill.")
 
-	if _, err := library.Link(t.Context(), library.LinkOptions{
+	if _, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: extDir,
 		Now:        func() time.Time { return now },
@@ -512,7 +515,7 @@ func TestNewAndIdempotentLinkEnableInsideProjectAndConflict(t *testing.T) {
 		t.Fatalf("MkdirAll(unmanagedDir) error = %v", err)
 	}
 
-	idemRes, err := library.Link(t.Context(), library.LinkOptions{
+	idemRes, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:     homeDir,
 		SourcePath:  extDir,
 		ProjectRoot: projDir,
@@ -535,7 +538,7 @@ func TestNewDryRunSurfacesTargetConflictAndPathNoSelfSuggest(t *testing.T) {
 	projDir := t.TempDir()
 	now := time.Date(2026, 3, 17, 9, 0, 0, 0, time.UTC)
 
-	if _, err := project.Init(t.Context(), project.InitOptions{
+	if _, err := project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		Targets: []string{".claude/skills"},
@@ -549,7 +552,7 @@ func TestNewDryRunSurfacesTargetConflictAndPathNoSelfSuggest(t *testing.T) {
 		t.Fatalf("MkdirAll(unmanagedDir) error = %v", err)
 	}
 
-	res, err := library.New(t.Context(), library.NewOptions{
+	res, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir:     homeDir,
 		Name:        "dry-conflict",
 		ProjectRoot: projDir,
@@ -572,7 +575,7 @@ func TestPathNoSelfSuggestAndNonDirectoryLinkDiagnostic(t *testing.T) {
 	homeDir := t.TempDir()
 
 	// Skill in lock.json but missing on disk must NOT self-suggest its own name.
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    "ghost-skill",
 	}); err != nil {
@@ -619,7 +622,7 @@ func TestLinkDryRunFreshAndForceReplace(t *testing.T) {
 	projDir := t.TempDir()
 	now := time.Date(2026, 4, 21, 9, 0, 0, 0, time.UTC)
 
-	if _, err := project.Init(t.Context(), project.InitOptions{
+	if _, err := project.Init(testCtx(t), project.InitOptions{
 		HomeDir: homeDir,
 		WorkDir: projDir,
 		Targets: []string{"claude-code"},
@@ -631,7 +634,7 @@ func TestLinkDryRunFreshAndForceReplace(t *testing.T) {
 	writeExternalSkill(t, extA, "dry-link", "Version A.")
 
 	// Fresh dry-run link should not mutate store.
-	freshRes, err := library.Link(t.Context(), library.LinkOptions{
+	freshRes, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:     homeDir,
 		SourcePath:  extA,
 		ProjectRoot: projDir,
@@ -652,7 +655,7 @@ func TestLinkDryRunFreshAndForceReplace(t *testing.T) {
 	}
 
 	// Commit authored skill and enable in project, then preview --force --dry-run replacement.
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir:     homeDir,
 		Name:        "dry-link",
 		ProjectRoot: projDir,
@@ -662,11 +665,11 @@ func TestLinkDryRunFreshAndForceReplace(t *testing.T) {
 		t.Fatalf("New(dry-link) error = %v", err)
 	}
 
-	if _, err := project.Enable(t.Context(), project.ActivateOptions{HomeDir: homeDir, ProjectRoot: projDir, Skills: []string{"dry-link"}, Now: now}); err != nil {
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{HomeDir: homeDir, ProjectRoot: projDir, Skills: []string{"dry-link"}, Now: now}); err != nil {
 		t.Fatalf("project.Enable(dry-link) error = %v", err)
 	}
 
-	replaceRes, err := syncer.Link(t.Context(), library.LinkOptions{
+	replaceRes, err := syncer.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: extA,
 		Force:      true,
@@ -689,7 +692,7 @@ func TestLinkNameOverrideStoreNamesAndErrorStrings(t *testing.T) {
 	extDir := filepath.Join(t.TempDir(), "Raw Dir Name")
 	writeExternalSkill(t, extDir, "custom-name", "Custom override.")
 
-	res, err := library.Link(t.Context(), library.LinkOptions{
+	res, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:      homeDir,
 		SourcePath:   extDir,
 		NameOverride: "custom-name",
@@ -702,7 +705,7 @@ func TestLinkNameOverrideStoreNamesAndErrorStrings(t *testing.T) {
 		t.Fatalf("unexpected NameOverride result: %+v", res)
 	}
 
-	if _, err := library.Link(t.Context(), library.LinkOptions{
+	if _, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:      homeDir,
 		SourcePath:   extDir,
 		NameOverride: "BAD NAME!",
@@ -781,7 +784,7 @@ func TestNew_SucceedsWithCorruptOrNewerProjectsJSON(t *testing.T) {
 				t.Fatalf("write projects.json: %v", err)
 			}
 
-			res, err := library.New(t.Context(), library.NewOptions{
+			res, err := library.New(testCtx(t), library.NewOptions{
 				HomeDir: homeDir,
 				Name:    "resilient-skill",
 			})
@@ -794,7 +797,7 @@ func TestNew_SucceedsWithCorruptOrNewerProjectsJSON(t *testing.T) {
 			}
 
 			// Verify Remove remains fail-closed on unreadable projects.json.
-			if _, rmErr := syncer.Remove(t.Context(), library.RemoveOptions{
+			if _, rmErr := syncer.Remove(testCtx(t), library.RemoveOptions{
 				HomeDir: homeDir,
 				Skills:  []string{"resilient-skill"},
 				Force:   true,
@@ -803,4 +806,10 @@ func TestNew_SucceedsWithCorruptOrNewerProjectsJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testCtx(t *testing.T) context.Context {
+	t.Helper()
+
+	return gitx.WithEnvLookup(t.Context(), func(string) string { return "" })
 }

@@ -15,38 +15,60 @@ import (
 	"github.com/not-lucky/ars/internal/gitx"
 )
 
-func TestGitTimeout(t *testing.T) {
-	t.Run("default when unset", func(t *testing.T) {
-		t.Setenv(gitx.EnvGitTimeout, "")
+func emptyEnv(string) string { return "" }
 
-		got, err := gitx.GitTimeout()
+func testCtx(t *testing.T) context.Context {
+	t.Helper()
+
+	return gitx.WithEnvLookup(t.Context(), emptyEnv)
+}
+
+func TestGitTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default when unset", func(t *testing.T) {
+		t.Parallel()
+
+		got, err := gitx.GitTimeout(emptyEnv)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
 		if got != gitx.DefaultGitTimeout {
-			t.Errorf("GitTimeout() = %v, want %v", got, gitx.DefaultGitTimeout)
+			t.Errorf("GitTimeout(emptyEnv) = %v, want %v", got, gitx.DefaultGitTimeout)
 		}
 	})
 
 	t.Run("valid custom duration", func(t *testing.T) {
-		t.Setenv(gitx.EnvGitTimeout, "15s")
+		t.Parallel()
 
-		got, err := gitx.GitTimeout()
+		got, err := gitx.GitTimeout(func(key string) string {
+			if key == gitx.EnvGitTimeout {
+				return "15s"
+			}
+
+			return ""
+		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
 		if got != 15*time.Second {
-			t.Errorf("GitTimeout() = %v, want 15s", got)
+			t.Errorf("GitTimeout(getenv) = %v, want 15s", got)
 		}
 	})
 
 	for _, bad := range []string{"0s", "-5s", "not-a-duration"} {
 		t.Run("invalid_"+bad, func(t *testing.T) {
-			t.Setenv(gitx.EnvGitTimeout, bad)
+			t.Parallel()
 
-			_, err := gitx.GitTimeout()
+			_, err := gitx.GitTimeout(func(key string) string {
+				if key == gitx.EnvGitTimeout {
+					return bad
+				}
+
+				return ""
+			})
 			if !errors.Is(err, gitx.ErrInvalidTimeout) {
 				t.Fatalf("GitTimeout(%q) err = %v, want ErrInvalidTimeout", bad, err)
 			}
@@ -65,10 +87,17 @@ func TestRunGit_ActualTimeout(t *testing.T) {
 	}
 
 	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv(gitx.EnvGitTimeout, "150ms")
+
+	ctx := gitx.WithEnvLookup(t.Context(), func(key string) string {
+		if key == gitx.EnvGitTimeout {
+			return "150ms"
+		}
+
+		return ""
+	})
 
 	_, _, err := gitx.Fetch(
-		t.Context(),
+		ctx,
 		t.TempDir(),
 		"",
 		filepath.Join(t.TempDir(), "out"),
@@ -85,7 +114,7 @@ func TestRunGit_IsolatesGitDirEnv(t *testing.T) {
 	t.Setenv("GIT_DIR", filepath.Join(otherRepo, ".git"))
 	t.Setenv("GIT_WORK_TREE", otherRepo)
 
-	root, ok := gitx.RepoRoot(t.Context(), targetRepo)
+	root, ok := gitx.RepoRoot(testCtx(t), targetRepo)
 	if !ok || evalClean(t, root) != evalClean(t, targetRepo) {
 		t.Fatalf(
 			"RepoRoot with inherited GIT_DIR = (%q, %v), want (%q, true)",
@@ -95,7 +124,7 @@ func TestRunGit_IsolatesGitDirEnv(t *testing.T) {
 		)
 	}
 
-	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), targetRepo)
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), targetRepo)
 	wantExclude := filepath.Join(
 		evalClean(t, targetRepo),
 		".git",
@@ -121,7 +150,7 @@ func TestDefaultBranch(t *testing.T) {
 
 	bareDir, _ := createTestBareRepo(t, testMainBranch)
 
-	branch, ok := gitx.DefaultBranch(t.Context(), bareDir)
+	branch, ok := gitx.DefaultBranch(testCtx(t), bareDir)
 	if !ok || branch != testMainBranch {
 		t.Fatalf(
 			"DefaultBranch() = (%q, %v), want (%q, true)",
@@ -133,7 +162,7 @@ func TestDefaultBranch(t *testing.T) {
 
 	trunkBare, _ := createTestBareRepo(t, "trunk")
 
-	branch, ok = gitx.DefaultBranch(t.Context(), trunkBare)
+	branch, ok = gitx.DefaultBranch(testCtx(t), trunkBare)
 	if !ok || branch != "trunk" {
 		t.Fatalf(
 			"DefaultBranch(trunk) = (%q, %v), want (%q, true)",
@@ -143,7 +172,7 @@ func TestDefaultBranch(t *testing.T) {
 		)
 	}
 
-	if got, found := gitx.DefaultBranch(t.Context(), filepath.Join(t.TempDir(), "missing.git")); found || got != "" {
+	if got, found := gitx.DefaultBranch(testCtx(t), filepath.Join(t.TempDir(), "missing.git")); found || got != "" {
 		t.Errorf("DefaultBranch(missing) = (%q, %v), want (\"\", false)", got, found)
 	}
 }
@@ -186,7 +215,7 @@ func TestFetch_BranchAndTag(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "clone")
 
 			ref, sha, err := gitx.Fetch(
-				t.Context(),
+				testCtx(t),
 				bareDir,
 				tt.ref,
 				dest,
@@ -226,7 +255,7 @@ func TestFetch_CommitSHA(t *testing.T) {
 		dest := filepath.Join(t.TempDir(), "sha-direct")
 
 		ref, sha, err := gitx.Fetch(
-			t.Context(),
+			testCtx(t),
 			bareDir,
 			commits.firstCommit,
 			dest,
@@ -257,7 +286,7 @@ func TestFetch_CommitSHA(t *testing.T) {
 		}
 
 		_, _, err := gitx.Fetch(
-			t.Context(),
+			testCtx(t),
 			bareDir,
 			commits.firstCommit,
 			dest,
@@ -315,7 +344,7 @@ func TestFetch_CommitSHA_Fallback(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "sha-fallback")
 
 			ref, sha, err := gitx.Fetch(
-				t.Context(),
+				testCtx(t),
 				bareDir,
 				wantSHA,
 				dest,
@@ -386,7 +415,7 @@ exec %q "$@"
 	dest := filepath.Join(t.TempDir(), "sha-unshallowed")
 
 	ref, sha, err := gitx.Fetch(
-		t.Context(),
+		testCtx(t),
 		bareDir,
 		commits.middleCommit,
 		dest,
@@ -418,7 +447,7 @@ exec %q "$@"
 func TestFetch_AllowsCompressedIPv6URLValidation(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancel(testCtx(t))
 	cancel()
 
 	_, _, err := gitx.Fetch(
@@ -463,7 +492,7 @@ func TestFetch_RejectsUnsafeArguments(t *testing.T) {
 			t.Parallel()
 
 			_, _, err := gitx.Fetch(
-				t.Context(),
+				testCtx(t),
 				tc.repo,
 				tc.ref,
 				tc.dest,
@@ -494,7 +523,7 @@ func TestRepoRoot(t *testing.T) {
 	t.Run("inside nested subdir", func(t *testing.T) {
 		t.Parallel()
 
-		root, ok := gitx.RepoRoot(t.Context(), nestedDir)
+		root, ok := gitx.RepoRoot(testCtx(t), nestedDir)
 		if !ok {
 			t.Fatalf("RepoRoot(%q) returned false", nestedDir)
 		}
@@ -507,7 +536,7 @@ func TestRepoRoot(t *testing.T) {
 	t.Run("outside git repo", func(t *testing.T) {
 		t.Parallel()
 
-		if root, ok := gitx.RepoRoot(t.Context(), t.TempDir()); ok || root != "" {
+		if root, ok := gitx.RepoRoot(testCtx(t), t.TempDir()); ok || root != "" {
 			t.Errorf("RepoRoot(non-git) = (%q, %v), want empty/false", root, ok)
 		}
 	})
@@ -544,7 +573,7 @@ func TestExcludeInfo(t *testing.T) {
 	t.Run("main working tree", func(t *testing.T) {
 		t.Parallel()
 
-		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), nestedDir)
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), nestedDir)
 		if err != nil {
 			t.Fatalf("ExcludeInfo error: %v", err)
 		}
@@ -561,7 +590,7 @@ func TestExcludeInfo(t *testing.T) {
 	t.Run("linked worktree", func(t *testing.T) {
 		t.Parallel()
 
-		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), wtDir)
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), wtDir)
 		if err != nil {
 			t.Fatalf("ExcludeInfo(worktree) error: %v", err)
 		}
@@ -582,7 +611,7 @@ func TestExcludeInfo_OutsideAndCanceled(t *testing.T) {
 	t.Run("outside git repo", func(t *testing.T) {
 		t.Parallel()
 
-		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), t.TempDir())
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), t.TempDir())
 		notNoOp := err != nil || inGit || isLinked || excludePath != ""
 
 		if notNoOp {
@@ -600,7 +629,7 @@ func TestExcludeInfo_OutsideAndCanceled(t *testing.T) {
 		t.Parallel()
 
 		workDir := createTestWorkingRepo(t)
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithCancel(testCtx(t))
 		cancel()
 
 		_, _, _, err := gitx.ExcludeInfo(ctx, workDir)
@@ -619,7 +648,7 @@ func TestExcludeInfo_BareAndSymlinkedRoot(t *testing.T) {
 		bareDir := filepath.Join(t.TempDir(), "bare.git")
 		runTestGit(t, filepath.Dir(bareDir), "init", "--bare", bareDir)
 
-		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), bareDir)
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), bareDir)
 		if err != nil || inGit || isLinked || excludePath != "" {
 			t.Fatalf(
 				"ExcludeInfo(bare) = (path=%q, linked=%v, inGit=%v, err=%v), want non-worktree no-op",
@@ -646,7 +675,7 @@ func TestExcludeInfo_BareAndSymlinkedRoot(t *testing.T) {
 			t.Fatalf("symlink: %v", err)
 		}
 
-		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), linkDir)
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), linkDir)
 		if err != nil {
 			t.Fatalf("ExcludeInfo(symlink) error: %v", err)
 		}
@@ -689,7 +718,7 @@ func TestMissingGitFallbacks(t *testing.T) {
 	// Hide git from PATH to exercise missing-git fallbacks.
 	t.Setenv("PATH", "")
 
-	root, ok := gitx.RepoRoot(t.Context(), workDir)
+	root, ok := gitx.RepoRoot(testCtx(t), workDir)
 	if !ok || evalClean(t, root) != evalClean(t, workDir) {
 		t.Errorf(
 			"RepoRoot fallback = (%q, %v), want (%q, true)",
@@ -699,15 +728,15 @@ func TestMissingGitFallbacks(t *testing.T) {
 		)
 	}
 
-	if _, found := gitx.RepoRoot(t.Context(), filepath.Join(workDir, "nonexistent")); found {
+	if _, found := gitx.RepoRoot(testCtx(t), filepath.Join(workDir, "nonexistent")); found {
 		t.Errorf("RepoRoot fallback should return false for non-existent dir")
 	}
 
-	if _, found := gitx.RepoRoot(t.Context(), brokenSymlinkDir); found {
+	if _, found := gitx.RepoRoot(testCtx(t), brokenSymlinkDir); found {
 		t.Errorf("RepoRoot fallback should stop on broken .git symlink")
 	}
 
-	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), wtDir)
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), wtDir)
 	wtOK := err == nil && inGit && isLinked
 
 	if !wtOK {
@@ -729,7 +758,7 @@ func TestMissingGitFallbacks(t *testing.T) {
 		t.Errorf("fallback excludePath = %q, want %q", excludePath, wantExclude)
 	}
 
-	_, subLinked, subInGit, err := gitx.ExcludeInfo(t.Context(), subWorkDir)
+	_, subLinked, subInGit, err := gitx.ExcludeInfo(testCtx(t), subWorkDir)
 	subOK := err == nil && subInGit && !subLinked
 
 	if !subOK {
@@ -741,7 +770,7 @@ func TestMissingGitFallbacks(t *testing.T) {
 		)
 	}
 
-	if _, _, _, err := gitx.ExcludeInfo(t.Context(), danglingDir); err == nil {
+	if _, _, _, err := gitx.ExcludeInfo(testCtx(t), danglingDir); err == nil {
 		t.Errorf("ExcludeInfo fallback should reject dangling gitdir pointer")
 	}
 }
@@ -753,7 +782,7 @@ func TestMissingGitFallbacks_StandardAndNonGit(t *testing.T) {
 	// Hide git from PATH to exercise missing-git fallbacks.
 	t.Setenv("PATH", "")
 
-	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), workDir)
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), workDir)
 	wantExclude := filepath.Join(
 		evalClean(t, workDir),
 		".git",
@@ -773,7 +802,7 @@ func TestMissingGitFallbacks_StandardAndNonGit(t *testing.T) {
 		)
 	}
 
-	_, _, nonGitIn, err := gitx.ExcludeInfo(t.Context(), nonGitDir)
+	_, _, nonGitIn, err := gitx.ExcludeInfo(testCtx(t), nonGitDir)
 	if err != nil || nonGitIn {
 		t.Errorf("ExcludeInfo non-git fallback = (inGit=%v, err=%v), want (false, nil)", nonGitIn, err)
 	}
@@ -787,7 +816,7 @@ func TestMissingGitFallbacks_TrackedPaths(t *testing.T) {
 
 	relPaths := []string{".agents/skills/tracked", ".agents/skills/tracked", ".agents/skills/untracked"}
 
-	tracked, err := gitx.TrackedPaths(t.Context(), workDir, relPaths)
+	tracked, err := gitx.TrackedPaths(testCtx(t), workDir, relPaths)
 	if err != nil {
 		t.Fatalf("TrackedPaths fallback error: %v", err)
 	}
@@ -852,7 +881,7 @@ func TestTrackedPaths(t *testing.T) {
 		".",
 	}
 
-	got, err := gitx.TrackedPaths(t.Context(), workDir, inputs)
+	got, err := gitx.TrackedPaths(testCtx(t), workDir, inputs)
 	if err != nil {
 		t.Fatalf("TrackedPaths error: %v", err)
 	}
@@ -866,7 +895,7 @@ func TestTrackedPaths(t *testing.T) {
 		t.Errorf("TrackedPaths() = %v, want %v", got, want)
 	}
 
-	nonGitGot, err := gitx.TrackedPaths(t.Context(), t.TempDir(), []string{".agents/skills/any"})
+	nonGitGot, err := gitx.TrackedPaths(testCtx(t), t.TempDir(), []string{".agents/skills/any"})
 	if err != nil || len(nonGitGot) != 0 {
 		t.Errorf("TrackedPaths(non-git) = (%v, %v), want ([], nil)", nonGitGot, err)
 	}
@@ -877,14 +906,14 @@ func TestTrackedPaths_EmptyAndUntracked(t *testing.T) {
 
 	workDir := createTestWorkingRepo(t)
 
-	emptyGot, err := gitx.TrackedPaths(t.Context(), workDir, nil)
+	emptyGot, err := gitx.TrackedPaths(testCtx(t), workDir, nil)
 	emptyOK := err == nil && emptyGot != nil && len(emptyGot) == 0
 
 	if !emptyOK {
 		t.Errorf("TrackedPaths(nil) = (%#v, %v), want ([]string{}, nil)", emptyGot, err)
 	}
 
-	untrackedOnly, err := gitx.TrackedPaths(t.Context(), workDir, []string{".agents/skills/untracked-skill"})
+	untrackedOnly, err := gitx.TrackedPaths(testCtx(t), workDir, []string{".agents/skills/untracked-skill"})
 	untrackedOK := err == nil && untrackedOnly != nil && len(untrackedOnly) == 0
 
 	if !untrackedOK {
@@ -901,7 +930,7 @@ func TestTrackedPaths_RejectsUnsafePaths(t *testing.T) {
 		t.Run("reject_"+bad, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := gitx.TrackedPaths(t.Context(), workDir, []string{bad})
+			_, err := gitx.TrackedPaths(testCtx(t), workDir, []string{bad})
 			if !errors.Is(err, gitx.ErrInvalidSource) {
 				t.Errorf("TrackedPaths(%q) err = %v, want ErrInvalidSource", bad, err)
 			}
@@ -1144,7 +1173,7 @@ func runTestGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 
 	//nolint:gosec // test helper invokes git on local temp repos
-	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd := exec.CommandContext(testCtx(t), "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -1248,7 +1277,7 @@ func TestMissingGitFallbacks_SymlinkAndDotGitDir(t *testing.T) {
 
 	t.Setenv("PATH", t.TempDir())
 
-	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(t.Context(), linkDir)
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), linkDir)
 	if err != nil || !inGit || isLinked {
 		t.Fatalf(
 			"ExcludeInfo fallback(symlink) = (path=%q, linked=%v, inGit=%v, err=%v), want inGit=true",
@@ -1268,8 +1297,47 @@ func TestMissingGitFallbacks_SymlinkAndDotGitDir(t *testing.T) {
 		t.Fatalf("ExcludeInfo fallback(symlink) path = %q, want %q", excludePath, filepath.Join(wantReal, "exclude"))
 	}
 
-	_, _, inGitDotGit, err := gitx.ExcludeInfo(t.Context(), filepath.Join(workDir, ".git", "info"))
+	_, _, inGitDotGit, err := gitx.ExcludeInfo(testCtx(t), filepath.Join(workDir, ".git", "info"))
 	if err != nil || inGitDotGit {
 		t.Fatalf("ExcludeInfo fallback(.git/info) = (inGit=%v, err=%v), want (false, nil)", inGitDotGit, err)
+	}
+}
+
+func TestGitTimeout_NilFallsBackToProcessEnv(t *testing.T) {
+	t.Setenv(gitx.EnvGitTimeout, "5s")
+
+	got, err := gitx.GitTimeout(nil)
+	if err != nil {
+		t.Fatalf("GitTimeout(nil) unexpected error: %v", err)
+	}
+
+	if got != 5*time.Second {
+		t.Fatalf("GitTimeout(nil) = %v, want 5s", got)
+	}
+}
+
+func TestWithEnvLookup_NilContextAndNilGetenv(t *testing.T) {
+	t.Setenv(gitx.EnvGitTimeout, "notaduration")
+
+	// nil context must not panic and must preserve the supplied lookup.
+	//nolint:staticcheck // intentionally testing nil context fallback contract
+	derived := gitx.WithEnvLookup(nil, func(key string) string {
+		if key == gitx.EnvGitTimeout {
+			return "150ms"
+		}
+
+		return ""
+	})
+	if derived == nil {
+		t.Fatal("WithEnvLookup(nil, fn) returned nil context")
+	}
+
+	// nil getenv overrides a parent lookup and falls back to os.Getenv.
+	parent := gitx.WithEnvLookup(t.Context(), emptyEnv)
+	overridden := gitx.WithEnvLookup(parent, nil)
+
+	_, _, err := gitx.Fetch(overridden, t.TempDir(), "", filepath.Join(t.TempDir(), "out"))
+	if !errors.Is(err, gitx.ErrInvalidTimeout) {
+		t.Fatalf("Fetch with WithEnvLookup(parent, nil) err = %v, want ErrInvalidTimeout", err)
 	}
 }

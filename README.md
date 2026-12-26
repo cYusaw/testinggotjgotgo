@@ -194,7 +194,7 @@ ars add owner/repo --skill pdf --skill docx
 | Requirement | Detail |
 |---|---|
 | OS | Linux and macOS. The Nix flake publishes `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, `aarch64-darwin`. The Go code also builds and runs on Windows, with documented caveats around symlink creation (see [Troubleshooting](#17-troubleshooting)). |
-| Go | 1.27.4 or newer, if you build from source (`go.mod` pins `go 1.27.4`). |
+| Go | 1.27.5 or newer, if you build from source (`go.mod` pins `go 1.27.5`). |
 | Git | Required for remote skill sources and for the Nix test phase. |
 | Nix | Optional; required only for the Nix install routes and the development shell. Flakes must be enabled. |
 | CGO | Not required — the project is pure Go. |
@@ -302,9 +302,11 @@ ars path
 # prints the absolute path of the library home, e.g. /home/you/.ars
 ```
 
-The version string is compiled in (`internal/cli.Version`, default
-`0.1.0-dev`) and is **not** derived from git tags. The Nix flake injects the
-same value at link time.
+The version string is read from a single source of truth,
+`internal/cli/version.txt` (`0.1.0-dev`), and is **not** derived from git tags:
+`internal/cli` embeds it via `//go:embed` for `go build` / `go install`, and
+`flake.nix` reads the same file to set the Nix package version and inject
+`internal/cli.Version` via `-ldflags`.
 
 ---
 
@@ -2361,14 +2363,12 @@ for the foreign architectures).
 
 ### 19.5 Known environment quirks
 
-* A test in `internal/cli` asserts the default `editor` value and does not
-  isolate `EDITOR`. In a shell where `EDITOR` is set, `go test ./...` fails
-  for that test while the Nix `checkPhase` (a clean sandbox environment)
-  passes. Workaround for local runs: `env -u EDITOR go test ./...`.
-* `govulncheck ./...` reports vulnerabilities in the Go 1.27.4 standard
-  library that are fixed in 1.27.5+; the pinned toolchain is `1.27.4`.
-* The version string is hardcoded in two places (`internal/cli.Version` and
-  `flake.nix`) and is not derived from Git tags — a release must bump both.
+* The version string is stored in `internal/cli/version.txt` (shared by
+  `//go:embed` and `flake.nix`) and is not derived from Git tags — bump that
+  single file on release.
+* `flake.nix` overrides `nixpkgs`'s `go_1_27` (`1.27.4`) to `1.27.5` from
+  upstream source so `ars` builds and scans cleanly against `govulncheck`; this
+  override can be removed once `nixos-unstable` ships Go `1.27.5` or newer.
 * There is no CI configuration in the repository; `nix flake check` is the
   only automated gate.
 

@@ -1,11 +1,14 @@
 package inspect_test
 
 import (
+	"context"
 	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/gitx"
 
 	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/inspect"
@@ -45,7 +48,7 @@ func setupSyncedProject(t *testing.T) (string, string) {
 func assertStatusNextAction(t *testing.T, homeDir, projRoot, want string) inspect.StatusResult {
 	t.Helper()
 
-	res, err := inspect.Status(t.Context(), inspect.StatusOptions{HomeDir: homeDir, ProjectRoot: projRoot})
+	res, err := inspect.Status(testCtx(t), inspect.StatusOptions{HomeDir: homeDir, ProjectRoot: projRoot})
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
@@ -240,7 +243,7 @@ func TestStatusNextActionTiers1To4(t *testing.T) {
 	})
 }
 
-func TestStatusNextActionTiers5To8(t *testing.T) {
+func TestStatusNextActionTiers5To9(t *testing.T) {
 	t.Parallel()
 
 	t.Run("tier-5-stale-symlink", func(t *testing.T) {
@@ -308,7 +311,7 @@ func TestStatusNextActionTiers5To8(t *testing.T) {
 		assertStatusNextAction(t, homeDir, projRoot, "ars sync")
 	})
 
-	t.Run("tier-8-drifted-snapshot-added-and-removed", func(t *testing.T) {
+	t.Run("tier-9-drifted-snapshot-added-and-removed", func(t *testing.T) {
 		t.Parallel()
 
 		homeDir, projRoot := setupSyncedProject(t)
@@ -351,4 +354,10 @@ func TestStatusNextAction_CorruptIgnoreBlock(t *testing.T) {
 	if !res.Drift.GitHygieneStale {
 		t.Fatalf("expected GitHygieneStale=true on corrupt ignore block")
 	}
+}
+
+func testCtx(t *testing.T) context.Context {
+	t.Helper()
+
+	return gitx.WithEnvLookup(t.Context(), func(string) string { return "" })
 }

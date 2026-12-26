@@ -23,21 +23,6 @@ adds detail and cites code; where they conflict, the code is the truth.
 and the full user-facing CLI flag matrix (the CLI surface is defined by
 `internal/cli/cmd_*.go`; read those files).
 
-**Discrepancies found while writing this file** (code wins, `ARCHITECTURE.md`
-is stale on these points):
-
-- `ARCHITECTURE.md` states `internal/storelock` handles `ARS_LOCK_TIMEOUT`.
-  No such environment variable exists in the tree. The wait is the fixed
-  `fsx.DefaultLockTimeout = 5 * time.Second` (`internal/fsx/lock.go:24`),
-  and `storelock.Acquire` always passes it (`internal/storelock/storelock.go:19`).
-- `ARCHITECTURE.md` called the `ars status` next-action logic an "8-tier"
-  selection. `internal/inspect/status.go` produces **nine** non-empty
-  outcomes plus an empty default. (Fixed 2026-01: `ARCHITECTURE.md` and the
-  two `status.go` doc comments now say "9-tier". Treat the code as
-  authoritative and describe the precedence order rather than a tier count.)
-- `AGENTS.DEVELOPMENT.md` §2 lists the `internal/` packages but omits
-  `sourceurl` and `storelock`, both of which exist.
-
 ## 2. What `ars` Is, and the Core Domain Nouns
 
 `ars` is a local-first skill manager for AI coding agents. A *skill* is a
@@ -62,7 +47,7 @@ project entries are absolute symlinks to the store path, not to an inode.
 | --- | --- | --- | --- |
 | **skill** | A directory with `SKILL.md` + frontmatter, installable into the library. | `<home>/store/<skill>/` — a real directory, or a **symlink** to an external directory when the skill is `linked`. `SKILL.md` must sit directly in the skill directory. | `internal/skill/frontmatter.go`, `internal/library/discover.go` |
 | **store** | The single content store for all installed skills. | `<home>/store/` (mode `0700`). | `internal/schema/paths.go:31` (`StoreDir`), `internal/library/paths.go` |
-| **library home** | Root of all `ars`-owned global state. | `~/.ars`, overridable by `--home` then `ARS_HOME`. Mode `0700`. | `internal/cli/flags.go:116`, `internal/schema/rawjson.go:46` |
+| **library home** | Root of all `ars`-owned global state. | `~/.ars`, overridable by `--home` then `ARS_HOME`. Mode `0700`. | `internal/cli/flags.go:121`, `internal/schema/rawjson.go:46` |
 | **project** | Any directory containing an `ars.json` manifest. A project never owns skill content; it owns symlinks. | `<project-root>/ars.json`. Root discovery walks upward to the nearest ancestor with a **regular** `ars.json` (`project.FindProjectRoot`, `internal/project/root.go`). | `internal/schema/manifest.go:47` |
 | **target** | A project-relative directory into which active-skill symlinks are projected. | `<project-root>/<target>/<skill>` → absolute symlink to `<canonical home>/store/<skill>`. Targets are relative, must match `^[A-Za-z0-9._/-]+$`, may not contain empty/`.`/`..` segments, may not contain a `.git` segment, may not start with `-`. | `internal/naming/naming.go:146` (`NormalizeTargetPath`) |
 | **managed symlink** | A symlink inside a target whose parent directory resolves to the canonical store directory. | Absolute symlink; ownership is decided by comparing the symlink's *parent* against the store dir (never `EvalSymlinks` on the final segment, so `linked` skills stay managed). | `internal/fsx/symlink.go:121` (`ClassifyTargetEntry`), `:157` (`classifySymlinkTarget`) |
@@ -149,7 +134,7 @@ dependencies (production imports only), and its layer.
 | Package | Responsibility | Key exported surface | Allowed internal deps | Layer |
 | --- | --- | --- | --- | --- |
 | `cmd/ars` | Process entry point: installs signal cancellation, calls `cli.Run`, exits with its code. `cmd/ars/main.go:15`. | — | `cli` | L5 |
-| `internal/cli` | Flag parsing (interspersed, `--` terminator, no bundling), command dispatch, human + `--json` output, exit-code mapping, interactive picker, stdin `-` sentinel, signal handling. | `Run` (`root.go:89`), `ParseFlags`/`GlobalFlagDefs`/`ResolveGlobalOptions` (`flags.go`), `UsageError`/`RuntimeError`/`AbortError`/`FindingsError` (`errors.go`), `MutatingEnvelope`/`ErrorEnvelope`/`WriteJSON` (`json.go`), `RunPicker` (`picker.go`), `ReadSkillNamesFromStdin` (`stdin.go`), `WithSignalContext` (`signal_unix.go:32`, `signal_windows.go:31`), `Version` (`root.go:27`). | `budget`, `completion`, `doctor`, `fsx`, `gitx`, `inspect`, `library`, `lint`, `naming`, `project`, `schema`, `skillssh`, `syncer` | L4 |
+| `internal/cli` | Flag parsing (interspersed, `--` terminator, no bundling), command dispatch, human + `--json` output, exit-code mapping, interactive picker, stdin `-` sentinel, signal handling. | `Run` (`root.go:104`), `ParseFlags`/`GlobalFlagDefs`/`ResolveGlobalOptions` (`flags.go`), `UsageError`/`RuntimeError`/`AbortError`/`FindingsError` (`errors.go`), `MutatingEnvelope`/`ErrorEnvelope`/`WriteJSON` (`json.go`), `RunPicker` (`picker.go`), `ReadSkillNamesFromStdin` (`stdin.go`), `WithSignalContext` (`signal_unix.go:32`, `signal_windows.go:31`), `Version` (`root.go:33`). | `budget`, `completion`, `doctor`, `fsx`, `gitx`, `inspect`, `library`, `lint`, `naming`, `project`, `schema`, `skillssh`, `syncer` | L4 |
 | `internal/syncer` | Cross-domain orchestration above `library`, `project`, `doctor`: project reconciliation (`sync`), adoption (`init --adopt`), project-aware library mutations (`add`, `link`, `edit`, `restore`, `update`, `remove`, `import --move`), and `doctor --fix` execution under `storelock`. | `Sync` (`sync.go:135`), `InitWithAdopt` (`adopt.go:71`), `ApplyDoctorFixes` (`doctor_fix.go:24`), `Add`/`Link`/`Edit`/`Restore`/`Update`/`Remove`/`Import` (`library_impact.go`, `remove.go:23`, `import.go:21`). | `doctor`, `fsx`, `gitx`, `library`, `naming`, `project`, `schema`, `skill`, `storelock` | L3 |
 | `internal/library` | **Project-blind** central-library operations: `add`, `update`, `remove`, `import`, `new`, `link`, `edit`, `path`, staging and orphaned-staging cleanup, atomic store swaps, backups, restore, script execute-bit repair. Knows nothing about projects or targets. | `Add` (`add.go:141`), `Update` (`update.go`), `Remove` (`remove.go`), `Import`/`PrepareImport`/`CommitImportLocked` (`import.go`), `New`/`Link` (`author.go`), `Edit`/`ResolveEditor`/`SplitEditorCommand` (`editor.go`), `Restore` (`restore.go:67`), `SwapStoreEntry` (`swap.go:65`), `CaptureStoreSnapshot`/`VerifyStoreSnapshot`/`RemoveOrphanedStaging` (`staging.go`), `DiscoverSkills` (`discover.go`), `FixScriptPermissions` (`fix_scripts.go`), `ListBackups`/`PruneBackups`/`SelectBackup` (`backup.go`), plus the typed errors in `errors.go`. | `fsx`, `gitx`, `naming`, `schema`, `skill`, `storelock` | L2 |
 | `internal/project` | Project root discovery, project registry, locked config/manifest/profile/target/activation mutations, active-set resolution, atomic managed-symlink operations, Git-ignore hygiene. | `FindProjectRoot`/`CanonicalRoot` (`root.go`), `Init` (`init.go`), `Enable`/`Disable`/`PreflightEnable`/`PreflightDisable` (`activate.go:200`/`:270`), `RunActivateMutationLocked`/`RunProfileMutationLocked`/`RunTargetsMutationLocked`/`MutateConfig`/`MutateProjectIgnoreMode` (`config_ops.go`), `RefreshGitHygiene`/`IsGitHygieneStale` (`hygiene.go:67`/`:134`), `LinkSkillsToTargets`/`UnlinkSkillsFromTargets`/`CreateTargetSymlink`/`RepairManagedSymlink`/`UnlinkManagedSymlink` (`symlinks.go`), `ResolveActive`/`ResolveIgnoreMode`/`SyncManifestSources` (`resolve.go`), `RegisterProject`/`AllProjects`/`ReferencingProjects`/`PruneStaleProjects` (`registry.go`), `ListTargets`/`AddTargets`/`RemoveTargets` (`targets.go`), `CreateProfile`/`AddProfileSkills`/`RemoveProfileSkills`/`DeleteProfile`/`ListProfiles`/`ShowProfile` (`profile.go`), `ErrNotInProject`/`ErrManifestExists`/`ErrCorruptIgnoreBlock`. | `fsx`, `gitx`, `naming`, `schema`, `storelock` | L2 |
@@ -161,7 +146,7 @@ dependencies (production imports only), and its layer.
 | `internal/budget` | Read-only metadata token usage calculation, budget deltas, number formatting, heaviest-skill ranking. | `Calculate` (`budget.go`), `Options`, `Result`/`SkillUsage`, `ResolveMaxMetadataTokens`, `HeaviestSkills`, `CalculateDelta`/`FormatDelta` (`delta.go`), `FormatCommaInt`, `DefaultBarWidth`. | `fsx`, `schema`, `skill` | L2 |
 | `internal/storelock` | Shared advisory library lock acquisition (`<homeDir>/.lock`). | `Acquire(ctx, homeDir, cmd) (*fsx.Lock, error)`. | `fsx`, `schema` | L1 |
 | `internal/schema` | Raw-map JSON persistence preserving unknown keys, deterministic formatting, `schemaVersion` guards, non-colliding migration backups, config key mutation helpers, editor precedence, centralized on-disk layout names/canonical path helpers. | `CurrentSchemaVersion` (`rawjson.go:33`), `ErrCorruptJSON`/`ErrUnsupportedSchemaVersion`/`UnsupportedVersionError`, `BackupBeforeMigration` (`rawjson.go:95`), `Config`/`LoadConfig`/`SaveConfig` (`config.go`), `AllConfigKeys`/`SetConfigKey`/`AddConfigKey`/`RemoveConfigKey`/`UnsetConfigKey`/`ResolveConfigValue`/`ResolveEditor`/`EnvOverrides`/`ParseArrayInput` (`config_ops.go`), `Manifest`/`LoadManifest`/`SaveManifest` (`manifest.go`), `LockFile`/`LockEntry`/`BackupEntry`/`LoadLockFile`/`SaveLockFile` (`lock.go`), `ProjectsFile` (`projects.go`), path constants/helpers (`paths.go`). | `fsx`, `naming`, `sourceurl` | L1 |
-| `internal/gitx` | Hardened `git` subprocess execution (sanitized env, disabled hooks/ext transport/submodules, bounded output buffers, timeouts) and remote source parsing. | `ParseSource` (`source.go:69`), `ValidateManifestSource` (`source.go:111`), `CanonicalRepoURL`, `ValidateRef`, `Fetch`/`DefaultBranch`/`RepoRoot`/`ExcludeInfo`/`TrackedPaths` (`runner.go`), `SourceError`, `ErrInvalidTimeout`/`ErrGitUnavailable`/`ErrGitFailed` (`errors.go`). | `fsx`, `naming`, `sourceurl` | L1 |
+| `internal/gitx` | Hardened `git` subprocess execution (sanitized env, disabled hooks/ext transport/submodules, bounded output buffers, timeouts) and remote source parsing. | `ParseSource` (`source.go:69`), `ValidateManifestSource` (`source.go:111`), `CanonicalRepoURL`, `ValidateRef`, `WithEnvLookup`/`GitTimeout`/`Fetch`/`DefaultBranch`/`RepoRoot`/`ExcludeInfo`/`TrackedPaths` (`runner.go`), `SourceError`, `ErrInvalidTimeout`/`ErrGitUnavailable`/`ErrGitFailed` (`errors.go`). | `fsx`, `naming`, `sourceurl` | L1 |
 | `internal/sourceurl` | Pure leaf URL/shorthand/SCP/host/path/ref validation shared by `schema` and `gitx` (zero disk/exec I/O). | `ValidateRemoteURL`, `ValidateSCPURL`, `ValidateRef`, `SplitShorthandRef`, `ValidateSubpath`, `ValidateGitHubSegment`, `HasExplicitScheme`, `ErrInvalid`. | `naming` | L1 |
 | `internal/skill` | `SKILL.md` YAML frontmatter parsing (`go.yaml.in/yaml/v3`), lint-clean scaffolding, deterministic token estimation (`ceil(bytes / 4)`). | `ParseSkillMD`/`ParsedSkill`/`FrontmatterError`/`ErrInvalidFrontmatter` (`frontmatter.go`), `RenderScaffold` (`scaffold.go`), `EstimateTokens`/`EstimateMetadataTokens`/`EstimateBodyTokens`/`EstimateReferencesTokens` (`tokens.go`). | — (external: `yaml/v3`) | L0 |
 | `internal/fsx` | OS-level filesystem safety primitives: atomic file replacement, canonical path helpers, `os.Root`-contained tree validation/copy/read, `SKILL.md` presence checks, SHA-256 directory hashing, unified directory diffs, advisory file locks, symlink classification. | `WriteFileAtomic` (`atomic.go:48`), `ValidateSkillTree`/`CopyDirContained`/`ReadFileContained`/`OpenOrCreateContained` (`contain.go`), `HashSkillDir`/`IsNoiseEntry` (`hash.go`), `DiffDirs` (`diff.go`), `AcquireLock`/`TryLock`/`TryLockExisting`/`LockTimeoutError`/`LockMeta` (`lock.go:244`), `ClassifyTargetEntry`/`UnlinkOnly`/`CheckSymlinkCapability` (`symlink.go`), `CanonicalPath`/`CanonicalParentPath`. | — (stdlib only) | L0 |
@@ -225,7 +210,7 @@ internal test files (same package name).
 | Caller | May call | Must not |
 | --- | --- | --- |
 | `cmd/ars` | `cli.Run`, `cli.WithSignalContext` | anything else |
-| `cli` | any L0–L3 package's exported API | touch `os.Stdin/Stdout/Stderr` directly (streams are injected); read env vars outside `cli.ResolveGlobalOptions`, `cli.GlobalOptions.ColorEnabled`, `schema.EnvOverrides`, and the `skillssh` base-URL/timeout lookups in `internal/cli/cmd_find.go:79-80` |
+| `cli` | any L0–L3 package's exported API | touch `os.Stdin/Stdout/Stderr` directly (streams are injected); call `os.Getenv` directly in command handlers (use `env.getenv`, injected via `runOptions.getenv`) |
 | `syncer` | `library`, `project`, `doctor`, `storelock`, `gitx`, `schema`, `fsx`, `naming`, `skill` | call `cli`; duplicate `library`'s store logic; mutate project state from `library` |
 | `library` | `fsx`, `gitx`, `naming`, `schema`, `skill`, `storelock` | import `project` or `syncer`; know what a target is |
 | `project` | `fsx`, `gitx`, `naming`, `schema`, `storelock` | import `library` or `syncer`; mutate store contents |
@@ -260,7 +245,7 @@ exists precisely so `internal/library` does not have to import
 | Anti-pattern | How `ars` avoids it |
 | --- | --- |
 | Circular imports | The DAG in §3.3 has no cycles; cross-layer needs are resolved by `syncer` (L3) or by the CLI (L4). Test-only cycles are broken by switching to an external test package. |
-| Shared mutable state | No package-level mutable variables. Configurable behaviour is passed as an explicit `Options` struct with function fields (`Now func() time.Time`, `FetchFunc`, `BeforeLockHook`, `CheckSymlink`, `SelectCandidates`, `ReviewRemote`, `ConflictResolverFunc`). The registries that exist are immutable and exposed via copy-returning accessors: `naming.allLintRuleIDs`, `naming.allDoctorCheckIDs`, `schema.allConfigKeys`, `schema.trackedEnvVars` (all returned via `slices.Clone`/copies). Other unexported package vars (`cli.configSubcommands`, `cli.targetsSubcommands`, `cli.profileSubcommands`, `lint.markdownParser`, `project.gitignoreSegmentEscaper`) are immutable too. `cli.Version` is the one mutable package var, overwritten at link time via `-ldflags`. |
+| Shared mutable state | No package-level mutable variables. Configurable behaviour is passed as an explicit `Options` struct with function fields (`Now func() time.Time`, `FetchFunc`, `BeforeLockHook`, `CheckSymlink`, `SelectCandidates`, `ReviewRemote`, `ConflictResolverFunc`). The registries that exist are immutable and exposed via copy-returning accessors: `naming.allLintRuleIDs`, `naming.allDoctorCheckIDs`, `schema.allConfigKeys`, `schema.trackedEnvVars` (all returned via `slices.Clone`/copies). Other unexported package vars (`cli.configSubcommands`, `cli.targetsSubcommands`, `cli.profileSubcommands`, `lint.markdownParser`, `project.gitignoreSegmentEscaper`) are immutable too. `cli.Version` defaults from the embedded `internal/cli/version.txt` (shared with `flake.nix`) and can be overridden at link time via `-ldflags`. |
 | One implementation hidden behind a single-implementation interface | Domain packages expose concrete structs and plain functions (`project.LinkSkillsToTargets`, `library.SwapStoreEntry`). The only interface-shaped seams are function-typed options fields used for test injection. |
 | Project-blind vs project-aware confusion | `library` never imports `project`. Anything needing both goes through `syncer`. `internal/library` operations take a `HomeDir`; `internal/project` operations take a `ProjectRoot` **and** a `HomeDir`. |
 | Writing JSON by hand and losing unknown keys | All persistence flows through `internal/schema`'s raw-map path (`map[string]jsontext.Value`) so unknown top-level and nested keys survive round-trips. |
@@ -285,9 +270,9 @@ exists precisely so `internal/library` does not have to import
 3. Write `fooCommandSpec() commandSpec` returning the spec:
    `name`, `aliases`, `summary`, `usage`, `flags []FlagDef`, `run func(ctx, *runEnv, *ParsedFlags) error`.
    `usage` is the verbatim usage line shown by `ars help foo`.
-4. Register it in `defaultRegistry()` — `internal/cli/root.go:142`. The map key
+4. Register it in `defaultRegistry()` — `internal/cli/root.go:165`. The map key
    is the canonical name; aliases live in `spec.aliases` and are matched by
-   `lookupCommand` (`root.go:646`). Hidden commands set `hidden: true`.
+   `lookupCommand` (`root.go:669`). Hidden commands set `hidden: true`.
 5. Implement `runFoo`. Rules:
    - Resolve the home directory with `resolveHomeDir(env.global)`
      (`internal/cli/cmd_config.go`).
@@ -299,7 +284,7 @@ exists precisely so `internal/library` does not have to import
      `env.stderr`.
    - Return `*UsageError` for invalid invocation, `*RuntimeError` for I/O
      failures, `*FindingsError` for "completed but with findings",
-     `*AbortError` for a user abort. `handleCommandError` (`root.go:466`) maps
+     `*AbortError` for a user abort. `handleCommandError` (`root.go:489`) maps
      them to exit codes.
    - Human output goes to `env.stdout`; diagnostics and `warning:` lines go to
      `env.stderr`. Under `--json` write the payload to stdout via
@@ -433,7 +418,7 @@ Project-scoped keys (`ars.json`):
 ### 5.6 Add an environment variable
 
 1. Read it where it belongs, with a **bounded, positive** value:
-   - `ARS_GIT_TIMEOUT` → `internal/gitx/runner.go` `GitTimeout()`; parsed with
+   - `ARS_GIT_TIMEOUT` → `internal/gitx/runner.go` `GitTimeout(getenv)` (fed via `WithEnvLookup(ctx, getenv)` from `runEnv.getenv`); parsed with
      `time.ParseDuration`, default 60s, `ErrInvalidTimeout` on a non-positive
      value.
    - `ARS_HTTP_TIMEOUT` → `internal/skillssh/client.go` `ParseTimeout`;
@@ -442,7 +427,7 @@ Project-scoped keys (`ars.json`):
      default `https://skills.sh`, HTTPS-only except loopback.
    - `ARS_EDITOR` → `internal/schema/config_ops.go` `ResolveEditor` — highest
      precedence for the `editor` key.
-   - `ARS_HOME` → `internal/cli/flags.go:116` (`cmp.Or(parsed.Strings["home"], os.Getenv("ARS_HOME"))`).
+   - `ARS_HOME` → `internal/cli/flags.go` (`cmp.Or(parsed.Strings["home"], getenv("ARS_HOME"))`, fed by `runEnv.getenv`).
 2. To make it visible in `ars config list`, add it to `trackedEnvVars`
    (`internal/schema/config_ops.go:109-116`). `schema.EnvOverrides` reports
    only **non-empty** values for that fixed list.
@@ -450,7 +435,7 @@ Project-scoped keys (`ars.json`):
    `internal/gitx/runner.go` (`sanitizedGitEnv`) so it cannot redirect the
    subprocess.
 4. `NO_COLOR` / `TERM` are read in `cli.GlobalOptions.ColorEnabled`
-   (`internal/cli/flags.go:134`); note that no command currently emits ANSI
+   (`internal/cli/flags.go:140`); note that no command currently emits ANSI
    escapes, so `ColorEnabled` currently has no callers.
 
 ## 6. Core Execution Flows
@@ -461,25 +446,25 @@ Project-scoped keys (`ars.json`):
 cmd/ars/main.go:15  main()
   └─ cli.WithSignalContext(context.Background())     internal/cli/signal_unix.go:32
   └─ cli.Run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
-       internal/cli/root.go:89
+       internal/cli/root.go:104
        ├─ signalExitCode(ctx)                       (pre-dispatch signal check)
-       ├─ runWithOptions → build runEnv{stdin,stdout,stderr,stdinIsTTY,stdoutIsTTY,registry}
-       │    └─ defaultRegistry()                     internal/cli/root.go:142
-       ├─ dispatch(ctx, env, args)                  internal/cli/root.go:188
-       │    ├─ extractCommandName(args)             internal/cli/root.go:369
+       ├─ runWithOptions → build runEnv{stdin,stdout,stderr,stdinIsTTY,stdoutIsTTY,getenv,registry}
+       │    └─ defaultRegistry()                     internal/cli/root.go:165
+       ├─ dispatch(ctx, env, args)                  internal/cli/root.go:211
+       │    ├─ extractCommandName(args)             internal/cli/root.go:392
        │    │    (first non-flag token; skips the value of a value-taking global flag)
-       │    ├─ lookupCommand(registry, name)        internal/cli/root.go:646
+       │    ├─ lookupCommand(registry, name)        internal/cli/root.go:669
        │    ├─ defs := append(GlobalFlagDefs(), spec.flags...)
-       │    ├─ ParseFlags(rest, defs)               internal/cli/flags.go:160
-       │    ├─ ResolveGlobalOptions(parsed)         internal/cli/flags.go:94
-       │    ├─ global.Help → dispatchCommandHelp    internal/cli/root.go:277
+       │    ├─ ParseFlags(rest, defs)               internal/cli/flags.go:170
+       │    ├─ ResolveGlobalOptions(parsed, getenv) internal/cli/flags.go:95
+       │    ├─ global.Help → dispatchCommandHelp    internal/cli/root.go:300
        │    ├─ global.Version → writeVersionOutput   (command not run)
        │    └─ spec.run(ctx, env, parsed)           (per-command handler)
        ├─ signalExitCode(ctx)                       (post-dispatch signal check)
-       └─ handleCommandError(ctx, env, err, jsonMode)   internal/cli/root.go:466
+       └─ handleCommandError(ctx, env, err, jsonMode)   internal/cli/root.go:489
 ```
 
-Exit-code mapping (`internal/cli/errors.go:9-21`, applied in `root.go:466`):
+Exit-code mapping (`internal/cli/errors.go:9-21`, applied in `root.go:489`):
 
 | Error | Exit | Envelope? |
 | --- | --- | --- |
@@ -794,7 +779,7 @@ Two layers:
    Domain errors are classified with `errors.AsType[*T]` (Go 1.26+ `errors`
    generic API, used throughout the repo).
 2. **CLI → exit code** — a single function, `handleCommandError`
-   (`internal/cli/root.go:466`). It checks, in order:
+   (`internal/cli/root.go:489`). It checks, in order:
    `signalExitCode` → `ErrEmptyStdinSelection` → `*AbortError` →
    `*FindingsError` → `*reportedExitError` → `*UsageError` → `*RuntimeError` →
    default (any other error → exit 1).
@@ -832,10 +817,10 @@ Exit codes are constants in `internal/cli/errors.go:9-21`:
 ### 9.1 Stream injection
 
 `cli.Run(ctx, args, stdin, stdout, stderr)` injects all three streams;
-`internal/cli` never touches `os.Stdin/Stdout/Stderr`. TTY detection is
-overridable via `runOptions.stdinIsTTY` / `stdoutIsTTY`; when the override is
-nil, `resolveTTY` (`internal/cli/root.go:123`) falls back to
-`os.ModeCharDevice` detection on an `*os.File`.
+`internal/cli` never touches `os.Stdin/Stdout/Stderr`. TTY detection and
+environment lookups are overridable via `runOptions.stdinIsTTY` / `stdoutIsTTY`
+and `runOptions.getenv`; nil TTY pointers fall back to `os.ModeCharDevice`
+detection on an `*os.File`, and a nil `getenv` falls back to `os.Getenv`.
 
 | Test helper | File | Behaviour |
 | --- | --- | --- |
@@ -863,9 +848,6 @@ and runs it with a fully sanitized environment:
 | `snapshotDirTree(root)` | Captures mode/size/mtime/symlink-target for every entry — used to assert that `--dry-run` mutates **nothing**. |
 | `assertSymlinkTarget` / `assertPathNotExist` / `assertNoANSI` | Symlink and output assertions. |
 
-`internal/cli/e2e_helpers_test.go:TestMain` also unsets the host `ARS_EDITOR`
-so an ambient editor cannot change config resolution in parallel tests.
-
 ### 9.3 Package-level test helpers
 
 | Location | Helpers |
@@ -888,11 +870,9 @@ repo-specific and easy to get wrong:
   `//nolint:paralleltest // <reason>` comment.
 - Git tests must use local bare/working repositories inside `t.TempDir()`.
   Never hit the network in unit or integration tests.
-- Env-dependent tests must isolate the variable they depend on. A known gap:
-  `internal/cli/cmd_config_test.go` (`TestConfigCLIHardenedBehaviors`) isolates
-  `ARS_HOME` but not `EDITOR`, so an ambient `EDITOR` makes it fail outside the
-  Nix sandbox. Prefer `t.Setenv("EDITOR", "")` in any test that asserts on
-  editor resolution.
+- Env-dependent CLI tests inject a deterministic `getenv` lookup via
+  `runOptions.getenv` (`emptyEnv` or `mapEnv`), keeping them isolated from
+  ambient host variables while remaining compatible with `t.Parallel()`.
 - Tests that need a higher-layer import use the external test package name
   (`package library_test`, `package doctor_test`) to avoid an import cycle.
 
@@ -1103,9 +1083,9 @@ Task-oriented map. "Read" = open and read in full before editing.
 
 | Task | Package | File / symbol |
 | --- | --- | --- |
-| Add or change a top-level command | `cli` | `internal/cli/root.go:142` (`defaultRegistry`), `internal/cli/cmd_<name>.go` |
+| Add or change a top-level command | `cli` | `internal/cli/root.go:165` (`defaultRegistry`), `internal/cli/cmd_<name>.go` |
 | Change global flag parsing or semantics | `cli` | `internal/cli/flags.go` (`ParseFlags`, `GlobalFlagDefs`, `ResolveGlobalOptions`) |
-| Change exit-code mapping | `cli` | `internal/cli/errors.go:9`, `internal/cli/root.go:466` (`handleCommandError`) |
+| Change exit-code mapping | `cli` | `internal/cli/errors.go:9`, `internal/cli/root.go:489` (`handleCommandError`) |
 | Change JSON output shapes | `cli` | `internal/cli/json.go` (`MutatingEnvelope`, `ErrorEnvelope`, `WriteJSON`) |
 | Change the interactive picker | `cli` | `internal/cli/picker.go` (`RunPicker`) |
 | Change the `-` stdin sentinel behaviour | `cli` | `internal/cli/stdin.go` (`ReadSkillNamesFromStdin`) |
@@ -1166,7 +1146,7 @@ Task-oriented map. "Read" = open and read in full before editing.
 | --- | --- |
 | `AGENTS.md` | Universal engineering rules. |
 | `AGENTS.DEVELOPMENT.md` | Nix-only build/lint/test workflow, dependency rules, test isolation rules. |
-| `ARCHITECTURE.md` | Narrative architecture overview, safety invariants, key execution flows (note the two discrepancies listed in §1). |
+| `ARCHITECTURE.md` | Narrative architecture overview, safety invariants, key execution flows. |
 | `AGENTS.PROJECT.md` | This document. |
 | `.agents/skills/` | Vendored agent skills (`golang-*`, `nix-*`, `use-modern-go`, `code-design-principles`, …). |
 | `.golangci.yml` | Linter set and settings — read it before adding code that a linter might reject (`godot`, `errname`, `wsl_v5`, `funlen`, `gocyclo`, `paralleltest`, `thelper`, `usetesting`, `nolintlint`). |

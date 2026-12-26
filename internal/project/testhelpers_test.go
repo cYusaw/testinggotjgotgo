@@ -1,11 +1,14 @@
 package project
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/not-lucky/ars/internal/gitx"
 )
 
 const (
@@ -79,7 +82,7 @@ func createTestStoreSkill(t *testing.T, homeDir, name string) string {
 func runGitForTest(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 
-	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper runs git with static test args
+	cmd := exec.CommandContext(testCtx(t), "git", args...) //nolint:gosec // test helper runs git with static test args
 	cmd.Dir = dir
 
 	cmd.Env = append(
@@ -105,4 +108,10 @@ func initGitRepoForTest(t *testing.T, dir string) {
 	mustWriteFile(t, filepath.Join(dir, "README.md"), "hello\n")
 	runGitForTest(t, dir, "add", "README.md")
 	runGitForTest(t, dir, "commit", "-m", "initial")
+}
+
+func testCtx(t *testing.T) context.Context {
+	t.Helper()
+
+	return gitx.WithEnvLookup(t.Context(), func(string) string { return "" })
 }

@@ -151,7 +151,7 @@ func TestListEmptyStore(t *testing.T) {
 
 	homeDir := t.TempDir()
 
-	res, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir})
+	res, err := inspect.List(testCtx(t), inspect.ListOptions{HomeDir: homeDir})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestListStateAndProvenance(t *testing.T) {
 	homeDir, projRoot := setupListFixture(t)
 
 	// Outside project: state must serialize as JSON null.
-	outside, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir})
+	outside, err := inspect.List(testCtx(t), inspect.ListOptions{HomeDir: homeDir})
 	if err != nil {
 		t.Fatalf("List outside: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestListStateAndProvenance(t *testing.T) {
 		t.Fatalf("outside state = %#v, want nil", decoded.Skills[0]["state"])
 	}
 
-	inside, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir, ProjectRoot: projRoot})
+	inside, err := inspect.List(testCtx(t), inspect.ListOptions{HomeDir: homeDir, ProjectRoot: projRoot})
 	if err != nil {
 		t.Fatalf("List inside: %v", err)
 	}
@@ -313,7 +313,7 @@ func TestListMultiProfileProvenanceAndCleanGitNoise(t *testing.T) {
 	m.Profiles = []string{testProfileWeb, testProfileCore}
 	saveTestManifest(t, homeDir, projRoot, m)
 
-	res, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir, ProjectRoot: projRoot})
+	res, err := inspect.List(testCtx(t), inspect.ListOptions{HomeDir: homeDir, ProjectRoot: projRoot})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -408,7 +408,7 @@ func TestListFilters(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := inspect.List(t.Context(), tt.opts)
+			got, err := inspect.List(testCtx(t), tt.opts)
 			if err != nil {
 				t.Fatalf("List(%s): %v", tt.name, err)
 			}
@@ -450,7 +450,7 @@ func TestListSortAndReverseTieBreaker(t *testing.T) {
 func assertListOrder(t *testing.T, opts inspect.ListOptions, want []string) {
 	t.Helper()
 
-	res, err := inspect.List(t.Context(), opts)
+	res, err := inspect.List(testCtx(t), opts)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -480,13 +480,13 @@ func TestListValidationErrorsAndCorruptEmptyStore(t *testing.T) {
 		{HomeDir: homeDir, Kind: "invalid"},
 		{HomeDir: homeDir, SortBy: "invalid"},
 	} {
-		_, err := inspect.List(t.Context(), opts)
+		_, err := inspect.List(testCtx(t), opts)
 		if _, ok := errors.AsType[*inspect.InvalidFilterError](err); !ok {
 			t.Fatalf("List(%+v) err = %v, want *InvalidFilterError", opts, err)
 		}
 	}
 
-	_, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: homeDir, Profiles: []string{"cor"}})
+	_, err := inspect.List(testCtx(t), inspect.ListOptions{HomeDir: homeDir, Profiles: []string{"cor"}})
 
 	profErr, ok := errors.AsType[*project.UnknownProfileError](err)
 	if !ok || !slices.Contains(profErr.Suggestions, testProfileCore) {
@@ -501,7 +501,7 @@ func TestListValidationErrorsAndCorruptEmptyStore(t *testing.T) {
 		t.Fatalf("write corrupt manifest: %v", err)
 	}
 
-	if _, err := inspect.List(t.Context(), inspect.ListOptions{HomeDir: emptyHome, ProjectRoot: corruptProj}); err == nil {
+	if _, err := inspect.List(testCtx(t), inspect.ListOptions{HomeDir: emptyHome, ProjectRoot: corruptProj}); err == nil {
 		t.Fatalf("expected error on corrupt ars.json with empty store, got nil")
 	}
 }

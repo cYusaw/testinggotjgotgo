@@ -55,6 +55,7 @@ func runCLIInspect(t *testing.T, args []string, stdin string, stdinTTY, stdoutTT
 		stderr:      &stderr,
 		stdinIsTTY:  new(stdinTTY),
 		stdoutIsTTY: new(stdoutTTY),
+		getenv:      emptyEnv,
 	})
 
 	return code, stdout.String(), stderr.String()
@@ -580,9 +581,10 @@ func TestCLILiveEditAcrossProjects(t *testing.T) {
 }
 
 func TestCLINoColorEnv(t *testing.T) {
-	t.Setenv("NO_COLOR", "1")
+	t.Parallel()
 
 	homeDir, projRoot := setupCLIInspectProject(t)
+	env := mapEnv(map[string]string{testEnvNoColor: "1"})
 
 	for _, args := range [][]string{
 		{testFlagHome, homeDir, testFlagCwd, projRoot, backupsSubList},
@@ -590,11 +592,21 @@ func TestCLINoColorEnv(t *testing.T) {
 		{testFlagHome, homeDir, testFlagCwd, projRoot, testCmdStatus},
 		{testFlagHome, homeDir, testCmdProjects},
 	} {
-		code, out, errOut := runCLIInspect(t, args, "", false, true)
+		var stdout, stderr bytes.Buffer
+
+		code := runWithOptions(t.Context(), args, runOptions{
+			stdin:       strings.NewReader(""),
+			stdout:      &stdout,
+			stderr:      &stderr,
+			stdinIsTTY:  new(false),
+			stdoutIsTTY: new(true),
+			getenv:      env,
+		})
 		if code != ExitOK {
-			t.Fatalf("NO_COLOR %v exit = %d, want 0 (stderr=%s)", args, code, errOut)
+			t.Fatalf("NO_COLOR %v exit = %d, want 0 (stderr=%s)", args, code, stderr.String())
 		}
 
+		out, errOut := stdout.String(), stderr.String()
 		if strings.Contains(out, "\x1b[") || strings.Contains(errOut, "\x1b[") {
 			t.Fatalf("NO_COLOR %v emitted ANSI escapes: stdout=%q stderr=%q", args, out, errOut)
 		}

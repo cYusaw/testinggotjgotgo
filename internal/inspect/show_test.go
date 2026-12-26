@@ -72,7 +72,7 @@ func TestShowMetadataJSONAndExcludesOverlap(t *testing.T) {
 
 	homeDir, projRoot := setupShowFixture(t)
 
-	outRes, err := inspect.Show(t.Context(), inspect.ShowOptions{HomeDir: homeDir, Skill: "alpha-skill"})
+	outRes, err := inspect.Show(testCtx(t), inspect.ShowOptions{HomeDir: homeDir, Skill: "alpha-skill"})
 	if err != nil {
 		t.Fatalf("Show outside: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestShowMetadataJSONAndExcludesOverlap(t *testing.T) {
 		t.Fatalf("expected non-zero reference tokens")
 	}
 
-	inRes, err := inspect.Show(t.Context(), inspect.ShowOptions{HomeDir: homeDir, ProjectRoot: projRoot, Skill: "alpha-skill"})
+	inRes, err := inspect.Show(testCtx(t), inspect.ShowOptions{HomeDir: homeDir, ProjectRoot: projRoot, Skill: "alpha-skill"})
 	if err != nil {
 		t.Fatalf("Show inside: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestShowMetadataJSONAndExcludesOverlap(t *testing.T) {
 	}
 
 	// Unknown skill returns fuzzy suggestions.
-	_, err = inspect.Show(t.Context(), inspect.ShowOptions{HomeDir: homeDir, Skill: "alpha-skil"})
+	_, err = inspect.Show(testCtx(t), inspect.ShowOptions{HomeDir: homeDir, Skill: "alpha-skil"})
 
 	unknownErr, ok := errors.AsType[*inspect.UnknownSkillError](err)
 	if !ok || !slices.Contains(unknownErr.Suggestions, "alpha-skill") {
@@ -158,7 +158,7 @@ func TestShowAllKindsAndProjectStates(t *testing.T) {
 	m.Disabled = []string{"local-skill"}
 	saveTestManifest(t, homeDir, projRoot, m)
 
-	gitRes, err := inspect.Show(t.Context(), inspect.ShowOptions{HomeDir: homeDir, ProjectRoot: projRoot, Skill: "git-skill"})
+	gitRes, err := inspect.Show(testCtx(t), inspect.ShowOptions{HomeDir: homeDir, ProjectRoot: projRoot, Skill: "git-skill"})
 	if err != nil {
 		t.Fatalf("Show git-skill: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestShowAllKindsAndProjectStates(t *testing.T) {
 
 	assertShowJSONHasKeys(t, gitRes, []string{"source", "subpath", "ref", "commit", "pinned", "originalName", testJSONCurrentProject})
 
-	localRes, err := inspect.Show(t.Context(), inspect.ShowOptions{HomeDir: homeDir, ProjectRoot: projRoot, Skill: "local-skill"})
+	localRes, err := inspect.Show(testCtx(t), inspect.ShowOptions{HomeDir: homeDir, ProjectRoot: projRoot, Skill: "local-skill"})
 	if err != nil {
 		t.Fatalf("Show local-skill: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestShowAllKindsAndProjectStates(t *testing.T) {
 
 	assertShowJSONHasKeys(t, localRes, []string{"sourcePath", testJSONCurrentProject})
 
-	linkedRes, err := inspect.Show(t.Context(), inspect.ShowOptions{HomeDir: homeDir, ProjectRoot: projRoot, Skill: "linked-skill"})
+	linkedRes, err := inspect.Show(testCtx(t), inspect.ShowOptions{HomeDir: homeDir, ProjectRoot: projRoot, Skill: "linked-skill"})
 	if err != nil {
 		t.Fatalf("Show linked-skill: %v", err)
 	}
@@ -300,7 +300,7 @@ func TestShowAndReadDanglingOrMissingStore(t *testing.T) {
 		t.Fatalf("ReadSkillFile(deleted-dir) err = %v, want *MissingStoreDirError", err)
 	}
 
-	showRes, err := inspect.Show(t.Context(), inspect.ShowOptions{HomeDir: homeDir, Skill: "broken-link"})
+	showRes, err := inspect.Show(testCtx(t), inspect.ShowOptions{HomeDir: homeDir, Skill: "broken-link"})
 	if err != nil || showRes.Lint.ErrorCount == 0 {
 		t.Fatalf("Show(broken-link) = (%d errors, %v), want >=1 error and nil err", showRes.Lint.ErrorCount, err)
 	}

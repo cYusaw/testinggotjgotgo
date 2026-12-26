@@ -168,7 +168,7 @@ func TestEditNoOpAndHashUpdatePolicy(t *testing.T) {
 	t0 := time.Date(2026, 3, 15, 10, 0, 0, 0, time.UTC)
 	t1 := t0.Add(time.Hour)
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir:     homeDir,
 		Name:        "authored-skill",
 		Description: "Authored skill description.",
@@ -179,7 +179,7 @@ func TestEditNoOpAndHashUpdatePolicy(t *testing.T) {
 
 	noopScript := writeEditorScript(t, "#!/bin/sh\nexit 0\n")
 
-	res, err := library.Edit(t.Context(), library.EditOptions{
+	res, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "authored-skill",
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
@@ -204,7 +204,7 @@ func TestEditNoOpAndHashUpdatePolicy(t *testing.T) {
 
 	appendScript := writeEditorScript(t, "#!/bin/sh\nprintf '\\nExtra line.\\n' >> \"$1\"\n")
 
-	res, err = library.Edit(t.Context(), library.EditOptions{
+	res, err = library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "authored-skill",
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: appendScript}[k] },
@@ -260,7 +260,7 @@ func TestEditLocalWithSourcePathAndGitPreserveLockHash(t *testing.T) {
 
 	appendScript := writeEditorScript(t, "#!/bin/sh\nprintf '\\nEdited.\\n' >> \"$1\"\n")
 
-	resLocal, err := library.Edit(t.Context(), library.EditOptions{
+	resLocal, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "local-src",
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: appendScript}[k] },
@@ -276,7 +276,7 @@ func TestEditLocalWithSourcePathAndGitPreserveLockHash(t *testing.T) {
 
 	var warnings []string
 
-	resGit, err := library.Edit(t.Context(), library.EditOptions{
+	resGit, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:     homeDir,
 		Skill:       "git-skill",
 		LookupEnv:   func(k string) string { return map[string]string{testEnvArsEditor: appendScript}[k] },
@@ -314,7 +314,7 @@ func TestEditCreateNonTruncatingAndRootContainment(t *testing.T) {
 
 	homeDir := t.TempDir()
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    testSkillRef,
 	}); err != nil {
@@ -324,7 +324,7 @@ func TestEditCreateNonTruncatingAndRootContainment(t *testing.T) {
 	noopScript := writeEditorScript(t, "#!/bin/sh\nexit 0\n")
 	envFn := func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] }
 
-	_, err := library.Edit(t.Context(), library.EditOptions{
+	_, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     testSkillRef,
 		Create:    true,
@@ -334,7 +334,7 @@ func TestEditCreateNonTruncatingAndRootContainment(t *testing.T) {
 		t.Fatalf("expected *EditPathError for --create without relpath, got %v", err)
 	}
 
-	_, err = library.Edit(t.Context(), library.EditOptions{
+	_, err = library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     testSkillRef,
 		RelPath:   "references/guide.md",
@@ -344,7 +344,7 @@ func TestEditCreateNonTruncatingAndRootContainment(t *testing.T) {
 		t.Fatalf("expected *EditPathError for missing relpath, got %v", err)
 	}
 
-	_, err = library.Edit(t.Context(), library.EditOptions{
+	_, err = library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     testSkillRef,
 		RelPath:   "../escape.md",
@@ -355,7 +355,7 @@ func TestEditCreateNonTruncatingAndRootContainment(t *testing.T) {
 		t.Fatalf("expected *EditPathError for path escape, got %v", err)
 	}
 
-	res, err := library.Edit(t.Context(), library.EditOptions{
+	res, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     testSkillRef,
 		RelPath:   "references/guide.md",
@@ -377,7 +377,7 @@ func TestEditCreateNonTruncatingAndRootContainment(t *testing.T) {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 
-	if _, err := library.Edit(t.Context(), library.EditOptions{
+	if _, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     testSkillRef,
 		RelPath:   "references/guide.md",
@@ -402,7 +402,7 @@ func TestEditConcurrentRemovalRaceAndUnlockedSession(t *testing.T) {
 
 	homeDir := t.TempDir()
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    "race-skill",
 	}); err != nil {
@@ -413,7 +413,7 @@ func TestEditConcurrentRemovalRaceAndUnlockedSession(t *testing.T) {
 
 	var stderr bytes.Buffer
 
-	_, err := library.Edit(t.Context(), library.EditOptions{
+	_, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "race-skill",
 		Stderr:    &stderr,
@@ -509,7 +509,7 @@ func TestEditLocalWithoutSourcePathUpdatesHash(t *testing.T) {
 
 	appendScript := writeEditorScript(t, "#!/bin/sh\nprintf '\\nUpdated.\\n' >> \"$1\"\n")
 
-	res, err := library.Edit(t.Context(), library.EditOptions{
+	res, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "local-nosrc",
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: appendScript}[k] },
@@ -540,7 +540,7 @@ func TestEditLinkedDanglingNonZeroAndSymlinkEscape(t *testing.T) {
 	extDir := filepath.Join(t.TempDir(), testSkillLinkedEdit)
 	writeExternalSkill(t, extDir, testSkillLinkedEdit, "Linked edit skill.")
 
-	if _, err := library.Link(t.Context(), library.LinkOptions{
+	if _, err := library.Link(testCtx(t), library.LinkOptions{
 		HomeDir:    homeDir,
 		SourcePath: extDir,
 	}); err != nil {
@@ -551,7 +551,7 @@ func TestEditLinkedDanglingNonZeroAndSymlinkEscape(t *testing.T) {
 	failScript := writeEditorScript(t, "#!/bin/sh\nexit 1\n")
 
 	// 1. Valid linked skill always reports Changed=true (post-edit summary) and never adds ContentHash.
-	res, err := library.Edit(t.Context(), library.EditOptions{
+	res, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     testSkillLinkedEdit,
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
@@ -561,7 +561,7 @@ func TestEditLinkedDanglingNonZeroAndSymlinkEscape(t *testing.T) {
 	}
 
 	// 2. Non-zero editor exit returns *EditorExitError.
-	_, err = library.Edit(t.Context(), library.EditOptions{
+	_, err = library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     testSkillLinkedEdit,
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: failScript}[k] },
@@ -581,7 +581,7 @@ func TestEditLinkedDanglingNonZeroAndSymlinkEscape(t *testing.T) {
 	}
 
 	for _, create := range []bool{false, true} {
-		_, err = library.Edit(t.Context(), library.EditOptions{
+		_, err = library.Edit(testCtx(t), library.EditOptions{
 			HomeDir:   homeDir,
 			Skill:     testSkillLinkedEdit,
 			RelPath:   "escape.md",
@@ -598,7 +598,7 @@ func TestEditLinkedDanglingNonZeroAndSymlinkEscape(t *testing.T) {
 		t.Fatalf("RemoveAll(extDir) error = %v", err)
 	}
 
-	_, err = library.Edit(t.Context(), library.EditOptions{
+	_, err = library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     testSkillLinkedEdit,
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
@@ -614,7 +614,7 @@ func TestEditConcurrentHashUpdateRace(t *testing.T) {
 	homeDir := t.TempDir()
 	t0 := time.Date(2026, 3, 16, 10, 0, 0, 0, time.UTC)
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    "hash-race",
 		Now:     func() time.Time { return t0 },
@@ -624,7 +624,7 @@ func TestEditConcurrentHashUpdateRace(t *testing.T) {
 
 	noopScript := writeEditorScript(t, "#!/bin/sh\nexit 0\n")
 
-	_, err := library.Edit(t.Context(), library.EditOptions{
+	_, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "hash-race",
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
@@ -651,7 +651,7 @@ func TestEditDryRunSymlinkParentEscapeAndInRootCanonicalization(t *testing.T) {
 
 	homeDir := t.TempDir()
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    "sym-dry",
 	}); err != nil {
@@ -668,7 +668,7 @@ func TestEditDryRunSymlinkParentEscapeAndInRootCanonicalization(t *testing.T) {
 
 	envFn := func(k string) string { return map[string]string{testEnvArsEditor: "echo"}[k] }
 
-	_, err := library.Edit(t.Context(), library.EditOptions{
+	_, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "sym-dry",
 		RelPath:   "outlink/new.md",
@@ -685,7 +685,7 @@ func TestEditDryRunSymlinkParentEscapeAndInRootCanonicalization(t *testing.T) {
 		t.Fatalf("Symlink(alias.md) error = %v", err)
 	}
 
-	res, err := library.Edit(t.Context(), library.EditOptions{
+	res, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "sym-dry",
 		RelPath:   "alias.md",
@@ -707,7 +707,7 @@ func TestEditInvalidLintMetricsAndConcurrentTypeReplacement(t *testing.T) {
 
 	homeDir := t.TempDir()
 
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    "lint-edit",
 	}); err != nil {
@@ -717,7 +717,7 @@ func TestEditInvalidLintMetricsAndConcurrentTypeReplacement(t *testing.T) {
 	// Editor corrupts frontmatter -> save succeeds and content hash updates.
 	corruptScript := writeEditorScript(t, "#!/bin/sh\nprintf 'no frontmatter\\n' > \"$1\"\n")
 
-	res, err := library.Edit(t.Context(), library.EditOptions{
+	res, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "lint-edit",
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: corruptScript}[k] },
@@ -735,7 +735,7 @@ func TestEditInvalidLintMetricsAndConcurrentTypeReplacement(t *testing.T) {
 	altDir := filepath.Join(t.TempDir(), "lint-edit")
 	writeExternalSkill(t, altDir, "lint-edit", "External replacement.")
 
-	_, err = library.Edit(t.Context(), library.EditOptions{
+	_, err = library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "lint-edit",
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: noopScript}[k] },
@@ -757,7 +757,7 @@ func TestEditTrailingDotAndDotDotRejected(t *testing.T) {
 	t.Parallel()
 
 	homeDir := t.TempDir()
-	if _, err := library.New(t.Context(), library.NewOptions{
+	if _, err := library.New(testCtx(t), library.NewOptions{
 		HomeDir: homeDir,
 		Name:    "dot-skill",
 	}); err != nil {
@@ -769,7 +769,7 @@ func TestEditTrailingDotAndDotDotRejected(t *testing.T) {
 
 	for _, badRel := range []string{"SKILL.md/.", "newfile/.", "sub/newfile/.."} {
 		for _, dryRun := range []bool{true, false} {
-			_, err := library.Edit(t.Context(), library.EditOptions{
+			_, err := library.Edit(testCtx(t), library.EditOptions{
 				HomeDir:   homeDir,
 				Skill:     "dot-skill",
 				RelPath:   badRel,
@@ -798,7 +798,7 @@ func TestEditConcurrentLockEntryCreation(t *testing.T) {
 
 	editScript := writeEditorScript(t, "#!/bin/sh\nprintf '\\nUpdated.\\n' >> \"$1\"\n")
 
-	_, err := library.Edit(t.Context(), library.EditOptions{
+	_, err := library.Edit(testCtx(t), library.EditOptions{
 		HomeDir:   homeDir,
 		Skill:     "untracked",
 		LookupEnv: func(k string) string { return map[string]string{testEnvArsEditor: editScript}[k] },

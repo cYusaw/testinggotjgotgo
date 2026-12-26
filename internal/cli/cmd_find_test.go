@@ -23,7 +23,32 @@ const (
 	testFlagAdd         = "--add"
 )
 
+func runFindTestCLI(
+	t *testing.T,
+	args []string,
+	stdinText string,
+	stdinTTY bool,
+	envVars map[string]string,
+) (int, string, string) {
+	t.Helper()
+
+	var stdout, stderr bytes.Buffer
+
+	code := runWithOptions(t.Context(), args, runOptions{
+		stdin:       strings.NewReader(stdinText),
+		stdout:      &stdout,
+		stderr:      &stderr,
+		stdinIsTTY:  new(stdinTTY),
+		stdoutIsTTY: new(false),
+		getenv:      mapEnv(envVars),
+	})
+
+	return code, stdout.String(), stderr.String()
+}
+
 func TestFindCommand_HumanAndJSON(t *testing.T) {
+	t.Parallel()
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
@@ -47,17 +72,16 @@ func TestFindCommand_HumanAndJSON(t *testing.T) {
 		t.Fatalf("SaveLockFile: %v", err)
 	}
 
-	t.Setenv(skillssh.EnvBaseURL, srv.URL)
-	t.Setenv("ARS_HOME", homeDir)
-
-	var stdout, stderr bytes.Buffer
-
-	code := Run(t.Context(), []string{cmdFindName, testQueryReact}, strings.NewReader(""), &stdout, &stderr)
-	if code != ExitOK {
-		t.Fatalf("find exit = %d, want 0 (stderr: %s)", code, stderr.String())
+	envVars := map[string]string{
+		skillssh.EnvBaseURL: srv.URL,
+		testEnvHome:         homeDir,
 	}
 
-	out := stdout.String()
+	code, out, errOut := runFindTestCLI(t, []string{cmdFindName, testQueryReact}, "", false, envVars)
+	if code != ExitOK {
+		t.Fatalf("find exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+
 	for _, want := range []string{
 		"react-best-practices",
 		"vercel-labs/agent-skills",
@@ -77,17 +101,14 @@ func TestFindCommand_HumanAndJSON(t *testing.T) {
 	}
 
 	// JSON output check.
-	stdout.Reset()
-	stderr.Reset()
-
-	code = Run(t.Context(), []string{cmdFindName, testQueryReact, testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code, jsonOut, errOut := runFindTestCLI(t, []string{cmdFindName, testQueryReact, testJSONArg}, "", false, envVars)
 	if code != ExitOK {
-		t.Fatalf("find --json exit = %d, want 0 (stderr: %s)", code, stderr.String())
+		t.Fatalf("find --json exit = %d, want 0 (stderr: %s)", code, errOut)
 	}
 
 	var parsed findJSONOutput
-	if err := jsonv2.Unmarshal(stdout.Bytes(), &parsed); err != nil {
-		t.Fatalf("unmarshal find --json: %v\nraw: %s", err, stdout.String())
+	if err := jsonv2.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("unmarshal find --json: %v\nraw: %s", err, jsonOut)
 	}
 
 	if parsed.Query != testQueryReact || len(parsed.Results) != 2 {
@@ -100,6 +121,8 @@ func TestFindCommand_HumanAndJSON(t *testing.T) {
 }
 
 func TestFindCommand_TruncationNoteAndSuppression(t *testing.T) {
+	t.Parallel()
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		var b strings.Builder
 		b.WriteString(`{"skills":[`)
@@ -121,51 +144,64 @@ func TestFindCommand_TruncationNoteAndSuppression(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	t.Setenv(skillssh.EnvBaseURL, srv.URL)
-	t.Setenv("ARS_HOME", t.TempDir())
-
-	// Normal mode emits stderr truncation note.
-	var stdout, stderr bytes.Buffer
-
-	code := Run(t.Context(), []string{cmdFindName, "test", testFlagOwner, "target-org", testFlagLimit, "5"}, strings.NewReader(""), &stdout, &stderr)
-	if code != ExitOK {
-		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr.String())
+	envVars := map[string]string{
+		skillssh.EnvBaseURL: srv.URL,
+		testEnvHome:         t.TempDir(),
 	}
 
-	if !strings.Contains(stderr.String(), "top 50") {
-		t.Errorf("stderr = %q, want truncation note mentioning top 50", stderr.String())
+	// Normal mode emits stderr truncation note.
+	code, _, errOut := runFindTestCLI(
+		t,
+		[]string{cmdFindName, "test", testFlagOwner, "target-org", testFlagLimit, "5"},
+		"",
+		false,
+		envVars,
+	)
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+
+	if !strings.Contains(errOut, "top 50") {
+		t.Errorf("stderr = %q, want truncation note mentioning top 50", errOut)
 	}
 
 	// Suppressed under --quiet.
-	stdout.Reset()
-	stderr.Reset()
-
-	code = Run(t.Context(), []string{cmdFindName, "test", testFlagOwner, "target-org", testFlagLimit, "5", testFlagQuiet}, strings.NewReader(""), &stdout, &stderr)
+	code, out, errOut := runFindTestCLI(
+		t,
+		[]string{cmdFindName, "test", testFlagOwner, "target-org", testFlagLimit, "5", testFlagQuiet},
+		"",
+		false,
+		envVars,
+	)
 	if code != ExitOK {
 		t.Fatalf("--quiet exit = %d, want 0", code)
 	}
 
-	if stdout.Len() != 0 || stderr.Len() != 0 {
-		t.Errorf("--quiet output = (stdout=%q, stderr=%q), want both empty", stdout.String(), stderr.String())
+	if out != "" || errOut != "" {
+		t.Errorf("--quiet output = (stdout=%q, stderr=%q), want both empty", out, errOut)
 	}
 
 	// Suppressed under --json.
-	stdout.Reset()
-	stderr.Reset()
-
-	code = Run(t.Context(), []string{cmdFindName, "test", testFlagOwner, "target-org", testFlagLimit, "5", testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code, _, errOut = runFindTestCLI(
+		t,
+		[]string{cmdFindName, "test", testFlagOwner, "target-org", testFlagLimit, "5", testJSONArg},
+		"",
+		false,
+		envVars,
+	)
 	if code != ExitOK {
 		t.Fatalf("--json exit = %d, want 0", code)
 	}
 
-	if stderr.Len() != 0 {
-		t.Errorf("--json stderr = %q, want empty", stderr.String())
+	if errOut != "" {
+		t.Errorf("--json stderr = %q, want empty", errOut)
 	}
 }
 
 func TestFindCommand_UsageErrors(t *testing.T) {
+	t.Parallel()
+
 	homeDir := t.TempDir()
-	t.Setenv("ARS_HOME", homeDir)
 
 	tests := []struct {
 		name    string
@@ -216,20 +252,25 @@ func TestFindCommand_UsageErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv(skillssh.EnvBaseURL, tt.baseURL)
-			t.Setenv(skillssh.EnvHTTPTimeout, tt.timeout)
+			t.Parallel()
 
-			var stdout, stderr bytes.Buffer
+			envVars := map[string]string{
+				testEnvHome:             homeDir,
+				skillssh.EnvBaseURL:     tt.baseURL,
+				skillssh.EnvHTTPTimeout: tt.timeout,
+			}
 
-			code := Run(t.Context(), tt.args, strings.NewReader(""), &stdout, &stderr)
+			code, out, errOut := runFindTestCLI(t, tt.args, "", false, envVars)
 			if code != ExitUsage {
-				t.Errorf("exit = %d, want %d (stdout=%q stderr=%q)", code, ExitUsage, stdout.String(), stderr.String())
+				t.Errorf("exit = %d, want %d (stdout=%q stderr=%q)", code, ExitUsage, out, errOut)
 			}
 		})
 	}
 }
 
 func TestFindCommand_RuntimeErrorsAndHint(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name    string
 		timeout string
@@ -263,28 +304,32 @@ func TestFindCommand_RuntimeErrorsAndHint(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
 			srv := httptest.NewServer(tt.handler)
 			t.Cleanup(srv.Close)
 
-			t.Setenv(skillssh.EnvBaseURL, srv.URL)
-			t.Setenv(skillssh.EnvHTTPTimeout, tt.timeout)
-			t.Setenv("ARS_HOME", t.TempDir())
-
-			var stdout, stderr bytes.Buffer
-
-			code := Run(t.Context(), []string{cmdFindName, testQueryReact}, strings.NewReader(""), &stdout, &stderr)
-			if code != ExitRuntime {
-				t.Fatalf("exit = %d, want %d (stderr: %s)", code, ExitRuntime, stderr.String())
+			envVars := map[string]string{
+				skillssh.EnvBaseURL:     srv.URL,
+				skillssh.EnvHTTPTimeout: tt.timeout,
+				testEnvHome:             t.TempDir(),
 			}
 
-			if !strings.Contains(stderr.String(), skillssh.FallbackHint) {
-				t.Errorf("stderr = %q, want fallback hint %q", stderr.String(), skillssh.FallbackHint)
+			code, _, errOut := runFindTestCLI(t, []string{cmdFindName, testQueryReact}, "", false, envVars)
+			if code != ExitRuntime {
+				t.Fatalf("exit = %d, want %d (stderr: %s)", code, ExitRuntime, errOut)
+			}
+
+			if !strings.Contains(errOut, skillssh.FallbackHint) {
+				t.Errorf("stderr = %q, want fallback hint %q", errOut, skillssh.FallbackHint)
 			}
 		})
 	}
 }
 
 func TestFindCommand_AddZeroUninstalledAndPickerAbort(t *testing.T) {
+	t.Parallel()
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{
 			"skills": [
@@ -305,50 +350,48 @@ func TestFindCommand_AddZeroUninstalledAndPickerAbort(t *testing.T) {
 		t.Fatalf("SaveLockFile: %v", err)
 	}
 
-	t.Setenv(skillssh.EnvBaseURL, srv.URL)
-	t.Setenv("ARS_HOME", homeDir)
-
-	tty := true
-
-	// --add --uninstalled with 0 surviving results exits 0 without opening picker.
-	var stdout, stderr bytes.Buffer
-
-	code := runWithOptions(t.Context(), []string{cmdFindName, "already", testFlagUninstalled, testFlagAdd}, runOptions{
-		stdin:      strings.NewReader(""),
-		stdout:     &stdout,
-		stderr:     &stderr,
-		stdinIsTTY: &tty,
-	})
-	if code != ExitOK {
-		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, stderr.String())
+	envVars := map[string]string{
+		skillssh.EnvBaseURL: srv.URL,
+		testEnvHome:         homeDir,
 	}
 
-	if !strings.Contains(stdout.String(), "No uninstalled skills") {
-		t.Errorf("stdout = %q, want empty-uninstalled message", stdout.String())
+	// --add --uninstalled with 0 surviving results exits 0 without opening picker.
+	code, out, errOut := runFindTestCLI(
+		t,
+		[]string{cmdFindName, "already", testFlagUninstalled, testFlagAdd},
+		"",
+		true,
+		envVars,
+	)
+	if code != ExitOK {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+
+	if !strings.Contains(out, "No uninstalled skills") {
+		t.Errorf("stdout = %q, want empty-uninstalled message", out)
 	}
 
 	// --add with results and user pressing 'q' aborts cleanly with exit 3.
-	stdout.Reset()
-	stderr.Reset()
-
-	code = runWithOptions(t.Context(), []string{cmdFindName, "already", testFlagAdd}, runOptions{
-		stdin:      strings.NewReader("q\n"),
-		stdout:     &stdout,
-		stderr:     &stderr,
-		stdinIsTTY: &tty,
-	})
+	code, _, errOut = runFindTestCLI(
+		t,
+		[]string{cmdFindName, "already", testFlagAdd},
+		"q\n",
+		true,
+		envVars,
+	)
 	if code != ExitFindings {
-		t.Fatalf("picker abort exit = %d, want %d (stderr: %s)", code, ExitFindings, stderr.String())
+		t.Fatalf("picker abort exit = %d, want %d (stderr: %s)", code, ExitFindings, errOut)
 	}
 
-	if !strings.Contains(stderr.String(), "Aborted.") {
-		t.Errorf("stderr = %q, want Aborted.", stderr.String())
+	if !strings.Contains(errOut, "Aborted.") {
+		t.Errorf("stderr = %q, want Aborted.", errOut)
 	}
 }
 
 func TestFindCommand_JSONErrorEnvelopes(t *testing.T) {
+	t.Parallel()
+
 	homeDir := t.TempDir()
-	t.Setenv("ARS_HOME", homeDir)
 
 	type errEnvelope struct {
 		Error struct {
@@ -359,16 +402,20 @@ func TestFindCommand_JSONErrorEnvelopes(t *testing.T) {
 	}
 
 	// Exit 2 usage error envelope (--json with missing query).
-	var stdout, stderr bytes.Buffer
-
-	code := Run(t.Context(), []string{cmdFindName, testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code, out, _ := runFindTestCLI(
+		t,
+		[]string{cmdFindName, testJSONArg},
+		"",
+		false,
+		map[string]string{testEnvHome: homeDir},
+	)
 	if code != ExitUsage {
 		t.Fatalf("usage --json exit = %d, want %d", code, ExitUsage)
 	}
 
 	var usageEnv errEnvelope
-	if err := jsonv2.Unmarshal(stdout.Bytes(), &usageEnv); err != nil {
-		t.Fatalf("unmarshal usage envelope (%q): %v", stdout.String(), err)
+	if err := jsonv2.Unmarshal([]byte(out), &usageEnv); err != nil {
+		t.Fatalf("unmarshal usage envelope (%q): %v", out, err)
 	}
 
 	if usageEnv.Error.Code != ExitUsage || usageEnv.Error.Message == "" {
@@ -381,18 +428,27 @@ func TestFindCommand_JSONErrorEnvelopes(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	t.Setenv(skillssh.EnvBaseURL, srv.URL)
-	stdout.Reset()
-	stderr.Reset()
-
-	code = Run(t.Context(), []string{cmdFindName, testQueryReact, testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code, out, errOut := runFindTestCLI(
+		t,
+		[]string{cmdFindName, testQueryReact, testJSONArg},
+		"",
+		false,
+		map[string]string{
+			testEnvHome:         homeDir,
+			skillssh.EnvBaseURL: srv.URL,
+		},
+	)
 	if code != ExitRuntime {
 		t.Fatalf("runtime --json exit = %d, want %d", code, ExitRuntime)
 	}
 
+	if !strings.Contains(errOut, skillssh.FallbackHint) {
+		t.Errorf("expected stderr diagnostic hint under --json, got %q", errOut)
+	}
+
 	var rtEnv errEnvelope
-	if err := jsonv2.Unmarshal(stdout.Bytes(), &rtEnv); err != nil {
-		t.Fatalf("unmarshal runtime envelope (%q): %v", stdout.String(), err)
+	if err := jsonv2.Unmarshal([]byte(out), &rtEnv); err != nil {
+		t.Fatalf("unmarshal runtime envelope (%q): %v", out, err)
 	}
 
 	if rtEnv.Error.Code != ExitRuntime || rtEnv.Error.Message == "" || rtEnv.Error.Hint != skillssh.FallbackHint {
@@ -401,6 +457,8 @@ func TestFindCommand_JSONErrorEnvelopes(t *testing.T) {
 }
 
 func TestFindCommand_UninstalledFlagHumanAndJSON(t *testing.T) {
+	t.Parallel()
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"skills":[
 			{"name":"installed-skill","source":"org/repo","installs":100},
@@ -416,24 +474,21 @@ func TestFindCommand_UninstalledFlagHumanAndJSON(t *testing.T) {
 		t.Fatalf("write lock.json: %v", err)
 	}
 
-	t.Setenv(skillssh.EnvBaseURL, srv.URL)
-	t.Setenv("ARS_HOME", homeDir)
+	envVars := map[string]string{
+		skillssh.EnvBaseURL: srv.URL,
+		testEnvHome:         homeDir,
+	}
 
-	var stdout, stderr bytes.Buffer
-
-	code := Run(t.Context(), []string{cmdFindName, "skill", testFlagUninstalled}, strings.NewReader(""), &stdout, &stderr)
+	code, out, errOut := runFindTestCLI(t, []string{cmdFindName, "skill", testFlagUninstalled}, "", false, envVars)
 	if code != ExitOK {
-		t.Fatalf("human --uninstalled exit = %d, want 0 (stderr: %s)", code, stderr.String())
+		t.Fatalf("human --uninstalled exit = %d, want 0 (stderr: %s)", code, errOut)
 	}
 
-	if strings.Contains(stdout.String(), "installed-skill") || !strings.Contains(stdout.String(), "fresh-skill") {
-		t.Errorf("human --uninstalled stdout = %q, want only fresh-skill", stdout.String())
+	if strings.Contains(out, "installed-skill") || !strings.Contains(out, "fresh-skill") {
+		t.Errorf("human --uninstalled stdout = %q, want only fresh-skill", out)
 	}
 
-	stdout.Reset()
-	stderr.Reset()
-
-	code = Run(t.Context(), []string{cmdFindName, "skill", testFlagUninstalled, testJSONArg}, strings.NewReader(""), &stdout, &stderr)
+	code, out, _ = runFindTestCLI(t, []string{cmdFindName, "skill", testFlagUninstalled, testJSONArg}, "", false, envVars)
 	if code != ExitOK {
 		t.Fatalf("json --uninstalled exit = %d, want 0", code)
 	}
@@ -443,7 +498,7 @@ func TestFindCommand_UninstalledFlagHumanAndJSON(t *testing.T) {
 			Name string `json:"name"`
 		} `json:"results"`
 	}
-	if err := jsonv2.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+	if err := jsonv2.Unmarshal([]byte(out), &parsed); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
@@ -462,21 +517,21 @@ func TestFindCommand_AddPostPickerSelectionAndMergeExitCode(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	homeDir := t.TempDir()
-	t.Setenv(skillssh.EnvBaseURL, srv.URL)
-	t.Setenv("ARS_HOME", homeDir)
 	// Point git to a nonexistent proxy/binary via PATH so library.Add fails fast offline.
 	t.Setenv("PATH", t.TempDir())
 
-	tty := true
+	envVars := map[string]string{
+		skillssh.EnvBaseURL: srv.URL,
+		testEnvHome:         homeDir,
+	}
 
-	var stdout, stderr bytes.Buffer
-
-	code := runWithOptions(t.Context(), []string{cmdFindName, "demo", testFlagAdd, testFlagDryRun, testFlagYes}, runOptions{
-		stdin:      strings.NewReader("1\n"),
-		stdout:     &stdout,
-		stderr:     &stderr,
-		stdinIsTTY: &tty,
-	})
+	code, _, _ := runFindTestCLI(
+		t,
+		[]string{cmdFindName, "demo", testFlagAdd, testFlagDryRun, testFlagYes},
+		"1\n",
+		true,
+		envVars,
+	)
 	if code == ExitOK {
 		t.Errorf("expected non-zero exit when git is unavailable in offline test, got 0")
 	}
@@ -500,6 +555,8 @@ func TestFindCommand_AddPostPickerSelectionAndMergeExitCode(t *testing.T) {
 }
 
 func TestFindCommand_AdditionalFlagAndFormattingEdgeCases(t *testing.T) {
+	t.Parallel()
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("q") {
 		case "-react":
@@ -511,8 +568,10 @@ func TestFindCommand_AdditionalFlagAndFormattingEdgeCases(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	homeDir := t.TempDir()
-	t.Setenv(skillssh.EnvBaseURL, srv.URL)
-	t.Setenv("ARS_HOME", homeDir)
+	envVars := map[string]string{
+		skillssh.EnvBaseURL: srv.URL,
+		testEnvHome:         homeDir,
+	}
 
 	usageCases := [][]string{
 		{cmdFindName, testQueryReact, testFlagLimit, "-1"},
@@ -522,36 +581,29 @@ func TestFindCommand_AdditionalFlagAndFormattingEdgeCases(t *testing.T) {
 	}
 
 	for _, args := range usageCases {
-		var stdout, stderr bytes.Buffer
-
-		code := Run(t.Context(), args, strings.NewReader(""), &stdout, &stderr)
+		code, _, errOut := runFindTestCLI(t, args, "", false, envVars)
 		if code != ExitUsage {
-			t.Errorf("Run(%v) exit = %d, want %d (stderr: %s)", args, code, ExitUsage, stderr.String())
+			t.Errorf("runFindTestCLI(%v) exit = %d, want %d (stderr: %s)", args, code, ExitUsage, errOut)
 		}
 	}
 
 	// Double-dash before leading-dash query and singular "1 install" grammar.
-	var stdout, stderr bytes.Buffer
-
-	code := Run(t.Context(), []string{cmdFindName, "--", "-react"}, strings.NewReader(""), &stdout, &stderr)
+	code, out, errOut := runFindTestCLI(t, []string{cmdFindName, "--", "-react"}, "", false, envVars)
 	if code != ExitOK {
-		t.Fatalf("find -- -react exit = %d, want 0 (stderr: %s)", code, stderr.String())
+		t.Fatalf("find -- -react exit = %d, want 0 (stderr: %s)", code, errOut)
 	}
 
-	if !strings.Contains(stdout.String(), "(1 install)") {
-		t.Errorf("stdout = %q, want singular (1 install)", stdout.String())
+	if !strings.Contains(out, "(1 install)") {
+		t.Errorf("stdout = %q, want singular (1 install)", out)
 	}
 
 	// Non-add --uninstalled with 0 results prints uninstalled-specific message.
-	stdout.Reset()
-	stderr.Reset()
-
-	code = Run(t.Context(), []string{cmdFindName, "nothing", testFlagUninstalled}, strings.NewReader(""), &stdout, &stderr)
+	code, out, _ = runFindTestCLI(t, []string{cmdFindName, "nothing", testFlagUninstalled}, "", false, envVars)
 	if code != ExitOK {
 		t.Fatalf("find --uninstalled empty exit = %d, want 0", code)
 	}
 
-	if !strings.Contains(stdout.String(), "No uninstalled skills found") {
-		t.Errorf("stdout = %q, want No uninstalled skills found", stdout.String())
+	if !strings.Contains(out, "No uninstalled skills found") {
+		t.Errorf("stdout = %q, want No uninstalled skills found", out)
 	}
 }

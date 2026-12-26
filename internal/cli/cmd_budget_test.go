@@ -291,6 +291,7 @@ func TestBudgetProfileWithStdinAndTTYErrors(t *testing.T) {
 		stdout:     &ttyOut,
 		stderr:     &ttyErr,
 		stdinIsTTY: new(true),
+		getenv:     emptyEnv,
 	})
 	if code != ExitUsage {
 		t.Errorf("- on TTY exit = %d, want %d", code, ExitUsage)

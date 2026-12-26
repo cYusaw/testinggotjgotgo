@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/not-lucky/ars/internal/gitx"
+
 	"github.com/not-lucky/ars/internal/completion"
 )
 
@@ -43,13 +45,7 @@ func runCLITestCases(t *testing.T, tests []cliTestCase) {
 
 			var stdout, stderr bytes.Buffer
 
-			got := Run(
-				t.Context(),
-				tc.args,
-				strings.NewReader(""),
-				&stdout,
-				&stderr,
-			)
+			got := runWithOptions(t.Context(), tc.args, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 			if got != tc.wantCode {
 				t.Fatalf(
 					"Run(%v) = %d, want %d (stdout=%q stderr=%q)",
@@ -222,6 +218,7 @@ func TestJSONFormattingTTYVsNonTTY(t *testing.T) {
 		stdout:      &ttyOut,
 		stderr:      &ttyErr,
 		stdoutIsTTY: new(true),
+		getenv:      emptyEnv,
 	})
 	if code != ExitOK {
 		t.Fatalf("TTY version --json exited %d", code)
@@ -238,6 +235,7 @@ func TestJSONFormattingTTYVsNonTTY(t *testing.T) {
 		stdout:      &pipeOut,
 		stderr:      &pipeErr,
 		stdoutIsTTY: new(false),
+		getenv:      emptyEnv,
 	})
 	if code != ExitOK {
 		t.Fatalf("non-TTY version --json exited %d", code)
@@ -365,13 +363,7 @@ func TestSignalExitCodes(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 
-			got := Run(
-				ctx,
-				[]string{testCmdVersion},
-				strings.NewReader(""),
-				&stdout,
-				&stderr,
-			)
+			got := runWithOptions(ctx, []string{testCmdVersion}, runOptions{stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, getenv: emptyEnv})
 			if got != tc.wantCode {
 				t.Errorf("Run with canceled signal context = %d, want %d", got, tc.wantCode)
 			}
@@ -416,6 +408,7 @@ func TestSubcommandHelpPrintsFlags(t *testing.T) {
 		stdin:  strings.NewReader(""),
 		stdout: &lintOut,
 		stderr: &lintErr,
+		getenv: emptyEnv,
 	})
 	if code != ExitOK {
 		t.Fatalf("lint --help exited %d", code)
@@ -433,6 +426,7 @@ func TestSubcommandHelpPrintsFlags(t *testing.T) {
 		stdin:  strings.NewReader(""),
 		stdout: &budgetOut,
 		stderr: &budgetErr,
+		getenv: emptyEnv,
 	})
 	if code != ExitOK {
 		t.Fatalf("budget --help exited %d", code)
@@ -454,6 +448,7 @@ func TestSubcommandFlagValueJSONDoesNotEnableJSONEnvelope(t *testing.T) {
 		stdin:  strings.NewReader(""),
 		stdout: &stdout,
 		stderr: &stderr,
+		getenv: emptyEnv,
 	})
 	if code != ExitUsage {
 		t.Fatalf("exit = %d, want %d", code, ExitUsage)
@@ -491,6 +486,7 @@ func TestGlobalVersionFlagWithSubcommands(t *testing.T) {
 				stdin:  strings.NewReader(""),
 				stdout: &stdout,
 				stderr: &stderr,
+				getenv: emptyEnv,
 			})
 			if code != ExitOK {
 				t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr.String())
@@ -575,6 +571,7 @@ func TestHelpVersionPrecedenceEmptyHomeAndDoubleDashUnknown(t *testing.T) {
 				stdin:  strings.NewReader(""),
 				stdout: &stdout,
 				stderr: &stderr,
+				getenv: emptyEnv,
 			})
 			if code != tc.wantCode {
 				t.Fatalf("exit = %d, want %d (stdout=%q stderr=%q)", code, tc.wantCode, stdout.String(), stderr.String())
@@ -654,5 +651,28 @@ func TestCompletionMetadataParity(t *testing.T) {
 
 	if !slices.Equal(cliFlags, compFlags) {
 		t.Errorf("global flags mismatch: cli=%v completion=%v", cliFlags, compFlags)
+	}
+}
+
+func TestCLI_PropagatesGitTimeoutViaGetenv(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+
+	var stdout, stderr bytes.Buffer
+
+	code := runWithOptions(t.Context(), []string{testCmdInit, testFlagHome, homeDir, "-C", projDir}, runOptions{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		getenv: mapEnv(map[string]string{gitx.EnvGitTimeout: "notaduration"}),
+	})
+	if code != ExitRuntime {
+		t.Fatalf("init with invalid ARS_GIT_TIMEOUT exit = %d, want %d (stdout=%q stderr=%q)", code, ExitRuntime, stdout.String(), stderr.String())
+	}
+
+	if !strings.Contains(stderr.String(), gitx.EnvGitTimeout) {
+		t.Fatalf("expected stderr to mention %s, got %q", gitx.EnvGitTimeout, stderr.String())
 	}
 }

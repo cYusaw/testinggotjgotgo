@@ -160,7 +160,7 @@ func runNew(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 			return handleAuthorMutationError(env, cmdNewName, env.global.DryRun, previewErr)
 		}
 
-		editorArgs, edErr := previewNewEditorCommand(homeDir, parsed.Positionals[0])
+		editorArgs, edErr := previewNewEditorCommand(homeDir, parsed.Positionals[0], env.getenv)
 		if edErr != nil {
 			return edErr
 		}
@@ -240,13 +240,13 @@ func validateNewInvocation(env *runEnv, positionals []string, openEditor bool) e
 
 // previewNewEditorCommand resolves and tokenizes the editor for
 // "ars new <name> --edit --dry-run" without writing to disk or launching it.
-func previewNewEditorCommand(homeDir, skillName string) ([]string, error) {
+func previewNewEditorCommand(homeDir, skillName string, getenv func(string) string) ([]string, error) {
 	cfg, err := schema.LoadConfig(library.ConfigFilePath(homeDir))
 	if err != nil {
 		return nil, &RuntimeError{Message: err.Error(), Err: err}
 	}
 
-	editorRaw, err := library.ResolveEditor(cfg, nil)
+	editorRaw, err := library.ResolveEditor(cfg, getenv)
 	if err != nil {
 		return nil, mapAuthorError(err)
 	}
@@ -625,14 +625,15 @@ func runEditOnSkill(
 	create bool,
 ) error {
 	res, err := syncer.Edit(ctx, library.EditOptions{
-		HomeDir: homeDir,
-		Skill:   skillName,
-		RelPath: relPath,
-		Create:  create,
-		DryRun:  env.global.DryRun,
-		Stdin:   env.stdin,
-		Stdout:  env.stdout,
-		Stderr:  env.stderr,
+		HomeDir:   homeDir,
+		Skill:     skillName,
+		RelPath:   relPath,
+		Create:    create,
+		DryRun:    env.global.DryRun,
+		Stdin:     env.stdin,
+		Stdout:    env.stdout,
+		Stderr:    env.stderr,
+		LookupEnv: env.getenv,
 		EmitWarning: func(msg string) {
 			if !env.global.Quiet {
 				_, _ = fmt.Fprintln(env.stderr, msg)

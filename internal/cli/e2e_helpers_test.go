@@ -13,6 +13,12 @@ import (
 	"testing"
 )
 
+const (
+	testEnvHome    = "ARS_HOME"
+	testEnvEditor  = "ARS_EDITOR"
+	testEnvNoColor = "NO_COLOR"
+)
+
 // arsTestBin holds the path to the compiled ars binary built once in TestMain.
 var arsTestBin string
 
@@ -40,13 +46,20 @@ func TestMain(m *testing.M) {
 	}
 
 	arsTestBin = binPath
-	// Prevent host ARS_EDITOR from overriding config.json in parallel in-process TTY tests.
-	_ = os.Unsetenv("ARS_EDITOR")
 
 	code := m.Run()
 	_ = os.RemoveAll(tmpDir)
 
 	os.Exit(code)
+}
+
+// emptyEnv returns an empty string for every environment variable lookup so
+// in-process CLI tests never observe ambient host variables.
+func emptyEnv(string) string { return "" }
+
+// mapEnv returns a getenv lookup backed exclusively by vars.
+func mapEnv(vars map[string]string) func(string) string {
+	return func(key string) string { return vars[key] }
 }
 
 // e2eEnv encapsulates an isolated HOME, ARS_HOME, and workspace directory for
@@ -80,14 +93,15 @@ func newE2EEnv(tb testing.TB) *e2eEnv {
 // merges defaults followed by caller overrides.
 func sanitizedProcessEnv(defaults, extra []string) []string {
 	strip := map[string]bool{
-		"ARS_HOME":                         true,
-		"ARS_EDITOR":                       true,
+		testEnvHome:                        true,
+		testEnvEditor:                      true,
 		"ARS_GIT_TIMEOUT":                  true,
 		"ARS_SKILLS_SH_URL":                true,
 		"ARS_HTTP_TIMEOUT":                 true,
 		"HOME":                             true,
 		"XDG_CONFIG_HOME":                  true,
-		"NO_COLOR":                         true,
+		testEnvNoColor:                     true,
+		"TERM":                             true,
 		"GIT_DIR":                          true,
 		"GIT_WORK_TREE":                    true,
 		"GIT_COMMON_DIR":                   true,

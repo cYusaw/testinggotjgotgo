@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -33,6 +34,9 @@ const (
 	gitInfoDir      = "info"
 	gitExcludeFile  = "exclude"
 	gitCommonDir    = "commondir"
+	gitHeadFile     = "HEAD"
+	gitObjectsDir   = "objects"
+	gitRefsDir      = "refs"
 	dotGitName      = ".git"
 	sha1HexLen      = 40
 	sha256HexLen    = 64
@@ -489,13 +493,19 @@ func RepoRoot(ctx context.Context, dir string) (string, bool) {
 // reports whether dir lies inside a linked Git worktree. When git is
 // unavailable, it falls back to inspecting the enclosing .git file's gitdir:
 // and commondir pointers. Outside a Git repository it returns
-// inGit=false with a nil error.
+// inGit=false with a nil error. Symlinked .git, metadata, or info/exclude
+// components are rejected with fsx.ErrPathEscape.
 func ExcludeInfo(ctx context.Context, dir string) (string, bool, bool, error) {
+	if err := checkDotGitSymlink(dir); err != nil {
+		return "", false, false, err
+	}
+
 	stdout, _, err := runGit(
 		ctx,
 		dir,
 		"rev-parse",
 		"--is-inside-work-tree",
+		"--show-toplevel",
 		"--git-dir",
 		"--git-common-dir",
 		"--git-path",
@@ -517,11 +527,13 @@ func ExcludeInfo(ctx context.Context, dir string) (string, bool, bool, error) {
 	return "", false, false, nil
 }
 
-// parseRevParseExcludeInfo interprets the four lines emitted by
-// "git rev-parse --is-inside-work-tree --git-dir --git-common-dir --git-path info/exclude".
+// parseRevParseExcludeInfo interprets the five lines emitted by
+// "git rev-parse --is-inside-work-tree --show-toplevel --git-dir --git-common-dir --git-path info/exclude"
+// and validates that .git, gitDir, commonDir, and all components to
+// info/exclude do not traverse symlinks.
 func parseRevParseExcludeInfo(dir, stdout string) (string, bool, bool, error) {
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
-	if len(lines) < 4 {
+	if len(lines) < 5 {
 		return "", false, false, fmt.Errorf("%w: unexpected rev-parse output", ErrGitFailed)
 	}
 
@@ -529,19 +541,76 @@ func parseRevParseExcludeInfo(dir, stdout string) (string, bool, bool, error) {
 		return "", false, false, nil
 	}
 
+	topLevel := filepath.Clean(strings.TrimSpace(lines[1]))
+	if err := validateTopLevelDotGit(topLevel); err != nil {
+		return "", false, false, err
+	}
+
 	baseDir := fsx.CanonicalPath(dir)
-	gitDir := resolveAgainstDir(baseDir, strings.TrimSpace(lines[1]))
-	commonDir := resolveAgainstDir(baseDir, strings.TrimSpace(lines[2]))
-	excludePath := resolveAgainstDir(baseDir, strings.TrimSpace(lines[3]))
+	gitDir := resolveAgainstDir(baseDir, strings.TrimSpace(lines[2]))
+	commonDir := resolveAgainstDir(baseDir, strings.TrimSpace(lines[3]))
+	excludePath := resolveAgainstDir(baseDir, strings.TrimSpace(lines[4]))
+
+	if err := requireDirNoSymlink(gitDir, "gitdir"); err != nil {
+		return "", false, false, err
+	}
+
+	if err := requireDirNoSymlink(commonDir, "commondir"); err != nil {
+		return "", false, false, err
+	}
+
+	if err := validateExcludePathNoSymlinks(commonDir, excludePath); err != nil {
+		return "", false, false, err
+	}
 
 	isLinked := fsx.CanonicalPath(gitDir) != fsx.CanonicalPath(commonDir)
 
 	return excludePath, isLinked, true, nil
 }
 
+// validateTopLevelDotGit inspects <topLevel>/.git without following symlinks.
+// If it is a regular gitfile (e.g. linked worktree or submodule), it also
+// validates the gitdir: and commondir targets against symlink escapes and
+// non-Git directories.
+func validateTopLevelDotGit(topLevel string) error {
+	dotGit := filepath.Join(topLevel, dotGitName)
+
+	info, err := os.Lstat(dotGit)
+	if err != nil {
+		return fmt.Errorf("lstat %s: %w", dotGit, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: refusing to follow symlinked %s", fsx.ErrPathEscape, dotGit)
+	}
+
+	if info.IsDir() {
+		return nil
+	}
+
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("invalid %s entry %s", dotGitName, dotGit)
+	}
+
+	gitDir, err := readGitDirFile(dotGit)
+	if err != nil {
+		return err
+	}
+
+	if _, err := readCommonDir(gitDir); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 // excludeInfoByWalk resolves info/exclude and linked-worktree status without
 // invoking git by walking upward for a .git directory or gitfile.
 func excludeInfoByWalk(dir string) (string, bool, bool, error) {
+	if err := checkDotGitSymlink(dir); err != nil {
+		return "", false, false, err
+	}
+
 	root, ok := findGitRootByWalk(dir)
 	if !ok {
 		return "", false, false, nil
@@ -549,13 +618,22 @@ func excludeInfoByWalk(dir string) (string, bool, bool, error) {
 
 	dotGit := filepath.Join(root, dotGitName)
 
-	info, err := os.Stat(dotGit)
+	info, err := os.Lstat(dotGit)
 	if err != nil {
-		return "", false, false, fmt.Errorf("stat %s: %w", dotGit, err)
+		return "", false, false, fmt.Errorf("lstat %s: %w", dotGit, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", false, false, fmt.Errorf("%w: refusing to follow symlinked %s", fsx.ErrPathEscape, dotGit)
 	}
 
 	if info.IsDir() {
-		return filepath.Join(dotGit, gitInfoDir, gitExcludeFile), false, true, nil
+		excludePath := filepath.Join(dotGit, gitInfoDir, gitExcludeFile)
+		if err := validateExcludePathNoSymlinks(dotGit, excludePath); err != nil {
+			return "", false, false, err
+		}
+
+		return excludePath, false, true, nil
 	}
 
 	gitDir, err := readGitDirFile(dotGit)
@@ -563,11 +641,20 @@ func excludeInfoByWalk(dir string) (string, bool, bool, error) {
 		return "", false, false, err
 	}
 
-	commonDir := readCommonDir(gitDir)
+	commonDir, err := readCommonDir(gitDir)
+	if err != nil {
+		return "", false, false, err
+	}
+
+	excludePath := filepath.Join(commonDir, gitInfoDir, gitExcludeFile)
+	if err := validateExcludePathNoSymlinks(commonDir, excludePath); err != nil {
+		return "", false, false, err
+	}
+
 	isLinked := fsx.CanonicalPath(gitDir) != fsx.CanonicalPath(commonDir) ||
 		isWorktreeGitDir(gitDir)
 
-	return filepath.Join(commonDir, gitInfoDir, gitExcludeFile), isLinked, true, nil
+	return excludePath, isLinked, true, nil
 }
 
 // isWorktreeGitDir reports whether gitDir has the canonical Git linked-worktree
@@ -580,10 +667,24 @@ func isWorktreeGitDir(gitDir string) bool {
 	return filepath.Base(parent) == "worktrees" && filepath.Base(grandParent) == dotGitName
 }
 
-// readGitDirFile parses a ".git" file containing a "gitdir: <path>" pointer
-// and verifies that the target directory exists.
+// readGitDirFile parses a regular ".git" file containing a "gitdir: <path>"
+// pointer and verifies that the target is a real, non-symlinked Git metadata
+// directory.
 func readGitDirFile(dotGitPath string) (string, error) {
-	data, err := os.ReadFile(dotGitPath) //nolint:gosec // dotGitPath is a discovered .git file
+	info, err := os.Lstat(dotGitPath)
+	if err != nil {
+		return "", fmt.Errorf("lstat %s: %w", dotGitPath, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: refusing to follow symlinked %s", fsx.ErrPathEscape, dotGitPath)
+	}
+
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("invalid %s file %s", dotGitName, dotGitPath)
+	}
+
+	data, err := os.ReadFile(dotGitPath) //nolint:gosec // dotGitPath verified regular non-symlink .git file
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", dotGitPath, err)
 	}
@@ -596,11 +697,13 @@ func readGitDirFile(dotGitPath string) (string, error) {
 				return "", fmt.Errorf("empty gitdir pointer in %s", dotGitPath)
 			}
 
-			resolved := resolveAgainstDir(filepath.Dir(dotGitPath), target)
+			resolved, resolveErr := resolveDirNoSymlink(filepath.Dir(dotGitPath), target)
+			if resolveErr != nil {
+				return "", fmt.Errorf("invalid gitdir target %q in %s: %w", target, dotGitPath, resolveErr)
+			}
 
-			info, statErr := os.Stat(resolved)
-			if statErr != nil || !info.IsDir() {
-				return "", fmt.Errorf("invalid gitdir target %q in %s", resolved, dotGitPath)
+			if err := validateGitDir(resolved); err != nil {
+				return "", fmt.Errorf("invalid gitdir target %q in %s: %w", resolved, dotGitPath, err)
 			}
 
 			return resolved, nil
@@ -610,24 +713,297 @@ func readGitDirFile(dotGitPath string) (string, error) {
 	return "", fmt.Errorf("missing gitdir pointer in %s", dotGitPath)
 }
 
-// readCommonDir resolves <gitDir>/commondir when present, resolving symlinks on
-// gitDir first so relative commondir pointers (e.g. "../..") follow the real
-// target directory.
-func readCommonDir(gitDir string) string {
-	realGitDir := fsx.CanonicalPath(gitDir)
-	commonFile := filepath.Join(realGitDir, gitCommonDir)
+// readCommonDir resolves <gitDir>/commondir when present and validates that the
+// resulting common directory is a real, non-symlinked Git repository directory.
+func readCommonDir(gitDir string) (string, error) {
+	if err := requireDirNoSymlink(gitDir, "gitdir"); err != nil {
+		return "", err
+	}
 
-	data, err := os.ReadFile(commonFile) //nolint:gosec // commonFile is resolved from a repository gitdir
+	commonFile := filepath.Join(gitDir, gitCommonDir)
+
+	info, err := os.Lstat(commonFile)
 	if err != nil {
-		return gitDir
+		if errors.Is(err, fs.ErrNotExist) {
+			if err := validateCommonGitDir(gitDir); err != nil {
+				return "", err
+			}
+
+			return gitDir, nil
+		}
+
+		return "", fmt.Errorf("lstat %s: %w", commonFile, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: refusing to follow symlinked %s", fsx.ErrPathEscape, commonFile)
+	}
+
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("invalid commondir file %s", commonFile)
+	}
+
+	data, err := os.ReadFile(commonFile) //nolint:gosec // commonFile verified regular non-symlink commondir file
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", commonFile, err)
 	}
 
 	rel := strings.TrimSpace(string(data))
 	if rel == "" {
-		return gitDir
+		return "", fmt.Errorf("empty commondir in %s", commonFile)
 	}
 
-	return resolveAgainstDir(realGitDir, rel)
+	commonDir, err := resolveDirNoSymlink(gitDir, rel)
+	if err != nil {
+		return "", fmt.Errorf("invalid commondir target %q in %s: %w", rel, commonFile, err)
+	}
+
+	if err := validateCommonGitDir(commonDir); err != nil {
+		return "", fmt.Errorf("invalid commondir target %q in %s: %w", commonDir, commonFile, err)
+	}
+
+	return commonDir, nil
+}
+
+// checkDotGitSymlink walks upward from dir (stopping inside .git) and returns
+// fsx.ErrPathEscape if the nearest enclosing .git entry is a symbolic link.
+func checkDotGitSymlink(dir string) error {
+	if dir == "" {
+		return nil
+	}
+
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil
+	}
+
+	if _, err := os.Stat(absDir); err != nil {
+		return nil
+	}
+
+	cur := fsx.CanonicalPath(absDir)
+
+	for {
+		if filepath.Base(cur) == dotGitName {
+			return nil
+		}
+
+		dotGit := filepath.Join(cur, dotGitName)
+		if info, lstatErr := os.Lstat(dotGit); lstatErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: refusing to follow symlinked %s", fsx.ErrPathEscape, dotGit)
+			}
+
+			return nil
+		}
+
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+
+		cur = parent
+	}
+}
+
+// resolveDirNoSymlink resolves target against baseDir and verifies via os.Lstat
+// that neither the target directory nor any forward relative path component
+// traversed from baseDir is a symbolic link.
+func resolveDirNoSymlink(baseDir, target string) (string, error) {
+	if filepath.IsAbs(target) {
+		resolved := filepath.Clean(target)
+		if err := requireDirNoSymlink(resolved, "git metadata directory"); err != nil {
+			return "", err
+		}
+
+		return resolved, nil
+	}
+
+	cur := filepath.Clean(baseDir)
+
+	for seg := range strings.SplitSeq(filepath.ToSlash(target), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+
+		if seg == ".." {
+			cur = filepath.Dir(cur)
+
+			continue
+		}
+
+		cur = filepath.Join(cur, seg)
+		if err := requireDirNoSymlink(cur, "git metadata directory"); err != nil {
+			return "", err
+		}
+	}
+
+	if err := requireDirNoSymlink(cur, "git metadata directory"); err != nil {
+		return "", err
+	}
+
+	return cur, nil
+}
+
+// requireDirNoSymlink verifies via os.Lstat that path exists, is not a symlink,
+// and is a directory.
+func requireDirNoSymlink(path, label string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("lstat %s %s: %w", label, path, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: refusing to follow symlinked %s %s", fsx.ErrPathEscape, label, path)
+	}
+
+	if !info.IsDir() {
+		return fmt.Errorf("%s %s is not a directory", label, path)
+	}
+
+	return nil
+}
+
+// validateGitDir verifies that dir is a real, non-symlinked Git metadata
+// directory: either a full common Git directory (HEAD, objects/, refs/) or a
+// linked-worktree Git directory (HEAD + regular commondir file).
+func validateGitDir(dir string) error {
+	if err := requireDirNoSymlink(dir, "gitdir"); err != nil {
+		return err
+	}
+
+	hasHead, err := isRegularNoSymlink(filepath.Join(dir, gitHeadFile))
+	if err != nil {
+		return err
+	}
+
+	if !hasHead {
+		return fmt.Errorf("missing regular %s in %s", gitHeadFile, dir)
+	}
+
+	hasCommonFile, err := isRegularNoSymlink(filepath.Join(dir, gitCommonDir))
+	if err != nil {
+		return err
+	}
+
+	if hasCommonFile {
+		return nil
+	}
+
+	return validateCommonGitDir(dir)
+}
+
+// validateCommonGitDir verifies that dir is a real, non-symlinked common Git
+// directory containing a regular HEAD file and real objects/ and refs/
+// directories.
+func validateCommonGitDir(dir string) error {
+	if err := requireDirNoSymlink(dir, "commondir"); err != nil {
+		return err
+	}
+
+	hasHead, err := isRegularNoSymlink(filepath.Join(dir, gitHeadFile))
+	if err != nil {
+		return err
+	}
+
+	hasObjects, err := isDirNoSymlink(filepath.Join(dir, gitObjectsDir))
+	if err != nil {
+		return err
+	}
+
+	hasRefs, err := isDirNoSymlink(filepath.Join(dir, gitRefsDir))
+	if err != nil {
+		return err
+	}
+
+	if !hasHead || !hasObjects || !hasRefs {
+		return fmt.Errorf("directory %s is not a valid git repository", dir)
+	}
+
+	return nil
+}
+
+// isRegularNoSymlink reports whether path exists as a regular non-symlink file.
+// Symlinks return fsx.ErrPathEscape.
+func isRegularNoSymlink(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("lstat %s: %w", path, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: refusing to follow symlinked git metadata %s", fsx.ErrPathEscape, path)
+	}
+
+	return info.Mode().IsRegular(), nil
+}
+
+// isDirNoSymlink reports whether path exists as a non-symlink directory.
+// Symlinks return fsx.ErrPathEscape.
+func isDirNoSymlink(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("lstat %s: %w", path, err)
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: refusing to follow symlinked git metadata %s", fsx.ErrPathEscape, path)
+	}
+
+	return info.IsDir(), nil
+}
+
+// validateExcludePathNoSymlinks verifies that excludePath lies beneath
+// commonDir and that no existing path component between commonDir and
+// excludePath (e.g. info or info/exclude) is a symbolic link. Missing
+// components (such as an absent info/ directory) are permitted.
+func validateExcludePathNoSymlinks(commonDir, excludePath string) error {
+	cleanBase := filepath.Clean(commonDir)
+	cleanTarget := filepath.Clean(excludePath)
+
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%w: git exclude path %s escapes %s", fsx.ErrPathEscape, cleanTarget, cleanBase)
+	}
+
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	cur := cleanBase
+
+	for i, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+
+		cur = filepath.Join(cur, seg)
+
+		info, lstatErr := os.Lstat(cur)
+		if lstatErr != nil {
+			if errors.Is(lstatErr, fs.ErrNotExist) {
+				return nil
+			}
+
+			return fmt.Errorf("lstat %s: %w", cur, lstatErr)
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: git exclude path traverses symlink at %s", fsx.ErrPathEscape, cur)
+		}
+
+		isLeaf := i == len(parts)-1
+		if !isLeaf && !info.IsDir() {
+			return fmt.Errorf("git exclude path component %s is not a directory", cur)
+		}
+	}
+
+	return nil
 }
 
 // TrackedPaths returns the subset of relPaths under repoRoot that have at least
@@ -777,7 +1153,7 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fullArgs := make([]string, 0, 6+len(args))
+	fullArgs := make([]string, 0, 8+len(args))
 	fullArgs = append(
 		fullArgs,
 		"-c",
@@ -786,6 +1162,8 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 		"core.hooksPath=/dev/null",
 		"-c",
 		"submodule.recurse=false",
+		"-c",
+		"core.fsmonitor=false",
 	)
 	fullArgs = append(fullArgs, args...)
 

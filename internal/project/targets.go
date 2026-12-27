@@ -6,10 +6,12 @@ package project
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
 
+	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -68,18 +70,26 @@ func ListTargets(projectRoot, homeDir string, m *schema.Manifest) ([]TargetInfo,
 		return []TargetInfo{}, nil
 	}
 
-	out := make([]TargetInfo, 0, len(m.Targets))
+	storeDir := filepath.Join(homeDir, StoreDirName)
 
-	for _, target := range sortedUniqueStrings(m.Targets) {
-		managed, unmanaged, err := InspectTarget(projectRoot, homeDir, target)
+	classifier, err := fsx.NewTargetClassifier(storeDir)
+	if err != nil {
+		return nil, err
+	}
+
+	sortedTargets := sortedUniqueStrings(m.Targets)
+	out := make([]TargetInfo, 0, len(sortedTargets))
+
+	for _, target := range sortedTargets {
+		snap, err := scanTargetWithClassifier(projectRoot, target, classifier, os.ReadDir)
 		if err != nil {
 			return nil, err
 		}
 
 		out = append(out, TargetInfo{
 			Path:      target,
-			Managed:   managed,
-			Unmanaged: unmanaged,
+			Managed:   snap.Managed,
+			Unmanaged: snap.Unmanaged,
 		})
 	}
 

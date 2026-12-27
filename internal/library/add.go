@@ -756,8 +756,12 @@ func executeAdd(
 		return AddResult{}, err
 	}
 
+	unlocked := false
+
 	defer func() {
-		_ = lock.Unlock()
+		if !unlocked {
+			_ = lock.Unlock()
+		}
 	}()
 
 	lf, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
@@ -773,11 +777,14 @@ func executeAdd(
 
 	now := resolveNow(opts.Now)
 	res := newAddResult(false, src)
+	deferred := make([]DeferredCleanup, 0, len(plans))
+
+	var commitErr error
 
 	for _, p := range plans {
 		kind := lockKindForSource(src.parsed.Kind)
 
-		itemRes, itemActions, itemWarnings, commitErr := commitAddPlan(
+		itemRes, itemActions, itemWarnings, dc, err := commitAddPlan(
 			opts.HomeDir,
 			src,
 			p,
@@ -786,13 +793,29 @@ func executeAdd(
 			[]string{},
 			lf,
 		)
-		if commitErr != nil {
-			return res, commitErr
+		if err != nil {
+			commitErr = err
+
+			break
 		}
 
+		deferred = append(deferred, dc)
 		res.Skills = append(res.Skills, itemRes)
 		res.Actions = append(res.Actions, itemActions...)
 		res.Warnings = append(res.Warnings, itemWarnings...)
+	}
+
+	unlockErr := lock.Unlock()
+	unlocked = true
+
+	res.Warnings = append(res.Warnings, CleanupDeferred(deferred)...)
+
+	if commitErr != nil {
+		return res, errors.Join(commitErr, unlockErr)
+	}
+
+	if unlockErr != nil {
+		return res, fmt.Errorf("unlock library: %w", unlockErr)
 	}
 
 	return res, nil
@@ -864,13 +887,13 @@ func commitAddPlan(
 	now time.Time,
 	affected []string,
 	lf *schema.LockFile,
-) (AddSkillResult, []Action, []string, error) {
+) (AddSkillResult, []Action, []string, DeferredCleanup, error) {
 	ts := now.UTC().Format(time.RFC3339)
 
 	if p.status == addStatusNoop {
 		itemRes := buildAddSkillResult(homeDir, src, p, kind, "", []string{})
 
-		return itemRes, buildAddItemActions(homeDir, p, "", false), nil, nil
+		return itemRes, buildAddItemActions(homeDir, p, "", false), nil, DeferredCleanup{}, nil
 	}
 
 	if p.refUpdate {
@@ -884,12 +907,12 @@ func commitAddPlan(
 		if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
 			lf.Skills[p.storeName] = p.preSnap.LockEntry
 
-			return AddSkillResult{}, nil, nil, fmt.Errorf("update ref pin in lock.json for %q: %w", p.storeName, err)
+			return AddSkillResult{}, nil, nil, DeferredCleanup{}, fmt.Errorf("update ref pin in lock.json for %q: %w", p.storeName, err)
 		}
 
 		itemRes := buildAddSkillResult(homeDir, src, p, kind, "", []string{})
 
-		return itemRes, buildAddItemActions(homeDir, p, "", false), nil, nil
+		return itemRes, buildAddItemActions(homeDir, p, "", false), nil, DeferredCleanup{}, nil
 	}
 
 	newEntry := buildAddLockEntry(src, p, kind, ts)
@@ -913,12 +936,12 @@ func commitAddPlan(
 
 	swapRes, err := SwapStoreEntry(swapReq, lf)
 	if err != nil {
-		return AddSkillResult{}, nil, nil, err
+		return AddSkillResult{}, nil, nil, DeferredCleanup{}, err
 	}
 
 	itemRes := buildAddSkillResult(homeDir, src, p, kind, swapRes.BackupTimestamp, affected)
 
-	return itemRes, buildAddItemActions(homeDir, p, swapRes.BackupTimestamp, false), swapRes.Warnings, nil
+	return itemRes, buildAddItemActions(homeDir, p, swapRes.BackupTimestamp, false), swapRes.Warnings, swapRes.Deferred, nil
 }
 
 // buildAddLockEntry builds the LockEntry written to lock.json for a git or

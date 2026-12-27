@@ -226,8 +226,12 @@ func executeNew(ctx context.Context, opts NewOptions, preSnap StoreSnapshot) (Ne
 		return NewResult{}, err
 	}
 
+	unlocked := false
+
 	defer func() {
-		_ = lock.Unlock()
+		if !unlocked {
+			_ = lock.Unlock()
+		}
 	}()
 
 	lf, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
@@ -255,8 +259,19 @@ func executeNew(ctx context.Context, opts NewOptions, preSnap StoreSnapshot) (Ne
 		},
 		Now: now,
 	}
-	if _, err := SwapStoreEntry(swapReq, lf); err != nil {
+
+	swapRes, err := SwapStoreEntry(swapReq, lf)
+	if err != nil {
 		return NewResult{}, err
+	}
+
+	unlockErr := lock.Unlock()
+	unlocked = true
+
+	_ = swapRes.Deferred.Cleanup()
+
+	if unlockErr != nil {
+		return NewResult{}, fmt.Errorf("unlock library: %w", unlockErr)
 	}
 
 	storePath := SkillStorePath(opts.HomeDir, opts.Name)
@@ -553,8 +568,12 @@ func executeLink(
 		return LinkResult{}, err
 	}
 
+	unlocked := false
+
 	defer func() {
-		_ = lock.Unlock()
+		if !unlocked {
+			_ = lock.Unlock()
+		}
 	}()
 
 	lf, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
@@ -576,6 +595,16 @@ func executeLink(
 		return LinkResult{}, err
 	}
 
+	unlockErr := lock.Unlock()
+	unlocked = true
+
+	warnings := append([]string{}, swapRes.Warnings...)
+	warnings = append(warnings, swapRes.Deferred.Cleanup()...)
+
+	if unlockErr != nil {
+		return LinkResult{}, fmt.Errorf("unlock library: %w", unlockErr)
+	}
+
 	storePath := SkillStorePath(opts.HomeDir, storeName)
 	res := LinkResult{
 		Skill:            storeName,
@@ -586,7 +615,7 @@ func executeLink(
 		BackupTimestamp:  swapRes.BackupTimestamp,
 		AffectedProjects: affected,
 		Actions:          buildLinkActions(opts.HomeDir, storeName, storePath, canonicalTarget, replacing, swapRes.BackupTimestamp, false),
-		Warnings:         append([]string{}, swapRes.Warnings...),
+		Warnings:         warnings,
 	}
 
 	return res, nil

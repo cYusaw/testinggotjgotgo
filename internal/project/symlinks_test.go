@@ -402,3 +402,67 @@ func TestUnlinkSkillsFromTargets_DanglingUnmanagedAndMissingDir(t *testing.T) {
 		t.Fatalf("expected unmanaged symlink preserved (%q), got %q", externalDir, got)
 	}
 }
+
+func TestScanTargets_SinglePassMissingAndContainment(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+
+	createTestStoreSkill(t, homeDir, testSkillAlpha)
+
+	if _, err := LinkSkillsToTargets(projRoot, homeDir, []string{testTargetAgents}, []string{testSkillAlpha}, false); err != nil {
+		t.Fatalf("LinkSkillsToTargets: %v", err)
+	}
+
+	unmanagedDir := filepath.Join(projRoot, filepath.FromSlash(testTargetAgents), "custom-dir")
+	mustMkdirAll(t, unmanagedDir)
+
+	snaps, err := ScanTargets(projRoot, homeDir, []string{testTargetClaude, testTargetAgents, testTargetAgents})
+	if err != nil {
+		t.Fatalf("ScanTargets: %v", err)
+	}
+
+	if len(snaps) != 2 {
+		t.Fatalf("ScanTargets len = %d, want 2", len(snaps))
+	}
+
+	if snaps[0].Target != testTargetAgents || !snaps[0].Exists || snaps[0].Managed != 1 || snaps[0].Unmanaged != 1 {
+		t.Fatalf("snaps[0] = %+v, want %s exists=true managed=1 unmanaged=1", snaps[0], testTargetAgents)
+	}
+
+	if got, ok := snaps[0].ByName[testSkillAlpha]; !ok || got.Kind != fsx.EntryManaged {
+		t.Fatalf("ByName[%s] = (%+v, %v), want EntryManaged", testSkillAlpha, got, ok)
+	}
+
+	if snaps[1].Target != testTargetClaude || snaps[1].Exists || snaps[1].Managed != 0 || snaps[1].Unmanaged != 0 {
+		t.Fatalf("snaps[1] = %+v, want %s exists=false managed=0 unmanaged=0", snaps[1], testTargetClaude)
+	}
+
+	// Verify scanTargetWithClassifier reads the directory exactly once.
+	classifier, err := fsx.NewTargetClassifier(filepath.Join(homeDir, StoreDirName))
+	if err != nil {
+		t.Fatalf("NewTargetClassifier: %v", err)
+	}
+
+	readDirCalls := 0
+	if _, err := scanTargetWithClassifier(projRoot, testTargetAgents, classifier, func(dir string) ([]os.DirEntry, error) {
+		readDirCalls++
+
+		return os.ReadDir(dir)
+	}); err != nil {
+		t.Fatalf("scanTargetWithClassifier: %v", err)
+	}
+
+	if readDirCalls != 1 {
+		t.Fatalf("readDirCalls = %d, want 1", readDirCalls)
+	}
+
+	// Verify symlink containment check is preserved.
+	outside := t.TempDir()
+	mustSymlink(t, outside, filepath.Join(projRoot, ".escape"))
+
+	if _, err := ScanTarget(projRoot, homeDir, ".escape/skills"); !errors.Is(err, fsx.ErrPathEscape) {
+		t.Fatalf("ScanTarget(symlink traversal) = %v, want ErrPathEscape", err)
+	}
+}

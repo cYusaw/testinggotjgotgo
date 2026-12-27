@@ -148,7 +148,7 @@ func preflightInitState(
 	targets, active []string,
 	effectiveMode string,
 ) error {
-	if err := preflightTargets(projectRoot, targets, !opts.DryRun && len(active) > 0); err != nil {
+	if _, err := preflightTargets(projectRoot, targets, !opts.DryRun && len(active) > 0); err != nil {
 		return err
 	}
 

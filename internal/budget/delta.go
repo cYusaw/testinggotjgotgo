@@ -6,10 +6,18 @@ package budget
 import (
 	"fmt"
 	"math"
+	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/not-lucky/ars/internal/schema"
 )
+
+type skillMeasureFunc func(
+	storeDir, name string,
+	includeRefs bool,
+	sources map[string]schema.SourceEntry,
+) (SkillUsage, bool, []string, error)
 
 // Delta summarizes the pre- and post-change metadata token usage for a
 // project activation mutation.
@@ -38,41 +46,71 @@ func CalculateDelta(
 	tb *schema.TokenBudgetConfig,
 	sources map[string]schema.SourceEntry,
 ) (DeltaResult, error) {
-	beforeRes, err := Calculate(Options{
-		HomeDir:     homeDir,
-		Skills:      beforeActive,
-		TokenBudget: tb,
-		Sources:     sources,
-	})
-	if err != nil {
-		return DeltaResult{}, fmt.Errorf("calculate metadata budget: %w", err)
+	return calculateDeltaWithMeasure(homeDir, beforeActive, afterActive, tb, sources, measureSkill)
+}
+
+// calculateDeltaWithMeasure evaluates the deduplicated union of beforeActive
+// and afterActive in a single sorted pass so shared skills are parsed once.
+func calculateDeltaWithMeasure(
+	homeDir string,
+	beforeActive []string,
+	afterActive []string,
+	tb *schema.TokenBudgetConfig,
+	sources map[string]schema.SourceEntry,
+	measureFn skillMeasureFunc,
+) (DeltaResult, error) {
+	maxTokens := ResolveMaxMetadataTokens(tb, 0)
+	storeDir := filepath.Join(homeDir, "store")
+
+	beforeSet := make(map[string]struct{}, len(beforeActive))
+	for _, name := range beforeActive {
+		beforeSet[name] = struct{}{}
 	}
 
-	afterRes, err := Calculate(Options{
-		HomeDir:     homeDir,
-		Skills:      afterActive,
-		TokenBudget: tb,
-		Sources:     sources,
-	})
-	if err != nil {
-		return DeltaResult{}, fmt.Errorf("calculate metadata budget: %w", err)
+	afterSet := make(map[string]struct{}, len(afterActive))
+	for _, name := range afterActive {
+		afterSet[name] = struct{}{}
+	}
+
+	union := dedupSortedSkills(slices.Concat(beforeActive, afterActive))
+
+	var (
+		beforeTokens  int
+		afterTokens   int
+		afterWarnings []string
+	)
+
+	for _, name := range union {
+		usage, _, warnings, err := measureFn(storeDir, name, false, sources)
+		if err != nil {
+			return DeltaResult{}, fmt.Errorf("calculate metadata budget: %w", err)
+		}
+
+		if _, inBefore := beforeSet[name]; inBefore {
+			beforeTokens += usage.MetadataTokens
+		}
+
+		if _, inAfter := afterSet[name]; inAfter {
+			afterTokens += usage.MetadataTokens
+			afterWarnings = append(afterWarnings, warnings...)
+		}
 	}
 
 	pct := 0
-	if afterRes.MaxMetadataTokens > 0 {
-		pct = max(0, int(math.Round((float64(afterRes.TotalMetadataTokens)*100.0)/float64(afterRes.MaxMetadataTokens))))
+	if maxTokens > 0 {
+		pct = max(0, int(math.Round((float64(afterTokens)*100.0)/float64(maxTokens))))
 	}
 
 	return DeltaResult{
 		Delta: Delta{
-			BeforeTokens: beforeRes.TotalMetadataTokens,
-			AfterTokens:  afterRes.TotalMetadataTokens,
-			MaxTokens:    afterRes.MaxMetadataTokens,
-			Delta:        afterRes.TotalMetadataTokens - beforeRes.TotalMetadataTokens,
+			BeforeTokens: beforeTokens,
+			AfterTokens:  afterTokens,
+			MaxTokens:    maxTokens,
+			Delta:        afterTokens - beforeTokens,
 			Percent:      pct,
-			Exceeded:     afterRes.Exceeded,
+			Exceeded:     afterTokens > maxTokens,
 		},
-		Warnings: afterRes.Warnings,
+		Warnings: afterWarnings,
 	}, nil
 }
 

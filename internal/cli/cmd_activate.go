@@ -27,9 +27,13 @@ const (
 // domain execution functions.
 type activateCommand struct {
 	name      string
-	preflight func(project.ActivateOptions) error
+	preflight func(project.ActivateOptions) (*project.ActivateSnapshot, error)
 	op        func(context.Context, project.ActivateOptions) (project.ActivateResult, error)
 }
+
+// calcActivateBudgetDeltaFn is an unexported hook overridden in package tests
+// to verify that quiet non-JSON invocations skip budget calculation.
+var calcActivateBudgetDeltaFn = calcActivateBudgetDelta
 
 // activateResolveReq bundles inputs for resolveActivateSkills.
 type activateResolveReq struct {
@@ -96,7 +100,7 @@ func runEnable(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		parsed,
 		activateCommand{
 			name:      cmdEnableName,
-			preflight: project.PreflightEnable,
+			preflight: project.PreflightEnableWithSnapshot,
 			op:        project.Enable,
 		},
 	)
@@ -110,7 +114,7 @@ func runDisable(ctx context.Context, env *runEnv, parsed *ParsedFlags) error {
 		parsed,
 		activateCommand{
 			name:      cmdDisableName,
-			preflight: project.PreflightDisable,
+			preflight: project.PreflightDisableWithSnapshot,
 			op:        project.Disable,
 		},
 	)
@@ -173,9 +177,12 @@ func runActivate(
 	}
 
 	// Preflight before creating homeDir or acquiring the library lock.
-	if err := cmd.preflight(opts); err != nil {
+	snapshot, err := cmd.preflight(opts)
+	if err != nil {
 		return mapProjectError(err)
 	}
+
+	opts.PreflightSnapshot = snapshot
 
 	res, err := executeActivateLocked(
 		ctx,
@@ -475,11 +482,16 @@ func writeActivateOutput(env *runEnv, cmdName string, res project.ActivateResult
 		return err
 	}
 
-	deltaRes, deltaErr := calcActivateBudgetDelta(homeDir, res)
-	if deltaErr != nil {
-		return &RuntimeError{
-			Message: deltaErr.Error(),
-			Err:     deltaErr,
+	var deltaRes budget.DeltaResult
+	if env.global.JSON || !env.global.Quiet {
+		var deltaErr error
+
+		deltaRes, deltaErr = calcActivateBudgetDeltaFn(homeDir, res)
+		if deltaErr != nil {
+			return &RuntimeError{
+				Message: deltaErr.Error(),
+				Err:     deltaErr,
+			}
 		}
 	}
 
@@ -528,14 +540,9 @@ func writeActivateOutput(env *runEnv, cmdName string, res project.ActivateResult
 }
 
 // calcActivateBudgetDelta computes the metadata token budget delta for an
-// ActivateResult using the current library config.
+// ActivateResult using its resolved token budget configuration.
 func calcActivateBudgetDelta(homeDir string, res project.ActivateResult) (budget.DeltaResult, error) {
-	cfg, err := schema.LoadConfig(schema.ConfigFilePath(homeDir))
-	if err != nil {
-		return budget.DeltaResult{}, fmt.Errorf("load config for budget delta: %w", err)
-	}
-
-	return budget.CalculateDelta(homeDir, res.BeforeActive, res.AfterActive, tokenBudgetConfig(cfg), res.Sources)
+	return budget.CalculateDelta(homeDir, res.BeforeActive, res.AfterActive, res.TokenBudget, res.Sources)
 }
 
 // collectActivateDiagnostics gathers warnings and partial-failure/conflict

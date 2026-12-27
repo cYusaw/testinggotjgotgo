@@ -114,6 +114,68 @@ func AllProjects(homeDir string) ([]RegisteredProject, error) {
 	return valid, nil
 }
 
+// ReferenceIndex holds an in-memory map from active skill name to sorted
+// canonical project roots alongside sorted stale registry entries, built from
+// a single scan of projects.json and registered project manifests.
+type ReferenceIndex struct {
+	bySkill map[string][]string
+	stale   []string
+}
+
+// LoadReferenceIndex scans <homeDir>/projects.json and every valid registered
+// project manifest once, resolving active skills against cfg to build a
+// reusable skill-to-projects index.
+func LoadReferenceIndex(homeDir string, cfg *schema.Config) (*ReferenceIndex, error) {
+	valid, stale, err := scanRegisteredProjects(homeDir)
+	if err != nil {
+		return nil, err
+	}
+
+	bySkill := make(map[string][]string)
+
+	// scanRegisteredProjects returns valid projects sorted by unique canonical
+	// root, so appending p.Root for each active skill keeps every slice sorted
+	// and deduplicated without a second sort pass.
+	for _, p := range valid {
+		res := ResolveActive(p.Manifest, cfg)
+		for _, skill := range res.Active {
+			bySkill[skill] = append(bySkill[skill], p.Root)
+		}
+	}
+
+	return &ReferenceIndex{
+		bySkill: bySkill,
+		stale:   stale,
+	}, nil
+}
+
+// ReferencingProjects returns a sorted slice of canonical roots for all valid
+// registered projects where skill is in the resolved active set. It always
+// returns a non-nil slice.
+func (idx *ReferenceIndex) ReferencingProjects(skill string) []string {
+	if idx == nil {
+		return []string{}
+	}
+
+	roots := idx.bySkill[skill]
+	if len(roots) == 0 {
+		return []string{}
+	}
+
+	return slices.Clone(roots)
+}
+
+// StaleProjects returns a sorted slice of canonical roots for stale registry
+// entries whose directories or ars.json manifests no longer exist on disk. It
+// always returns a non-nil slice.
+func (idx *ReferenceIndex) StaleProjects() []string {
+	if idx == nil || len(idx.stale) == 0 {
+		return []string{}
+	}
+
+	return slices.Clone(idx.stale)
+}
+
 // ReferencingProjects returns the sorted canonical roots of all valid
 // registered projects where skill is in the resolved active set.
 func ReferencingProjects(homeDir, skill string, cfg *schema.Config) ([]string, error) {
@@ -130,21 +192,12 @@ func ReferencingProjects(homeDir, skill string, cfg *schema.Config) ([]string, e
 // the sorted roots of stale registry entries whose directories or ars.json
 // manifests no longer exist on disk.
 func ReferencingProjectsWithStale(homeDir, skill string, cfg *schema.Config) ([]string, []string, error) {
-	valid, stale, err := scanRegisteredProjects(homeDir)
+	idx, err := LoadReferenceIndex(homeDir, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	refs := make([]string, 0)
-
-	for _, p := range valid {
-		res := ResolveActive(p.Manifest, cfg)
-		if slices.Contains(res.Active, skill) {
-			refs = append(refs, p.Root)
-		}
-	}
-
-	return refs, stale, nil
+	return idx.ReferencingProjects(skill), idx.StaleProjects(), nil
 }
 
 // ProjectsUsingProfile returns the sorted canonical roots of all valid

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/not-lucky/ars/internal/fsx"
@@ -119,6 +120,10 @@ func (e *ExecChangeApprovalError) Error() string {
 // FetchFunc matches gitx.Fetch and allows deterministic offline testing.
 type FetchFunc func(ctx context.Context, repoURL, ref, destDir string) (string, string, error)
 
+// ProbeRemoteRefFunc matches gitx.ProbeRemoteRef and allows deterministic
+// offline testing of the lightweight remote commit pre-check.
+type ProbeRemoteRefFunc func(ctx context.Context, repoURL, ref string) (string, string, bool)
+
 // UpdateOptions configures Update.
 type UpdateOptions struct {
 	HomeDir string
@@ -140,6 +145,11 @@ type UpdateOptions struct {
 
 	// FetchFunc optionally overrides gitx.Fetch for testing.
 	FetchFunc FetchFunc
+
+	// ProbeRemoteRefFunc optionally overrides gitx.ProbeRemoteRef for testing.
+	// When FetchFunc is set and ProbeRemoteRefFunc is nil, the remote pre-check
+	// is skipped so custom offline fetchers do not contact external remotes.
+	ProbeRemoteRefFunc ProbeRemoteRefFunc
 
 	// BeforeLockHook is an optional test hook invoked after staging and before
 	// acquiring the library lock.
@@ -526,19 +536,17 @@ func stageUpdatePlans(
 ) error {
 	groups := groupGitPlans(plans)
 	fetchFn := opts.FetchFunc
+	probeFn := opts.ProbeRemoteRefFunc
 
 	if fetchFn == nil {
 		fetchFn = gitx.Fetch
+		if probeFn == nil {
+			probeFn = gitx.ProbeRemoteRef
+		}
 	}
 
-	for _, grp := range groups {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		if err := stageGitGroup(ctx, opts, lf, plans, grp, fetchFn, readOnly); err != nil {
-			return err
-		}
+	if err := stageGitGroupsParallel(ctx, opts, lf, plans, groups, probeFn, fetchFn, readOnly); err != nil {
+		return err
 	}
 
 	for i := range plans {
@@ -551,6 +559,82 @@ func stageUpdatePlans(
 		}
 
 		stageLocalPlan(opts, lf, &plans[i], readOnly)
+	}
+
+	return nil
+}
+
+// stageGitGroupsParallel probes and stages deduplicated Git groups concurrently
+// using a bounded worker pool while recording results into disjoint indices of
+// the pre-allocated plans slice.
+func stageGitGroupsParallel(
+	ctx context.Context,
+	opts UpdateOptions,
+	lf *schema.LockFile,
+	plans []updatePlan,
+	groups []gitFetchGroup,
+	probeFn ProbeRemoteRefFunc,
+	fetchFn FetchFunc,
+	readOnly bool,
+) error {
+	if len(groups) == 0 {
+		return nil
+	}
+
+	workerCount := min(len(groups), gitx.DefaultFetchConcurrency)
+
+	groupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan int, len(groups))
+	for i := range len(groups) {
+		jobs <- i
+	}
+
+	close(jobs)
+
+	groupErrs := make([]error, len(groups))
+
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Go(func() {
+			for i := range jobs {
+				if err := groupCtx.Err(); err != nil {
+					groupErrs[i] = err
+
+					continue
+				}
+
+				if err := stageGitGroup(groupCtx, opts, lf, plans, groups[i], probeFn, fetchFn, readOnly); err != nil {
+					groupErrs[i] = err
+					cancel()
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+
+	return selectParallelError(ctx, groupErrs)
+}
+
+// selectParallelError returns parent context cancellation first, or the first
+// deterministic non-cancellation error across worker results.
+func selectParallelError(ctx context.Context, errs []error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	for _, err := range errs {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -593,17 +677,30 @@ func groupGitPlans(plans []updatePlan) []gitFetchGroup {
 	return groups
 }
 
-// stageGitGroup performs a single fetch for a deduplicated Git group and stages
-// each member skill individually.
+// stageGitGroup probes the remote ref when available, skips cloning if every
+// member skill is already up to date and unedited, and otherwise performs a
+// single fetch for the deduplicated Git group and stages each member skill.
 func stageGitGroup(
 	ctx context.Context,
 	opts UpdateOptions,
 	lf *schema.LockFile,
 	plans []updatePlan,
 	grp gitFetchGroup,
+	probeFn ProbeRemoteRefFunc,
 	fetchFn FetchFunc,
 	readOnly bool,
 ) error {
+	if probeFn != nil {
+		resolvedRef, resolvedCommit, ok := probeFn(ctx, grp.repoURL, grp.targetRef)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if ok && trySkipUnchangedGitGroup(opts, lf, plans, grp, resolvedRef, resolvedCommit) {
+			return nil
+		}
+	}
+
 	fetchDir, cleanupFetch, err := allocateFetchDir(opts.HomeDir, readOnly)
 	if err != nil {
 		return err
@@ -629,6 +726,60 @@ func stageGitGroup(
 	}
 
 	return nil
+}
+
+// trySkipUnchangedGitGroup verifies that every skill in grp matches the probed
+// ref, commit SHA, pin state, and recorded store content hash with no local
+// edits. Only when all members match are they marked up-to-date without cloning.
+func trySkipUnchangedGitGroup(
+	opts UpdateOptions,
+	lf *schema.LockFile,
+	plans []updatePlan,
+	grp gitFetchGroup,
+	resolvedRef, resolvedCommit string,
+) bool {
+	for _, idx := range grp.planIndices {
+		plan := &plans[idx]
+		if !canSkipGitPlan(opts.HomeDir, lf, plan, resolvedRef, resolvedCommit) {
+			return false
+		}
+	}
+
+	for _, idx := range grp.planIndices {
+		plan := &plans[idx]
+		plan.resolvedRef = resolvedRef
+		plan.resolvedCommit = resolvedCommit
+		plan.item.NewRef = resolvedRef
+		plan.item.NewCommit = resolvedCommit
+		plan.item.Status = UpdateStatusUpToDate
+		plan.item.Reason = "already up to date"
+	}
+
+	return true
+}
+
+// canSkipGitPlan reports whether a single Git skill plan matches the probed
+// remote state and has an unedited store directory matching its lockfile hash.
+func canSkipGitPlan(
+	homeDir string,
+	lf *schema.LockFile,
+	plan *updatePlan,
+	resolvedRef, resolvedCommit string,
+) bool {
+	if plan.entry.Ref != resolvedRef ||
+		plan.entry.Commit == "" ||
+		plan.entry.Commit != resolvedCommit ||
+		plan.willBePinned != plan.entry.Pinned ||
+		plan.entry.ContentHash == "" {
+		return false
+	}
+
+	snap, err := CaptureStoreSnapshot(homeDir, plan.skill, lf, true)
+	if err != nil || !snap.OnDisk || !snap.IsDir {
+		return false
+	}
+
+	return snap.DiskHash == plan.entry.ContentHash
 }
 
 // stageSingleGitPlan resolves the skill subpath inside a fetched repo, copies

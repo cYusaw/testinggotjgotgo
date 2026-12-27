@@ -40,7 +40,7 @@ func Projects(ctx context.Context, homeDir string) (ProjectsResult, error) {
 		return ProjectsResult{}, err
 	}
 
-	cfg, lockFile, err := loadLibraryConfigAndLock(homeDir)
+	cfg, _, err := loadLibraryConfigAndLock(homeDir)
 	if err != nil {
 		return ProjectsResult{}, err
 	}
@@ -68,7 +68,7 @@ func Projects(ctx context.Context, homeDir string) (ProjectsResult, error) {
 
 		entry := pf.Projects[root]
 
-		status, err := inspectRegisteredProject(ctx, homeDir, root, entry.LastSynced, cfg, lockFile)
+		status, err := inspectRegisteredProject(ctx, homeDir, root, entry.LastSynced, cfg)
 		if err != nil {
 			return ProjectsResult{}, err
 		}
@@ -92,7 +92,6 @@ func inspectRegisteredProject(
 	ctx context.Context,
 	homeDir, root, lastSynced string,
 	cfg *schema.Config,
-	lockFile *schema.LockFile,
 ) (ProjectStatus, error) {
 	status := ProjectStatus{
 		Path:       root,
@@ -118,7 +117,7 @@ func inspectRegisteredProject(
 	res := project.ResolveActive(manifest, cfg)
 	status.ActiveCount = len(res.Active)
 
-	details, err := evaluateProjectDrift(ctx, homeDir, root, manifest, res.Active, cfg, lockFile)
+	details, err := evaluateProjectSync(ctx, homeDir, root, manifest, res.Active)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ProjectStatus{}, ctx.Err()

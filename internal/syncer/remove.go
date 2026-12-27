@@ -83,17 +83,23 @@ func filterRemoveByReferences(
 	staleSet := make(map[string]struct{})
 	toRemove := make([]library.PlannedRemoveItem, 0, len(items))
 
+	if len(items) == 0 {
+		return toRemove, staleSet, nil
+	}
+
+	refIdx, err := project.LoadReferenceIndex(opts.HomeDir, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	for _, s := range refIdx.StaleProjects() {
+		staleSet[s] = struct{}{}
+	}
+
 	for _, item := range items {
-		refProjects, stale, err := project.ReferencingProjectsWithStale(opts.HomeDir, item.Skill, cfg)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		for _, s := range stale {
-			staleSet[s] = struct{}{}
-		}
-
+		refProjects := refIdx.ReferencingProjects(item.Skill)
 		refProfiles := library.ProfilesContainingSkill(cfg, item.Skill)
+
 		if (len(refProjects) > 0 || len(refProfiles) > 0) && !opts.Force {
 			res.Blocked = append(res.Blocked, library.BlockedRemoveItem{
 				Skill:    item.Skill,
@@ -180,30 +186,34 @@ func recheckRemoveReferencesLocked(
 		staleSet[s] = struct{}{}
 	}
 
-	for i := range toRemove {
-		refProjects, stale, refErr := project.ReferencingProjectsWithStale(homeDir, toRemove[i].Skill, cfg)
+	if len(toRemove) > 0 {
+		refIdx, refErr := project.LoadReferenceIndex(homeDir, cfg)
 		if refErr != nil {
 			return refErr
 		}
 
-		for _, s := range stale {
+		for _, s := range refIdx.StaleProjects() {
 			staleSet[s] = struct{}{}
 		}
 
-		refProfiles := library.ProfilesContainingSkill(cfg, toRemove[i].Skill)
-		if !force && (len(refProjects) > 0 || len(refProfiles) > 0) {
-			return &library.LockDriftError{
-				Skill: toRemove[i].Skill,
-				Detail: fmt.Sprintf(
-					"skill is now referenced by %d project(s) and %d profile(s)",
-					len(refProjects),
-					len(refProfiles),
-				),
-			}
-		}
+		for i := range toRemove {
+			refProjects := refIdx.ReferencingProjects(toRemove[i].Skill)
+			refProfiles := library.ProfilesContainingSkill(cfg, toRemove[i].Skill)
 
-		toRemove[i].AffectedProjects = refProjects
-		toRemove[i].AffectedProfiles = refProfiles
+			if !force && (len(refProjects) > 0 || len(refProfiles) > 0) {
+				return &library.LockDriftError{
+					Skill: toRemove[i].Skill,
+					Detail: fmt.Sprintf(
+						"skill is now referenced by %d project(s) and %d profile(s)",
+						len(refProjects),
+						len(refProfiles),
+					),
+				}
+			}
+
+			toRemove[i].AffectedProjects = refProjects
+			toRemove[i].AffectedProfiles = refProfiles
+		}
 	}
 
 	res.StaleProjects = slices.Sorted(maps.Keys(staleSet))

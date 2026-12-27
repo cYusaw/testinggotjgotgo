@@ -156,36 +156,37 @@ func Update(ctx context.Context, opts library.UpdateOptions) (library.UpdateResu
 		staleSeen[s] = struct{}{}
 	}
 
-	registryWarned := false
+	var refIdx *project.ReferenceIndex
 
 	for i := range res.Items {
 		if res.Items[i].Status != library.UpdateStatusUpdated {
 			continue
 		}
 
-		refs, stale, refErr := project.ReferencingProjectsWithStale(opts.HomeDir, res.Items[i].Skill, cfg)
-		if refErr != nil {
-			if !registryWarned {
+		if refIdx == nil {
+			loaded, refErr := project.LoadReferenceIndex(opts.HomeDir, cfg)
+			if refErr != nil {
 				res.Warnings = append(
 					res.Warnings,
 					fmt.Sprintf("could not inspect projects.json for affected-project counts: %v", refErr),
 				)
-				registryWarned = true
+
+				break
 			}
 
-			continue
-		}
+			refIdx = loaded
 
-		res.Items[i].AffectedProjects = refs
+			for _, s := range refIdx.StaleProjects() {
+				if _, dup := staleSeen[s]; dup {
+					continue
+				}
 
-		for _, s := range stale {
-			if _, dup := staleSeen[s]; dup {
-				continue
+				staleSeen[s] = struct{}{}
+				res.StaleProjects = append(res.StaleProjects, s)
 			}
-
-			staleSeen[s] = struct{}{}
-			res.StaleProjects = append(res.StaleProjects, s)
 		}
+
+		res.Items[i].AffectedProjects = refIdx.ReferencingProjects(res.Items[i].Skill)
 	}
 
 	slices.Sort(res.StaleProjects)
@@ -195,32 +196,28 @@ func Update(ctx context.Context, opts library.UpdateOptions) (library.UpdateResu
 
 // enrichAddResult populates AffectedProjects for every overwritten skill in res.
 func enrichAddResult(homeDir string, res *library.AddResult) error {
-	var cfg *schema.Config
+	var refIdx *project.ReferenceIndex
 
 	for i := range res.Skills {
 		if res.Skills[i].Status != addStatusUpdated {
 			continue
 		}
 
-		if cfg == nil {
-			loaded, err := schema.LoadConfig(library.ConfigFilePath(homeDir))
+		if refIdx == nil {
+			cfg, err := schema.LoadConfig(library.ConfigFilePath(homeDir))
 			if err != nil {
 				return fmt.Errorf("load config.json: %w", err)
 			}
 
-			cfg = loaded
+			loaded, err := project.LoadReferenceIndex(homeDir, cfg)
+			if err != nil {
+				return fmt.Errorf("read registered projects: %w", err)
+			}
+
+			refIdx = loaded
 		}
 
-		roots, err := project.ReferencingProjects(homeDir, res.Skills[i].Skill, cfg)
-		if err != nil {
-			return fmt.Errorf("read registered projects: %w", err)
-		}
-
-		if roots == nil {
-			roots = []string{}
-		}
-
-		res.Skills[i].AffectedProjects = roots
+		res.Skills[i].AffectedProjects = refIdx.ReferencingProjects(res.Skills[i].Skill)
 	}
 
 	return nil

@@ -25,8 +25,8 @@ const (
 	// each unified diff hunk.
 	diffContextLines = 3
 
-	// maxMyersEditDist caps the Myers DP search depth to bound O(D^2) trace
-	// memory; files exceeding this edit distance fall back to a full replace.
+	// maxMyersEditDist caps the Myers search depth so very large diffs fall
+	// back to a full replace instead of spending excessive CPU time.
 	maxMyersEditDist = 4096
 )
 
@@ -88,6 +88,20 @@ type dirSnapshotEntry struct {
 // dereferencing, binary or non-UTF-8 files emit git-style binary notices, and
 // text changes produce 3-line-context unified diffs.
 func DiffDirs(oldDir, newDir string) (DiffSummary, string, error) {
+	return diffDirs(oldDir, newDir, true)
+}
+
+// DiffDirsSummary compares oldDir and newDir read-only using the same noise
+// filtering, symlinked-root canonicalization, and 0644/0755 mode normalization
+// as DiffDirs, returning only the DiffSummary without formatting unified diffs.
+func DiffDirsSummary(oldDir, newDir string) (DiffSummary, error) {
+	summary, _, err := diffDirs(oldDir, newDir, false)
+	return summary, err
+}
+
+// diffDirs implements directory comparison for both DiffDirs and
+// DiffDirsSummary, skipping unified diff formatting when includeDiff is false.
+func diffDirs(oldDir, newDir string, includeDiff bool) (DiffSummary, string, error) {
 	oldSnap, err := snapshotDir(oldDir)
 	if err != nil {
 		return DiffSummary{}, "", fmt.Errorf("snapshot old dir %s: %w", oldDir, err)
@@ -121,10 +135,15 @@ func DiffDirs(oldDir, newDir string) (DiffSummary, string, error) {
 				summary.ExecAdded = append(summary.ExecAdded, rel)
 			}
 
-			writeAddedDiff(&out, rel, newEntry)
+			if includeDiff {
+				writeAddedDiff(&out, rel, newEntry)
+			}
 		case inOld && !inNew:
 			summary.Removed = append(summary.Removed, rel)
-			writeRemovedDiff(&out, rel, oldEntry)
+
+			if includeDiff {
+				writeRemovedDiff(&out, rel, oldEntry)
+			}
 		case entriesDiffer(oldEntry, newEntry):
 			summary.Modified = append(summary.Modified, rel)
 			// Only track entries whose new state is executable; demotions to
@@ -133,7 +152,9 @@ func DiffDirs(oldDir, newDir string) (DiffSummary, string, error) {
 				summary.ExecModified = append(summary.ExecModified, rel)
 			}
 
-			writeModifiedDiff(&out, rel, oldEntry, newEntry)
+			if includeDiff {
+				writeModifiedDiff(&out, rel, oldEntry, newEntry)
+			}
 		}
 	}
 
@@ -402,121 +423,280 @@ func writeUnifiedLines(b *strings.Builder, oldLabel, newLabel string, oldLines, 
 	}
 }
 
-// myersDiff computes a shortest edit script between a and b using Myers' O(ND)
-// algorithm, falling back to fallbackFullReplace if the edit distance exceeds
-// maxMyersEditDist.
+// middleSnake records the start (x, y) and end (u, v) coordinates of a
+// diagonal snake found by Myers' bidirectional linear-space search.
+type middleSnake struct {
+	x int
+	y int
+	u int
+	v int
+}
+
+// myersDiff computes a shortest edit script between a and b using Myers'
+// linear-space divide-and-conquer algorithm, falling back to
+// fallbackFullReplace if the edit distance exceeds maxMyersEditDist.
 func myersDiff(a, b []string) []diffLine {
-	if len(a) == 0 && len(b) == 0 {
-		return []diffLine{}
+	if len(a) == 0 || len(b) == 0 {
+		return fallbackFullReplace(a, b)
 	}
 
-	// Offset shifts diagonal index k in [-maxD, maxD] into slice index [0, 2*maxD].
-	maxD := min(len(a)+len(b), maxMyersEditDist)
-	offset := maxD
-	v := make([]int, 2*maxD+1)
-	trace := make([][]int, 0, min(maxD+1, 64))
+	prefix := commonPrefixLen(a, b)
+	midA := a[prefix:]
+	midB := b[prefix:]
 
-	for d := range maxD + 1 {
-		trace = append(trace, slices.Clone(v))
-		if myersAdvanceDiagonal(v, a, b, d, offset) {
-			return backtrackMyers(trace, a, b, offset)
-		}
+	suffix := commonSuffixLen(midA, midB)
+	suffixLines := midA[len(midA)-suffix:]
+	midA = midA[:len(midA)-suffix]
+	midB = midB[:len(midB)-suffix]
+
+	ops := make([]diffLine, 0, prefix+len(midA)+len(midB)+suffix)
+	for _, line := range a[:prefix] {
+		ops = append(ops, diffLine{op: opEqual, text: line})
 	}
 
-	return fallbackFullReplace(a, b)
-}
-
-// myersAdvanceDiagonal evaluates all k-diagonals at edit distance d and
-// reports whether the end of both sequences (len(a), len(b)) was reached.
-func myersAdvanceDiagonal(v []int, a, b []string, d, offset int) bool {
-	n := len(a)
-	m := len(b)
-
-	for k := -d; k <= d; k += 2 {
-		var x int
-
-		if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
-			x = v[offset+k+1]
-		} else {
-			x = v[offset+k-1] + 1
-		}
-
-		y := x - k
-		for x < n && y < m && a[x] == b[y] {
-			x++
-			y++
-		}
-
-		v[offset+k] = x
-
-		if x >= n && y >= m {
-			return true
-		}
+	if len(midA) == 0 || len(midB) == 0 {
+		appendFullReplace(&ops, midA, midB)
+	} else {
+		maxD := (min(len(midA)+len(midB), maxMyersEditDist) + 1) / 2
+		vf := make([]int, 2*maxD+3)
+		vb := make([]int, 2*maxD+3)
+		myersAppend(&ops, midA, midB, vf, vb)
 	}
 
-	return false
-}
-
-// fallbackFullReplace produces a valid delete-all then insert-all edit script
-// when Myers' search exceeds maxMyersEditDist.
-func fallbackFullReplace(a, b []string) []diffLine {
-	ops := make([]diffLine, 0, len(a)+len(b))
-	for _, line := range a {
-		ops = append(ops, diffLine{op: opDelete, text: line})
-	}
-
-	for _, line := range b {
-		ops = append(ops, diffLine{op: opInsert, text: line})
+	for _, line := range suffixLines {
+		ops = append(ops, diffLine{op: opEqual, text: line})
 	}
 
 	return ops
 }
 
-// backtrackMyers reconstructs the forward edit script from the Myers trace
-// snapshots recorded at each edit distance d.
-func backtrackMyers(trace [][]int, a, b []string, offset int) []diffLine {
-	x := len(a)
-	y := len(b)
-	rev := make([]diffLine, 0, x+y)
+// commonPrefixLen returns the number of leading lines equal in both a and b.
+func commonPrefixLen(a, b []string) int {
+	limit := min(len(a), len(b))
+	i := 0
 
-	for d := len(trace) - 1; d > 0; d-- {
-		v := trace[d]
-		k := x - y
+	for i < limit && a[i] == b[i] {
+		i++
+	}
 
-		var prevK int
-		if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
-			prevK = k + 1
-		} else {
-			prevK = k - 1
+	return i
+}
+
+// commonSuffixLen returns the number of trailing lines equal in both a and b.
+func commonSuffixLen(a, b []string) int {
+	limit := min(len(a), len(b))
+	i := 0
+
+	for i < limit && a[len(a)-1-i] == b[len(b)-1-i] {
+		i++
+	}
+
+	return i
+}
+
+// myersAppend recursively appends the shortest edit script for a and b to ops
+// using Myers' linear-space middle-snake decomposition and reusable vf/vb
+// diagonal buffers.
+func myersAppend(ops *[]diffLine, a, b []string, vf, vb []int) {
+	prefix := commonPrefixLen(a, b)
+	for _, line := range a[:prefix] {
+		*ops = append(*ops, diffLine{op: opEqual, text: line})
+	}
+
+	a = a[prefix:]
+	b = b[prefix:]
+
+	suffix := commonSuffixLen(a, b)
+	suffixLines := a[len(a)-suffix:]
+	a = a[:len(a)-suffix]
+	b = b[:len(b)-suffix]
+
+	if len(a) == 0 || len(b) == 0 {
+		appendFullReplace(ops, a, b)
+	} else if s, ok := findMiddleSnake(a, b, maxMyersEditDist, vf, vb); ok {
+		myersAppend(ops, a[:s.x], b[:s.y], vf, vb)
+
+		for _, line := range a[s.x:s.u] {
+			*ops = append(*ops, diffLine{op: opEqual, text: line})
 		}
 
-		prevX := v[offset+prevK]
-		prevY := prevX - prevK
+		myersAppend(ops, a[s.u:], b[s.v:], vf, vb)
+	} else {
+		appendFullReplace(ops, a, b)
+	}
 
-		for x > prevX && y > prevY {
-			rev = append(rev, diffLine{op: opEqual, text: a[x-1]})
+	for _, line := range suffixLines {
+		*ops = append(*ops, diffLine{op: opEqual, text: line})
+	}
+}
+
+// findMiddleSnake runs Myers' bidirectional search up to maxEditDist total
+// edits and returns the overlapping middle snake when found.
+func findMiddleSnake(a, b []string, maxEditDist int, vf, vb []int) (middleSnake, bool) {
+	n := len(a)
+	m := len(b)
+	delta := n - m
+	odd := delta&1 != 0
+	maxD := (min(n+m, maxEditDist) + 1) / 2
+	offset := maxD + 1
+
+	for d := range maxD + 1 {
+		if s, ok := myersForwardStep(a, b, d, delta, odd, offset, vf, vb); ok {
+			return s, true
+		}
+
+		if !odd && 2*d > maxEditDist {
+			break
+		}
+
+		if s, ok := myersReverseStep(a, b, d, delta, odd, offset, vf, vb); ok {
+			return s, true
+		}
+	}
+
+	return middleSnake{}, false
+}
+
+// myersForwardStep advances the forward search frontier by one edit distance d
+// and checks for overlap with the reverse frontier when delta is odd.
+func myersForwardStep(a, b []string, d, delta int, odd bool, offset int, vf, vb []int) (middleSnake, bool) {
+	n := len(a)
+	m := len(b)
+
+	// Iterate from d down to -d so equal-cost ties prefer deletes before inserts.
+	for k := d; k >= -d; k -= 2 {
+		x, ok := pickForwardX(vf, offset, k, d, n, m)
+		if !ok {
+			vf[offset+k] = -1
+			continue
+		}
+
+		snakeX := x
+		y := x - k
+		snakeY := y
+
+		for x < n && y < m && a[x] == b[y] {
+			x++
+			y++
+		}
+
+		vf[offset+k] = x
+
+		if odd {
+			r := k - delta
+			if r >= -(d-1) && r <= d-1 && x >= vb[offset+r] {
+				return middleSnake{x: snakeX, y: snakeY, u: x, v: y}, true
+			}
+		}
+	}
+
+	return middleSnake{}, false
+}
+
+// pickForwardX chooses the furthest-reaching in-bounds x coordinate on
+// diagonal k at forward edit distance d.
+func pickForwardX(vf []int, offset, k, d, n, m int) (int, bool) {
+	if d == 0 {
+		return 0, true
+	}
+
+	downOK := k != d && vf[offset+k+1] >= 0 && vf[offset+k+1]-k <= m
+	rightOK := k != -d && vf[offset+k-1] >= 0 && vf[offset+k-1]+1 <= n
+
+	switch {
+	case downOK && rightOK:
+		if vf[offset+k-1] < vf[offset+k+1] {
+			return vf[offset+k+1], true
+		}
+
+		return vf[offset+k-1] + 1, true
+	case downOK:
+		return vf[offset+k+1], true
+	case rightOK:
+		return vf[offset+k-1] + 1, true
+	default:
+		return -1, false
+	}
+}
+
+// myersReverseStep advances the reverse search frontier by one edit distance d
+// and checks for overlap with the forward frontier when delta is even.
+func myersReverseStep(a, b []string, d, delta int, odd bool, offset int, vf, vb []int) (middleSnake, bool) {
+	n := len(a)
+
+	// Iterate from d down to -d so equal-cost ties prefer deletes before inserts.
+	for r := d; r >= -d; r -= 2 {
+		k := r + delta
+
+		x, ok := pickReverseX(vb, offset, r, k, d, n)
+		if !ok {
+			vb[offset+r] = n + 1
+			continue
+		}
+
+		y := x - k
+		snakeU := x
+		snakeV := y
+
+		for x > 0 && y > 0 && a[x-1] == b[y-1] {
 			x--
 			y--
 		}
 
-		if x == prevX {
-			rev = append(rev, diffLine{op: opInsert, text: b[y-1]})
-			y--
-		} else {
-			rev = append(rev, diffLine{op: opDelete, text: a[x-1]})
-			x--
+		vb[offset+r] = x
+
+		if !odd && k >= -d && k <= d && vf[offset+k] >= x {
+			return middleSnake{x: x, y: y, u: snakeU, v: snakeV}, true
 		}
 	}
 
-	for x > 0 && y > 0 {
-		rev = append(rev, diffLine{op: opEqual, text: a[x-1]})
-		x--
-		y--
+	return middleSnake{}, false
+}
+
+// pickReverseX chooses the furthest-reaching (minimum) in-bounds x coordinate
+// on reverse diagonal r (forward diagonal k) at reverse edit distance d.
+func pickReverseX(vb []int, offset, r, k, d, n int) (int, bool) {
+	if d == 0 {
+		return n, true
 	}
 
-	slices.Reverse(rev)
+	upOK := r != -d && vb[offset+r-1] <= n && vb[offset+r-1]-k >= 0
+	leftOK := r != d && vb[offset+r+1] <= n && vb[offset+r+1]-1 >= 0
 
-	return rev
+	switch {
+	case upOK && leftOK:
+		if vb[offset+r-1] < vb[offset+r+1] {
+			return vb[offset+r-1], true
+		}
+
+		return vb[offset+r+1] - 1, true
+	case upOK:
+		return vb[offset+r-1], true
+	case leftOK:
+		return vb[offset+r+1] - 1, true
+	default:
+		return n + 1, false
+	}
+}
+
+// fallbackFullReplace produces a valid delete-all then insert-all edit script
+// for one-sided diffs or when Myers' search exceeds maxMyersEditDist.
+func fallbackFullReplace(a, b []string) []diffLine {
+	ops := make([]diffLine, 0, len(a)+len(b))
+	appendFullReplace(&ops, a, b)
+
+	return ops
+}
+
+// appendFullReplace appends delete-all then insert-all operations for a and b.
+func appendFullReplace(ops *[]diffLine, a, b []string) {
+	for _, line := range a {
+		*ops = append(*ops, diffLine{op: opDelete, text: line})
+	}
+
+	for _, line := range b {
+		*ops = append(*ops, diffLine{op: opInsert, text: line})
+	}
 }
 
 // buildHunks groups non-equal operations into merged unified diff hunks with

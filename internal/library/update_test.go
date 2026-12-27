@@ -987,3 +987,69 @@ func TestUpdate_MidBatchSwapErrorPreservesOtherSkills(t *testing.T) {
 		t.Fatalf("expected 1 error for sb, got %+v", res.Errors)
 	}
 }
+
+func TestUpdate_SummaryParityWithoutDiff(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repo := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: demo\ndescription: v1.\n---\n",
+	}, nil)
+	c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
+
+	installGitSkillFixture(t, homeDir, "demo", repo.bareDir, "", "main", false, c1, repo.workDir)
+
+	repo.commitFiles(t, "v2 with exec and extra file", map[string]string{
+		skillMDFilename: "---\nname: demo\ndescription: v2.\n---\n",
+		"notes.txt":     "added note\n",
+	}, map[string]string{
+		"run.sh": "#!/bin/sh\necho hi\n",
+	})
+
+	resNoDiff := mustUpdate(t, UpdateOptions{
+		HomeDir: homeDir,
+		Skills:  []string{"demo"},
+		DryRun:  true,
+		Diff:    false,
+	})
+	if resNoDiff.Outcome != UpdateOutcomeOK || len(resNoDiff.Items) != 1 {
+		t.Fatalf("no-diff update failed: %+v", resNoDiff)
+	}
+
+	itemNoDiff := resNoDiff.Items[0]
+	if itemNoDiff.Diff != "" {
+		t.Fatalf("expected empty Diff when opts.Diff=false, got %q", itemNoDiff.Diff)
+	}
+
+	if itemNoDiff.FilesChanged != 3 {
+		t.Fatalf("FilesChanged = %d, want 3", itemNoDiff.FilesChanged)
+	}
+
+	if len(itemNoDiff.ExecChanged) != 1 || itemNoDiff.ExecChanged[0] != "run.sh" {
+		t.Fatalf("ExecChanged = %v, want [run.sh]", itemNoDiff.ExecChanged)
+	}
+
+	resWithDiff := mustUpdate(t, UpdateOptions{
+		HomeDir: homeDir,
+		Skills:  []string{"demo"},
+		Diff:    true,
+	})
+	if resWithDiff.Outcome != UpdateOutcomeOK || len(resWithDiff.Items) != 1 {
+		t.Fatalf("diff update failed: %+v", resWithDiff)
+	}
+
+	itemWithDiff := resWithDiff.Items[0]
+	if itemWithDiff.FilesChanged != itemNoDiff.FilesChanged {
+		t.Fatalf("FilesChanged mismatch: diff=%d noDiff=%d", itemWithDiff.FilesChanged, itemNoDiff.FilesChanged)
+	}
+
+	if len(itemWithDiff.ExecChanged) != len(itemNoDiff.ExecChanged) || itemWithDiff.ExecChanged[0] != itemNoDiff.ExecChanged[0] {
+		t.Fatalf("ExecChanged mismatch: diff=%v noDiff=%v", itemWithDiff.ExecChanged, itemNoDiff.ExecChanged)
+	}
+
+	for _, want := range []string{"-description: v1.", "+description: v2.", "+added note", "new file mode 100755"} {
+		if !strings.Contains(itemWithDiff.Diff, want) {
+			t.Fatalf("expected unified diff to contain %q:\n%s", want, itemWithDiff.Diff)
+		}
+	}
+}

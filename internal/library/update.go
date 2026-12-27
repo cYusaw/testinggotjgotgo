@@ -192,7 +192,6 @@ type updatePlan struct {
 	readOnlyStageDir string
 	newHash          string
 	diffSummary      fsx.DiffSummary
-	unifiedDiff      string
 	item             UpdatedSkillItem
 	readyToCommit    bool
 }
@@ -789,7 +788,17 @@ func evaluateStagedCandidate(
 
 	storePath := SkillStorePath(opts.HomeDir, plan.skill)
 
-	summary, unified, err := fsx.DiffDirs(storePath, stagedPath)
+	var (
+		summary fsx.DiffSummary
+		unified string
+	)
+
+	if opts.Diff {
+		summary, unified, err = fsx.DiffDirs(storePath, stagedPath)
+	} else {
+		summary, err = fsx.DiffDirsSummary(storePath, stagedPath)
+	}
+
 	if err != nil {
 		markPlanError(plan, UpdateOutcomeRuntime, fmt.Sprintf("diff skill %q: %v", plan.skill, err))
 
@@ -797,7 +806,6 @@ func evaluateStagedCandidate(
 	}
 
 	plan.diffSummary = summary
-	plan.unifiedDiff = unified
 	plan.item.FilesChanged = summary.TotalChanged()
 	plan.item.ExecChanged = summary.ExecChanged()
 

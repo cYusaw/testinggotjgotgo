@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/gitx"
 )
 
@@ -1213,8 +1214,16 @@ func createSubmoduleUnderWorktreesParent(t *testing.T) string {
 	)
 	subWorkDir := filepath.Join(subParent, "sub")
 
-	if err := os.MkdirAll(subGitDir, 0o750); err != nil {
-		t.Fatalf("mkdir subGitDir: %v", err)
+	if err := os.MkdirAll(filepath.Join(subGitDir, "objects"), 0o750); err != nil {
+		t.Fatalf("mkdir subGitDir objects: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(subGitDir, "refs"), 0o750); err != nil {
+		t.Fatalf("mkdir subGitDir refs: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(subGitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write subGitDir HEAD: %v", err)
 	}
 
 	if err := os.MkdirAll(subWorkDir, 0o750); err != nil {
@@ -1339,5 +1348,219 @@ func TestWithEnvLookup_NilContextAndNilGetenv(t *testing.T) {
 	_, _, err := gitx.Fetch(overridden, t.TempDir(), "", filepath.Join(t.TempDir(), "out"))
 	if !errors.Is(err, gitx.ErrInvalidTimeout) {
 		t.Fatalf("Fetch with WithEnvLookup(parent, nil) err = %v, want ErrInvalidTimeout", err)
+	}
+}
+
+func TestExcludeInfo_RejectsSymlinkEscapes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("symlinked .git to real repo", func(t *testing.T) {
+		t.Parallel()
+
+		realRepo := createTestWorkingRepo(t)
+		projDir := t.TempDir()
+
+		if err := os.Symlink(filepath.Join(realRepo, ".git"), filepath.Join(projDir, ".git")); err != nil {
+			t.Fatalf("symlink .git: %v", err)
+		}
+
+		_, _, _, err := gitx.ExcludeInfo(testCtx(t), projDir)
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("ExcludeInfo(symlinked .git) err = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("symlinked .git to plain directory", func(t *testing.T) {
+		t.Parallel()
+
+		outsideDir := t.TempDir()
+		projDir := t.TempDir()
+
+		if err := os.Symlink(outsideDir, filepath.Join(projDir, ".git")); err != nil {
+			t.Fatalf("symlink .git: %v", err)
+		}
+
+		_, _, _, err := gitx.ExcludeInfo(testCtx(t), projDir)
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("ExcludeInfo(symlinked plain .git) err = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("symlinked .git/info", func(t *testing.T) {
+		t.Parallel()
+
+		repoDir := createTestWorkingRepo(t)
+		outsideDir := t.TempDir()
+		infoDir := filepath.Join(repoDir, ".git", "info")
+
+		if err := os.RemoveAll(infoDir); err != nil {
+			t.Fatalf("remove .git/info: %v", err)
+		}
+
+		if err := os.Symlink(outsideDir, infoDir); err != nil {
+			t.Fatalf("symlink .git/info: %v", err)
+		}
+
+		_, _, _, err := gitx.ExcludeInfo(testCtx(t), repoDir)
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("ExcludeInfo(symlinked .git/info) err = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("symlinked .git/info/exclude", func(t *testing.T) {
+		t.Parallel()
+
+		repoDir := createTestWorkingRepo(t)
+		outsideFile := filepath.Join(t.TempDir(), "outside-exclude")
+
+		if err := os.WriteFile(outsideFile, []byte("secret\n"), 0o600); err != nil {
+			t.Fatalf("write outside file: %v", err)
+		}
+
+		excludePath := filepath.Join(repoDir, ".git", "info", "exclude")
+		if err := os.Remove(excludePath); err != nil {
+			t.Fatalf("remove exclude: %v", err)
+		}
+
+		if err := os.Symlink(outsideFile, excludePath); err != nil {
+			t.Fatalf("symlink exclude: %v", err)
+		}
+
+		_, _, _, err := gitx.ExcludeInfo(testCtx(t), repoDir)
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("ExcludeInfo(symlinked info/exclude) err = %v, want ErrPathEscape", err)
+		}
+	})
+
+	t.Run("allows legitimate repo with missing .git/info", func(t *testing.T) {
+		t.Parallel()
+
+		repoDir := createTestWorkingRepo(t)
+		if err := os.RemoveAll(filepath.Join(repoDir, ".git", "info")); err != nil {
+			t.Fatalf("remove .git/info: %v", err)
+		}
+
+		excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), repoDir)
+		if err != nil || !inGit || isLinked {
+			t.Fatalf("ExcludeInfo(missing info) = (%q, linked=%v, inGit=%v, err=%v), want valid non-linked repo", excludePath, isLinked, inGit, err)
+		}
+	})
+}
+
+func TestMissingGitFallbacks_RejectsSymlinkAndNonGitMetadata(t *testing.T) {
+	realRepo := createTestWorkingRepo(t)
+
+	symlinkDotGitProj := t.TempDir()
+	if err := os.Symlink(filepath.Join(realRepo, ".git"), filepath.Join(symlinkDotGitProj, ".git")); err != nil {
+		t.Fatalf("symlink .git: %v", err)
+	}
+
+	symlinkInfoRepo := createTestWorkingRepo(t)
+	if err := os.RemoveAll(filepath.Join(symlinkInfoRepo, ".git", "info")); err != nil {
+		t.Fatalf("remove .git/info: %v", err)
+	}
+
+	if err := os.Symlink(t.TempDir(), filepath.Join(symlinkInfoRepo, ".git", "info")); err != nil {
+		t.Fatalf("symlink .git/info: %v", err)
+	}
+
+	symlinkExcludeRepo := createTestWorkingRepo(t)
+	outsideExclude := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outsideExclude, []byte("x\n"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+
+	if err := os.Remove(filepath.Join(symlinkExcludeRepo, ".git", "info", "exclude")); err != nil {
+		t.Fatalf("remove exclude: %v", err)
+	}
+
+	if err := os.Symlink(outsideExclude, filepath.Join(symlinkExcludeRepo, ".git", "info", "exclude")); err != nil {
+		t.Fatalf("symlink exclude: %v", err)
+	}
+
+	nonGitDir := t.TempDir()
+	craftedGitDirProj := t.TempDir()
+	if err := os.WriteFile(filepath.Join(craftedGitDirProj, ".git"), []byte("gitdir: "+nonGitDir+"\n"), 0o600); err != nil {
+		t.Fatalf("write crafted .git: %v", err)
+	}
+
+	symlinkGitDirTarget := filepath.Join(t.TempDir(), "gitdir-link")
+	if err := os.Symlink(filepath.Join(realRepo, ".git"), symlinkGitDirTarget); err != nil {
+		t.Fatalf("symlink gitdir target: %v", err)
+	}
+
+	symlinkGitDirProj := t.TempDir()
+	if err := os.WriteFile(filepath.Join(symlinkGitDirProj, ".git"), []byte("gitdir: "+symlinkGitDirTarget+"\n"), 0o600); err != nil {
+		t.Fatalf("write symlink gitdir .git: %v", err)
+	}
+
+	badCommonGitDir := filepath.Join(t.TempDir(), "wt-meta")
+	if err := os.MkdirAll(badCommonGitDir, 0o750); err != nil {
+		t.Fatalf("mkdir wt-meta: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(badCommonGitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write HEAD: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(badCommonGitDir, "commondir"), []byte(nonGitDir+"\n"), 0o600); err != nil {
+		t.Fatalf("write commondir: %v", err)
+	}
+
+	badCommonProj := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badCommonProj, ".git"), []byte("gitdir: "+badCommonGitDir+"\n"), 0o600); err != nil {
+		t.Fatalf("write badCommon .git: %v", err)
+	}
+
+	symlinkCommonGitDir := filepath.Join(t.TempDir(), "wt-meta-sym")
+	if err := os.MkdirAll(symlinkCommonGitDir, 0o750); err != nil {
+		t.Fatalf("mkdir wt-meta-sym: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(symlinkCommonGitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write HEAD: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(symlinkCommonGitDir, "commondir"), []byte(symlinkGitDirTarget+"\n"), 0o600); err != nil {
+		t.Fatalf("write commondir: %v", err)
+	}
+
+	symlinkCommonProj := t.TempDir()
+	if err := os.WriteFile(filepath.Join(symlinkCommonProj, ".git"), []byte("gitdir: "+symlinkCommonGitDir+"\n"), 0o600); err != nil {
+		t.Fatalf("write symlinkCommon .git: %v", err)
+	}
+
+	missingInfoRepo := createTestWorkingRepo(t)
+	if err := os.RemoveAll(filepath.Join(missingInfoRepo, ".git", "info")); err != nil {
+		t.Fatalf("remove .git/info: %v", err)
+	}
+
+	t.Setenv("PATH", "")
+
+	for _, tc := range []struct {
+		name string
+		dir  string
+	}{
+		{name: "symlinked .git", dir: symlinkDotGitProj},
+		{name: "symlinked .git/info", dir: symlinkInfoRepo},
+		{name: "symlinked .git/info/exclude", dir: symlinkExcludeRepo},
+		{name: "symlinked gitdir target", dir: symlinkGitDirProj},
+		{name: "symlinked commondir target", dir: symlinkCommonProj},
+	} {
+		if _, _, _, err := gitx.ExcludeInfo(testCtx(t), tc.dir); !errors.Is(err, fsx.ErrPathEscape) {
+			t.Errorf("ExcludeInfo fallback(%s) err = %v, want ErrPathEscape", tc.name, err)
+		}
+	}
+
+	if _, _, _, err := gitx.ExcludeInfo(testCtx(t), craftedGitDirProj); err == nil {
+		t.Errorf("ExcludeInfo fallback(non-git gitdir) err = nil, want error")
+	}
+
+	if _, _, _, err := gitx.ExcludeInfo(testCtx(t), badCommonProj); err == nil {
+		t.Errorf("ExcludeInfo fallback(non-git commondir) err = nil, want error")
+	}
+
+	if _, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), missingInfoRepo); err != nil || !inGit || isLinked {
+		t.Errorf("ExcludeInfo fallback(missing info) = (linked=%v, inGit=%v, err=%v), want valid repo", isLinked, inGit, err)
 	}
 }

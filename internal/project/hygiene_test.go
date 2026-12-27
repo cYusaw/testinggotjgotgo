@@ -466,3 +466,191 @@ func TestHygiene_NoTrailingNewlineAndNestedStartMarker(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshGitHygiene_RejectsSymlinkedGitPaths(t *testing.T) {
+	t.Parallel()
+
+	t.Run("symlinked .git", func(t *testing.T) {
+		t.Parallel()
+
+		realRepo := t.TempDir()
+		initGitRepoForTest(t, realRepo)
+
+		projDir := t.TempDir()
+		mustSymlink(t, filepath.Join(realRepo, ".git"), filepath.Join(projDir, ".git"))
+
+		_, err := RefreshGitHygiene(
+			testCtx(t),
+			projDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeExclude,
+			false,
+		)
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("RefreshGitHygiene(symlinked .git) err = %v, want ErrPathEscape", err)
+		}
+
+		m := schema.NewManifest()
+		m.Targets = []string{testTargetAgents}
+
+		if _, _, staleErr := IsGitHygieneStale(
+			testCtx(t),
+			projDir,
+			m,
+			[]string{testSkillAlpha},
+			schema.IgnoreModeExclude,
+		); !errors.Is(staleErr, fsx.ErrPathEscape) {
+			t.Fatalf("IsGitHygieneStale(symlinked .git) err = %v, want ErrPathEscape", staleErr)
+		}
+	})
+
+	t.Run("symlinked .git/info", func(t *testing.T) {
+		t.Parallel()
+
+		repoDir := t.TempDir()
+		initGitRepoForTest(t, repoDir)
+
+		outsideDir := t.TempDir()
+		infoDir := filepath.Join(repoDir, ".git", "info")
+
+		if err := os.RemoveAll(infoDir); err != nil {
+			t.Fatalf("remove .git/info: %v", err)
+		}
+
+		mustSymlink(t, outsideDir, infoDir)
+
+		_, err := RefreshGitHygiene(
+			testCtx(t),
+			repoDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeExclude,
+			false,
+		)
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("RefreshGitHygiene(symlinked .git/info) err = %v, want ErrPathEscape", err)
+		}
+
+		if _, statErr := os.Stat(filepath.Join(outsideDir, "exclude")); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("external exclude file must not be created, stat err = %v", statErr)
+		}
+
+		m := schema.NewManifest()
+		m.Targets = []string{testTargetAgents}
+
+		if _, _, staleErr := IsGitHygieneStale(
+			testCtx(t),
+			repoDir,
+			m,
+			[]string{testSkillAlpha},
+			schema.IgnoreModeExclude,
+		); !errors.Is(staleErr, fsx.ErrPathEscape) {
+			t.Fatalf("IsGitHygieneStale(symlinked .git/info) err = %v, want ErrPathEscape", staleErr)
+		}
+	})
+
+	t.Run("symlinked .git/info/exclude", func(t *testing.T) {
+		t.Parallel()
+
+		repoDir := t.TempDir()
+		initGitRepoForTest(t, repoDir)
+
+		outsideFile := filepath.Join(t.TempDir(), "outside.txt")
+		mustWriteFile(t, outsideFile, "KEEP_ME\n")
+
+		excludePath := filepath.Join(repoDir, ".git", "info", "exclude")
+		if err := os.Remove(excludePath); err != nil {
+			t.Fatalf("remove exclude: %v", err)
+		}
+
+		mustSymlink(t, outsideFile, excludePath)
+
+		_, err := RefreshGitHygiene(
+			testCtx(t),
+			repoDir,
+			[]string{testTargetAgents},
+			[]string{testSkillAlpha},
+			schema.IgnoreModeExclude,
+			false,
+		)
+		if !errors.Is(err, fsx.ErrPathEscape) {
+			t.Fatalf("RefreshGitHygiene(symlinked info/exclude) err = %v, want ErrPathEscape", err)
+		}
+
+		if got := mustReadFile(t, outsideFile); got != "KEEP_ME\n" {
+			t.Fatalf("external file was modified: got %q, want %q", got, "KEEP_ME\n")
+		}
+	})
+}
+
+func TestRefreshGitHygiene_RejectsNonGitGitDirFallback(t *testing.T) {
+	projDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	mustWriteFile(t, filepath.Join(projDir, ".git"), "gitdir: "+outsideDir+"\n")
+
+	t.Setenv("PATH", "")
+
+	_, err := RefreshGitHygiene(
+		testCtx(t),
+		projDir,
+		[]string{testTargetAgents},
+		[]string{testSkillAlpha},
+		schema.IgnoreModeExclude,
+		false,
+	)
+	if err == nil {
+		t.Fatalf("RefreshGitHygiene(non-git gitdir fallback) err = nil, want error")
+	}
+
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "info", "exclude")); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("external info/exclude must not be created, stat err = %v", statErr)
+	}
+}
+
+func TestHygiene_MissingInfoDirReadOnlyAndWrite(t *testing.T) {
+	t.Parallel()
+
+	repoDir := t.TempDir()
+	initGitRepoForTest(t, repoDir)
+
+	infoDir := filepath.Join(repoDir, ".git", "info")
+	if err := os.RemoveAll(infoDir); err != nil {
+		t.Fatalf("remove .git/info: %v", err)
+	}
+
+	m := schema.NewManifest()
+	m.Targets = []string{testTargetAgents}
+
+	stale, _, err := IsGitHygieneStale(
+		testCtx(t),
+		repoDir,
+		m,
+		[]string{testSkillAlpha},
+		schema.IgnoreModeExclude,
+	)
+	if err != nil || !stale {
+		t.Fatalf("IsGitHygieneStale(missing info/) = (%v, %v), want (true, nil)", stale, err)
+	}
+
+	if _, statErr := os.Stat(infoDir); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("IsGitHygieneStale must not create .git/info, stat err = %v", statErr)
+	}
+
+	if _, err := RefreshGitHygiene(
+		testCtx(t),
+		repoDir,
+		m.Targets,
+		[]string{testSkillAlpha},
+		schema.IgnoreModeExclude,
+		false,
+	); err != nil {
+		t.Fatalf("RefreshGitHygiene(missing info/): %v", err)
+	}
+
+	got := mustReadFile(t, filepath.Join(infoDir, "exclude"))
+	if !strings.Contains(got, "/.agents/skills/alpha\n") {
+		t.Fatalf("info/exclude missing expected entry:\n%s", got)
+	}
+}

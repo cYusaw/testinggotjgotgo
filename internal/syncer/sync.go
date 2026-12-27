@@ -193,6 +193,7 @@ func Sync(ctx context.Context, opts SyncOptions) (SyncResult, error) {
 		doPrune,
 		targets,
 		cfg,
+		lf,
 		staged,
 		conflictProjects,
 		res,
@@ -971,12 +972,13 @@ func commitSync(
 	doPrune bool,
 	targets []syncProjectTarget,
 	cfg *schema.Config,
+	lf *schema.LockFile,
 	staged []stagedFetch,
 	conflictProjects map[string]bool,
 	res SyncResult,
 	now time.Time,
 ) (SyncResult, error) {
-	lf, fetchedSet, err := commitSyncFetches(ctx, opts, staged, &res, now)
+	lf, fetchedSet, err := commitSyncFetches(ctx, opts, lf, staged, &res, now)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -999,20 +1001,26 @@ func commitSync(
 	return res, nil
 }
 
-// commitSyncFetches reloads lock.json and installs any staged fetches into the
-// store. It holds ~/.ars/.lock only when mutating the store (non-dry-run with
-// staged fetches) and runs deferred swap cleanup after releasing the lock.
+// commitSyncFetches installs any staged fetches into the store. It reuses the
+// already-loaded lockfile on dry runs and zero-fetch syncs unless
+// BeforeLockHook is set, and acquires ~/.ars/.lock with a fresh lockfile reload
+// only when mutating the store (non-dry-run with staged fetches).
 func commitSyncFetches(
 	ctx context.Context,
 	opts SyncOptions,
+	lf *schema.LockFile,
 	staged []stagedFetch,
 	res *SyncResult,
 	now time.Time,
 ) (*schema.LockFile, map[string]bool, error) {
 	if opts.DryRun || len(staged) == 0 {
-		lf, err := schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
-		if err != nil {
-			return nil, nil, fmt.Errorf("reload lockfile: %w", err)
+		if opts.BeforeLockHook != nil {
+			var err error
+
+			lf, err = schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
+			if err != nil {
+				return nil, nil, fmt.Errorf("reload lockfile: %w", err)
+			}
 		}
 
 		fetchedSet, _, err := commitStagedFetches(ctx, opts, staged, lf, res, now)
@@ -1028,7 +1036,7 @@ func commitSyncFetches(
 		return nil, nil, err
 	}
 
-	lf, err := schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
+	lf, err = schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
 	if err != nil {
 		unlockErr := lock.Unlock()
 

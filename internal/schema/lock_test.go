@@ -4,7 +4,9 @@
 package schema
 
 import (
+	"encoding/json/jsontext"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -328,5 +330,201 @@ func TestLoadBackupEntryRejectsSymlink(t *testing.T) {
 
 	if _, err := LoadBackupEntry(link); err == nil {
 		t.Fatal("LoadBackupEntry(symlink) = nil error, want non-regular file error")
+	}
+}
+
+func TestLoadLockFileStreamingCorruptInputs(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty", raw: ""},
+		{name: "whitespace", raw: "   \n\t "},
+		{name: "top-level array", raw: `[]`},
+		{name: "top-level null", raw: `null`},
+		{name: "missing schemaVersion", raw: `{"skills":{}}`},
+		{name: "null schemaVersion", raw: `{"schemaVersion":null,"skills":{}}`},
+		{name: "negative schemaVersion", raw: `{"schemaVersion":-1,"skills":{}}`},
+		{name: "string schemaVersion", raw: `{"schemaVersion":"1","skills":{}}`},
+		{name: "null skills", raw: `{"schemaVersion":1,"skills":null}`},
+		{name: "array skills", raw: `{"schemaVersion":1,"skills":[]}`},
+		{name: "non-object skill entry", raw: `{"schemaVersion":1,"skills":{"alpha":"git"}}`},
+		{name: "null skill entry", raw: `{"schemaVersion":1,"skills":{"alpha":null}}`},
+		{name: "null kind", raw: `{"schemaVersion":1,"skills":{"alpha":{"kind":null}}}`},
+		{name: "null source", raw: `{"schemaVersion":1,"skills":{"alpha":{"kind":"git","source":null}}}`},
+		{name: "null pinned", raw: `{"schemaVersion":1,"skills":{"alpha":{"kind":"git","pinned":null}}}`},
+		{name: "wrong type kind", raw: `{"schemaVersion":1,"skills":{"alpha":{"kind":123}}}`},
+		{name: "wrong type source number", raw: `{"schemaVersion":1,"skills":{"alpha":{"kind":"git","source":123}}}`},
+		{name: "wrong type source object", raw: `{"schemaVersion":1,"skills":{"alpha":{"kind":"git","source":{}}}}`},
+		{name: "wrong type pinned string", raw: `{"schemaVersion":1,"skills":{"alpha":{"kind":"git","pinned":"true"}}}`},
+		{name: "duplicate top-level key", raw: `{"schemaVersion":1,"schemaVersion":1,"skills":{}}`},
+		{name: "duplicate skill key", raw: `{"schemaVersion":1,"skills":{"alpha":{"kind":"git"},"alpha":{"kind":"local"}}}`},
+		{name: "duplicate entry field", raw: `{"schemaVersion":1,"skills":{"alpha":{"kind":"git","ref":"a","ref":"b"}}}`},
+		{name: "trailing object", raw: `{"schemaVersion":1,"skills":{}} {}`},
+		{name: "trailing garbage", raw: `{"schemaVersion":1,"skills":{}} trailing`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			lockPath := filepath.Join(t.TempDir(), "lock.json")
+			mustWriteFile(t, lockPath, tc.raw, 0o600)
+
+			if _, err := LoadLockFile(lockPath); !errors.Is(err, ErrCorruptJSON) {
+				t.Fatalf("LoadLockFile(%s) err = %v, want ErrCorruptJSON", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestLoadLockFileNewerSchemaVersionAndFieldOrdering(t *testing.T) {
+	t.Parallel()
+
+	newerCases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty skills", raw: `{"schemaVersion":2,"skills":{}}`},
+		{name: "future kind after version", raw: `{"schemaVersion":2,"skills":{"alpha":{"kind":"oci"}}}`},
+		{name: "version after skills", raw: `{"skills":{"alpha":{"kind":"git"}},"schemaVersion":2}`},
+	}
+
+	for _, tc := range newerCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			lockPath := filepath.Join(t.TempDir(), "lock.json")
+			mustWriteFile(t, lockPath, tc.raw+"\n", 0o600)
+
+			_, err := LoadLockFile(lockPath)
+
+			verErr, ok := errors.AsType[*UnsupportedVersionError](err)
+			if !ok || verErr.Found != 2 {
+				t.Fatalf("LoadLockFile(%s) err = %v, want *UnsupportedVersionError(Found=2)", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("valid version after skills", func(t *testing.T) {
+		t.Parallel()
+
+		lockPath := filepath.Join(t.TempDir(), "lock.json")
+		mustWriteFile(t, lockPath, `{"skills":{"alpha":{"kind":"git","source":"https://example.com/repo.git","pinned":true}},"schemaVersion":1}`+"\n", 0o600)
+
+		lf, err := LoadLockFile(lockPath)
+		if err != nil {
+			t.Fatalf("LoadLockFile: %v", err)
+		}
+
+		entry, ok := lf.Skills["alpha"]
+		if !ok || entry.Kind != KindGit || entry.Source != "https://example.com/repo.git" || !entry.Pinned {
+			t.Fatalf("unexpected entry: %+v (ok=%v)", entry, ok)
+		}
+	})
+
+	t.Run("absent skills key returns empty map", func(t *testing.T) {
+		t.Parallel()
+
+		lockPath := filepath.Join(t.TempDir(), "lock.json")
+		mustWriteFile(t, lockPath, `{"schemaVersion":1}`+"\n", 0o600)
+
+		lf, err := LoadLockFile(lockPath)
+		if err != nil {
+			t.Fatalf("LoadLockFile: %v", err)
+		}
+
+		if lf.Skills == nil || len(lf.Skills) != 0 {
+			t.Fatalf("expected non-nil empty Skills map, got %#v", lf.Skills)
+		}
+	})
+}
+
+func TestLockFileZeroExtraKeysRoundTripAndEqual(t *testing.T) {
+	t.Parallel()
+
+	lockPath := filepath.Join(t.TempDir(), "lock.json")
+	raw := `{
+  "schemaVersion": 1,
+  "skills": {
+    "alpha": {
+      "contentHash": "sha256:abc",
+      "installedAt": "2026-12-17T10:00:00Z",
+      "kind": "authored"
+    }
+  }
+}
+`
+	mustWriteFile(t, lockPath, raw, 0o600)
+
+	lf, err := LoadLockFile(lockPath)
+	if err != nil {
+		t.Fatalf("LoadLockFile: %v", err)
+	}
+
+	if lf.extra != nil {
+		t.Fatalf("expected lazy nil lf.extra when no unknown top-level keys exist, got %v", lf.extra)
+	}
+
+	entry := lf.Skills["alpha"]
+	if entry.extra != nil {
+		t.Fatalf("expected lazy nil entry.extra when no unknown entry keys exist, got %v", entry.extra)
+	}
+
+	withEmptyExtra := LockEntry{
+		Kind:        KindAuthored,
+		ContentHash: "sha256:abc",
+		InstalledAt: "2026-12-17T10:00:00Z",
+		extra:       map[string]jsontext.Value{},
+	}
+	if !entry.Equal(withEmptyExtra) || !withEmptyExtra.Equal(entry) {
+		t.Fatalf("expected LockEntry.Equal to treat nil and empty extra maps identically")
+	}
+
+	if err := SaveLockFile(lockPath, lf); err != nil {
+		t.Fatalf("SaveLockFile: %v", err)
+	}
+
+	if saved := mustReadFile(t, lockPath); saved != raw {
+		t.Fatalf("round-trip mismatch:\ngot:\n%s\nwant:\n%s", saved, raw)
+	}
+}
+
+func BenchmarkLoadLockFile(b *testing.B) {
+	lockPath := filepath.Join(b.TempDir(), "lock.json")
+	lf := NewLockFile()
+
+	for i := range 100 {
+		name := fmt.Sprintf("skill-%03d", i)
+		lf.Skills[name] = LockEntry{
+			Kind:        KindGit,
+			Source:      "https://github.com/acme/skills.git",
+			Subpath:     name,
+			Ref:         "main",
+			Pinned:      i%2 == 0,
+			Commit:      "0123456789abcdef0123456789abcdef01234567",
+			ContentHash: fmt.Sprintf("sha256:%064x", i),
+			InstalledAt: "2026-12-19T12:00:00Z",
+			UpdatedAt:   "2026-12-19T12:00:00Z",
+		}
+	}
+
+	if err := SaveLockFile(lockPath, lf); err != nil {
+		b.Fatalf("SaveLockFile: %v", err)
+	}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		loaded, err := LoadLockFile(lockPath)
+		if err != nil {
+			b.Fatalf("LoadLockFile: %v", err)
+		}
+
+		if len(loaded.Skills) != 100 {
+			b.Fatalf("len(loaded.Skills) = %d, want 100", len(loaded.Skills))
+		}
 	}
 }

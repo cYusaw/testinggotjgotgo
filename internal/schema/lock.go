@@ -155,36 +155,119 @@ func NewLockFile() *LockFile {
 	}
 }
 
-// LoadLockFile reads ~/.ars/lock.json. A missing file returns an empty v1
-// LockFile without creating any file on disk.
+// LoadLockFile reads ~/.ars/lock.json in a single streaming pass. A missing
+// file returns an empty v1 LockFile without creating any file on disk.
 func LoadLockFile(path string) (*LockFile, error) {
-	obj, _, exists, err := loadOptionalJSONDocument(path, "lock file")
+	f, err := os.Open(path) //nolint:gosec // path is a resolved library JSON path
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return NewLockFile(), nil
+		}
+
+		return nil, fmt.Errorf("read lock file %s: %w", path, err)
+	}
+
+	defer func() { _ = f.Close() }()
+
+	return streamLockFile(path, f)
+}
+
+// streamLockFile decodes a lock.json document from r in a single pass,
+// validating schemaVersion, skill names, and entry types while preserving
+// unknown top-level and per-entry keys lazily.
+func streamLockFile(path string, r io.Reader) (*LockFile, error) {
+	dec := jsontext.NewDecoder(r)
+
+	tok, err := dec.ReadToken()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("%s: %w: empty file", path, ErrCorruptJSON)
+		}
+
+		return nil, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+	}
+
+	if tok.Kind() != '{' {
+		return nil, fmt.Errorf("%s: %w: expected top-level JSON object", path, ErrCorruptJSON)
+	}
+
+	lf := &LockFile{
+		SchemaVersion: CurrentSchemaVersion,
+		Skills:        map[string]LockEntry{},
+	}
+
+	seenVersion, versionErr, err := scanLockFileFields(path, dec, lf)
 	if err != nil {
 		return nil, err
 	}
 
-	lf := NewLockFile()
-	if !exists {
-		return lf, nil
+	if err := consumeObjectEndAndEOF(path, dec); err != nil {
+		return nil, err
 	}
 
-	for key, raw := range obj {
-		switch key {
+	if !seenVersion {
+		return nil, fmt.Errorf("%s: %w: missing %q", path, ErrCorruptJSON, schemaVersionKey)
+	}
+
+	if versionErr != nil {
+		return nil, versionErr
+	}
+
+	return lf, nil
+}
+
+// scanLockFileFields streams top-level members of lock.json into lf.
+func scanLockFileFields(path string, dec *jsontext.Decoder, lf *LockFile) (bool, error, error) {
+	var (
+		seenVersion bool
+		versionErr  error
+	)
+
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return false, nil, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+		}
+
+		switch key := keyTok.String(); key {
 		case schemaVersionKey:
-			continue
-		case "skills":
-			skills, err := decodeLockSkills(path, raw)
+			rawVal, err := dec.ReadValue()
 			if err != nil {
-				return nil, err
+				return false, nil, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+			}
+
+			seenVersion = true
+			_, versionErr = parseSchemaVersionValue(path, rawVal)
+		case "skills":
+			if versionErr != nil {
+				if err := dec.SkipValue(); err != nil {
+					return false, nil, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+				}
+
+				continue
+			}
+
+			skills, err := streamLockSkills(path, dec)
+			if err != nil {
+				return false, nil, err
 			}
 
 			lf.Skills = skills
 		default:
-			lf.extra[key] = bytes.Clone(raw)
+			rawVal, err := dec.ReadValue()
+			if err != nil {
+				return false, nil, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+			}
+
+			if lf.extra == nil {
+				lf.extra = map[string]jsontext.Value{}
+			}
+
+			lf.extra[key] = bytes.Clone(rawVal)
 		}
 	}
 
-	return lf, nil
+	return seenVersion, versionErr, nil
 }
 
 // SaveLockFile writes lf atomically to path with mode 0600, preserving unknown
@@ -417,20 +500,31 @@ func encodeBackupEntryBytes(be *BackupEntry) ([]byte, error) {
 	return encodeJSONObject(obj)
 }
 
-// decodeLockSkills decodes the top-level "skills" map in lock.json.
-func decodeLockSkills(path string, raw jsontext.Value) (map[string]LockEntry, error) {
-	obj, err := decodeJSONObject(path+" (skills)", raw)
+// streamLockSkills streams the top-level "skills" object in lock.json.
+func streamLockSkills(path string, dec *jsontext.Decoder) (map[string]LockEntry, error) {
+	tok, err := dec.ReadToken()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s (skills): %w: %w", path, ErrCorruptJSON, err)
 	}
 
-	skills := make(map[string]LockEntry, len(obj))
-	for name, entryRaw := range obj {
+	if tok.Kind() != '{' {
+		return nil, fmt.Errorf("%s (skills): %w: expected top-level JSON object", path, ErrCorruptJSON)
+	}
+
+	skills := map[string]LockEntry{}
+
+	for dec.PeekKind() != '}' {
+		nameTok, err := dec.ReadToken()
+		if err != nil {
+			return nil, fmt.Errorf("%s (skills): %w: %w", path, ErrCorruptJSON, err)
+		}
+
+		name := nameTok.String()
 		if err := naming.ValidateSkillName(name); err != nil {
 			return nil, fmt.Errorf("%s: %w: invalid skill name %q: %w", path, ErrCorruptJSON, name, err)
 		}
 
-		entry, err := decodeLockEntry(path+" (skills."+name+")", entryRaw)
+		entry, err := streamLockEntry(path, name, dec)
 		if err != nil {
 			return nil, err
 		}
@@ -438,62 +532,188 @@ func decodeLockSkills(path string, raw jsontext.Value) (map[string]LockEntry, er
 		skills[name] = entry
 	}
 
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, fmt.Errorf("%s (skills): %w: %w", path, ErrCorruptJSON, err)
+	}
+
 	return skills, nil
 }
 
-// decodeLockEntry decodes a single skill entry object and validates its Kind.
+// decodeLockEntry decodes a single raw skill entry object and validates its Kind.
 func decodeLockEntry(path string, raw jsontext.Value) (LockEntry, error) {
-	obj, err := decodeJSONObject(path, raw)
+	dec := jsontext.NewDecoder(bytes.NewReader(raw))
+
+	entry, err := streamLockEntry(path, "", dec)
 	if err != nil {
 		return LockEntry{}, err
 	}
 
-	entry := LockEntry{extra: map[string]jsontext.Value{}}
-
-	for key, val := range obj {
-		if err := decodeLockEntryField(path, key, val, &entry); err != nil {
-			return LockEntry{}, err
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return LockEntry{}, fmt.Errorf("%s: %w: unexpected trailing data", path, ErrCorruptJSON)
 		}
-	}
 
-	if !IsValidSkillKind(entry.Kind) {
-		return LockEntry{}, fmt.Errorf("%s: %w: invalid skill kind %q", path, ErrCorruptJSON, entry.Kind)
+		return LockEntry{}, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
 	}
 
 	return entry, nil
 }
 
-// decodeLockEntryField decodes one key of a LockEntry or preserves it in extra.
-func decodeLockEntryField(path, key string, val jsontext.Value, entry *LockEntry) error {
-	switch key {
-	case "kind":
-		return unmarshalRawValue(path, key, val, &entry.Kind)
-	case "source":
-		return unmarshalRawValue(path, key, val, &entry.Source)
-	case "subpath":
-		return unmarshalRawValue(path, key, val, &entry.Subpath)
-	case "ref":
-		return unmarshalRawValue(path, key, val, &entry.Ref)
-	case "pinned":
-		return unmarshalRawValue(path, key, val, &entry.Pinned)
-	case "commit":
-		return unmarshalRawValue(path, key, val, &entry.Commit)
-	case "sourcePath":
-		return unmarshalRawValue(path, key, val, &entry.SourcePath)
-	case "path":
-		return unmarshalRawValue(path, key, val, &entry.Path)
-	case "originalName":
-		return unmarshalRawValue(path, key, val, &entry.OriginalName)
-	case "contentHash":
-		return unmarshalRawValue(path, key, val, &entry.ContentHash)
-	case "installedAt":
-		return unmarshalRawValue(path, key, val, &entry.InstalledAt)
-	case "updatedAt":
-		return unmarshalRawValue(path, key, val, &entry.UpdatedAt)
-	default:
-		entry.extra[key] = bytes.Clone(val)
+// lockEntryErrorPath formats the error context for a LockEntry only on error
+// so the hot decode path avoids per-skill string concatenation.
+func lockEntryErrorPath(path, skillName string) string {
+	if skillName == "" {
+		return path
+	}
+
+	return path + " (skills." + skillName + ")"
+}
+
+// streamLockEntry decodes a single skill entry object directly from dec tokens,
+// allocating entry.extra lazily only when an unknown key is present.
+func streamLockEntry(path, skillName string, dec *jsontext.Decoder) (LockEntry, error) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return LockEntry{}, fmt.Errorf("%s: %w: %w", lockEntryErrorPath(path, skillName), ErrCorruptJSON, err)
+	}
+
+	if tok.Kind() != '{' {
+		return LockEntry{}, fmt.Errorf("%s: %w: expected top-level JSON object", lockEntryErrorPath(path, skillName), ErrCorruptJSON)
+	}
+
+	var entry LockEntry
+
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return LockEntry{}, fmt.Errorf("%s: %w: %w", lockEntryErrorPath(path, skillName), ErrCorruptJSON, err)
+		}
+
+		if err := streamLockEntryField(path, skillName, keyTok.String(), dec, &entry); err != nil {
+			return LockEntry{}, err
+		}
+	}
+
+	if _, err := dec.ReadToken(); err != nil {
+		return LockEntry{}, fmt.Errorf("%s: %w: %w", lockEntryErrorPath(path, skillName), ErrCorruptJSON, err)
+	}
+
+	if !IsValidSkillKind(entry.Kind) {
+		return LockEntry{}, fmt.Errorf("%s: %w: invalid skill kind %q", lockEntryErrorPath(path, skillName), ErrCorruptJSON, entry.Kind)
+	}
+
+	return entry, nil
+}
+
+// streamLockEntryField decodes one key of a LockEntry from dec or preserves it
+// in entry.extra.
+func streamLockEntryField(path, skillName, key string, dec *jsontext.Decoder, entry *LockEntry) error {
+	if dst, ok := lockEntryStringField(entry, key); ok {
+		val, err := readJSONStringField(path, skillName, key, dec)
+		if err != nil {
+			return err
+		}
+
+		*dst = val
 
 		return nil
+	}
+
+	switch key {
+	case "kind":
+		val, err := readJSONStringField(path, skillName, key, dec)
+		if err != nil {
+			return err
+		}
+
+		entry.Kind = SkillKind(val)
+
+		return nil
+	case "pinned":
+		val, err := readJSONBoolField(path, skillName, key, dec)
+		if err != nil {
+			return err
+		}
+
+		entry.Pinned = val
+
+		return nil
+	default:
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return fmt.Errorf("%s: %w: field %q: %w", lockEntryErrorPath(path, skillName), ErrCorruptJSON, key, err)
+		}
+
+		if entry.extra == nil {
+			entry.extra = map[string]jsontext.Value{}
+		}
+
+		entry.extra[key] = bytes.Clone(raw)
+
+		return nil
+	}
+}
+
+// lockEntryStringField returns a pointer to the matching string field on entry.
+func lockEntryStringField(entry *LockEntry, key string) (*string, bool) {
+	switch key {
+	case "source":
+		return &entry.Source, true
+	case "subpath":
+		return &entry.Subpath, true
+	case "ref":
+		return &entry.Ref, true
+	case "commit":
+		return &entry.Commit, true
+	case "sourcePath":
+		return &entry.SourcePath, true
+	case "path":
+		return &entry.Path, true
+	case "originalName":
+		return &entry.OriginalName, true
+	case "contentHash":
+		return &entry.ContentHash, true
+	case "installedAt":
+		return &entry.InstalledAt, true
+	case "updatedAt":
+		return &entry.UpdatedAt, true
+	default:
+		return nil, false
+	}
+}
+
+// readJSONStringField reads a non-null JSON string token from dec.
+func readJSONStringField(path, skillName, field string, dec *jsontext.Decoder) (string, error) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return "", fmt.Errorf("%s: %w: field %q: %w", lockEntryErrorPath(path, skillName), ErrCorruptJSON, field, err)
+	}
+
+	if tok.Kind() == 'n' {
+		return "", fmt.Errorf("%s: %w: field %q must not be null", lockEntryErrorPath(path, skillName), ErrCorruptJSON, field)
+	}
+
+	if tok.Kind() != '"' {
+		return "", fmt.Errorf("%s: %w: field %q must be a string", lockEntryErrorPath(path, skillName), ErrCorruptJSON, field)
+	}
+
+	return tok.String(), nil
+}
+
+// readJSONBoolField reads a non-null JSON boolean token from dec.
+func readJSONBoolField(path, skillName, field string, dec *jsontext.Decoder) (bool, error) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return false, fmt.Errorf("%s: %w: field %q: %w", lockEntryErrorPath(path, skillName), ErrCorruptJSON, field, err)
+	}
+
+	switch tok.Kind() {
+	case 't', 'f':
+		return tok.Bool(), nil
+	case 'n':
+		return false, fmt.Errorf("%s: %w: field %q must not be null", lockEntryErrorPath(path, skillName), ErrCorruptJSON, field)
+	default:
+		return false, fmt.Errorf("%s: %w: field %q must be a boolean", lockEntryErrorPath(path, skillName), ErrCorruptJSON, field)
 	}
 }
 

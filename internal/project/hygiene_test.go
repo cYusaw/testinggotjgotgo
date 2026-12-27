@@ -654,3 +654,56 @@ func TestHygiene_MissingInfoDirReadOnlyAndWrite(t *testing.T) {
 		t.Fatalf("info/exclude missing expected entry:\n%s", got)
 	}
 }
+
+func TestBuildHygienePlan_NoGitSubprocess(t *testing.T) {
+	repoDir := t.TempDir()
+	initGitRepoForTest(t, repoDir)
+
+	nestedDir := filepath.Join(repoDir, "apps", "web")
+	if err := os.MkdirAll(nestedDir, 0o750); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+
+	wtDir := filepath.Join(t.TempDir(), "linked-wt-hygiene")
+	runGitForTest(t, repoDir, "worktree", "add", "-b", "wt-hygiene", wtDir)
+
+	nonGitDir := t.TempDir()
+
+	binDir := t.TempDir()
+	logPath := filepath.Join(binDir, "git-invocations.log")
+	shimPath := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\necho \"$*\" >> " + logPath + "\nexit 99\n"
+
+	if err := os.WriteFile(shimPath, []byte(script), 0o700); err != nil { //nolint:gosec // test shim executable
+		t.Fatalf("write git shim: %v", err)
+	}
+
+	t.Setenv("PATH", binDir)
+
+	targets := []string{testTargetAgents}
+	skills := []string{testSkillAlpha}
+
+	rootPlan, err := buildHygienePlan(testCtx(t), repoDir, targets, skills, schema.IgnoreModeExclude)
+	if err != nil || !rootPlan.inGit || rootPlan.isLinkedWorktree || rootPlan.relRoot != "." || !rootPlan.writeExclude {
+		t.Fatalf("buildHygienePlan(root) = (%+v, %v), want inGit=true relRoot=. writeExclude=true", rootPlan, err)
+	}
+
+	nestedPlan, err := buildHygienePlan(testCtx(t), nestedDir, targets, skills, schema.IgnoreModeExclude)
+	if err != nil || !nestedPlan.inGit || nestedPlan.isLinkedWorktree || nestedPlan.relRoot != "apps/web" {
+		t.Fatalf("buildHygienePlan(nested) = (%+v, %v), want inGit=true relRoot=apps/web", nestedPlan, err)
+	}
+
+	wtPlan, err := buildHygienePlan(testCtx(t), wtDir, targets, skills, schema.IgnoreModeExclude)
+	if err != nil || !wtPlan.inGit || !wtPlan.isLinkedWorktree || !wtPlan.writeExclude {
+		t.Fatalf("buildHygienePlan(worktree) = (%+v, %v), want inGit=true isLinkedWorktree=true", wtPlan, err)
+	}
+
+	nonGitPlan, err := buildHygienePlan(testCtx(t), nonGitDir, targets, skills, schema.IgnoreModeExclude)
+	if err != nil || nonGitPlan.inGit || nonGitPlan.isLinkedWorktree || nonGitPlan.writeExclude || nonGitPlan.excludePath != "" {
+		t.Fatalf("buildHygienePlan(non-git) = (%+v, %v), want inGit=false", nonGitPlan, err)
+	}
+
+	if data, readErr := os.ReadFile(logPath); readErr == nil { //nolint:gosec // test log path inside t.TempDir()
+		t.Fatalf("git subprocess was unexpectedly invoked by buildHygienePlan:\n%s", string(data))
+	}
+}

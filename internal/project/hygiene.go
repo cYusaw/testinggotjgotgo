@@ -205,7 +205,7 @@ func buildHygienePlan(
 	targets, activeSkills []string,
 	effectiveMode string,
 ) (hygienePlan, error) {
-	excludePath, isLinkedWorktree, inGit, err := gitx.ExcludeInfo(ctx, projectRoot)
+	excludeInfo, err := gitx.ResolveExcludeInfo(ctx, projectRoot)
 	if err != nil {
 		return hygienePlan{}, fmt.Errorf("inspect git exclude info: %w", err)
 	}
@@ -213,30 +213,28 @@ func buildHygienePlan(
 	relRoot := "."
 	repoRoot := ""
 
-	if inGit {
-		if root, ok := gitx.RepoRoot(ctx, projectRoot); ok {
-			repoRoot = root
-			relRoot = computeRelRoot(projectRoot, repoRoot)
-		}
+	if excludeInfo.InGit && excludeInfo.RepoRoot != "" {
+		repoRoot = excludeInfo.RepoRoot
+		relRoot = computeRelRoot(projectRoot, repoRoot)
 	}
 
-	excludeBaseDir := resolveExcludeBaseDir(repoRoot, excludePath)
+	excludeBaseDir := resolveExcludeBaseDir(repoRoot, excludeInfo.ExcludePath)
 
 	plan := hygienePlan{
 		effectiveMode:    effectiveMode,
 		relRoot:          relRoot,
 		excludeBaseDir:   excludeBaseDir,
-		excludePath:      excludePath,
+		excludePath:      excludeInfo.ExcludePath,
 		gitignoreBaseDir: filepath.Clean(projectRoot),
 		gitignorePath:    filepath.Join(projectRoot, gitignoreFilename),
-		inGit:            inGit,
-		isLinkedWorktree: isLinkedWorktree,
+		inGit:            excludeInfo.InGit,
+		isLinkedWorktree: excludeInfo.IsLinkedWorktree,
 	}
 
 	switch effectiveMode {
 	case schema.IgnoreModeExclude:
-		plan.writeExclude = inGit
-		if inGit {
+		plan.writeExclude = excludeInfo.InGit
+		if excludeInfo.InGit {
 			plan.excludeEntries = buildIgnoreEntries(targets, activeSkills, relRoot)
 		}
 	case schema.IgnoreModeGitignore:

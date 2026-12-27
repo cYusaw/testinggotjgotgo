@@ -26,12 +26,33 @@ const (
 func setup100SkillFixture(tb testing.TB) (string, string) {
 	tb.Helper()
 
+	return setup100SkillFixtureOpts(tb, false)
+}
+
+// setup100SkillGitFixture generates the same 100-skill fixture inside an
+// initialized Git repository with exclude-mode hygiene active.
+func setup100SkillGitFixture(tb testing.TB) (string, string) {
+	tb.Helper()
+
+	return setup100SkillFixtureOpts(tb, true)
+}
+
+func setup100SkillFixtureOpts(tb testing.TB, initGit bool) (string, string) {
+	tb.Helper()
+
 	rootDir := tb.TempDir()
 	arsHome := filepath.Join(rootDir, ".ars")
 	projDir := filepath.Join(rootDir, "project")
 
 	if err := os.MkdirAll(projDir, 0o750); err != nil {
 		tb.Fatalf("mkdir project dir: %v", err)
+	}
+
+	if initGit {
+		cmd := exec.CommandContext(tb.Context(), "git", "init", projDir) //nolint:gosec // test fixture initializes temp repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			tb.Fatalf("git init %s: %v\n%s", projDir, err, string(out))
+		}
 	}
 
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
@@ -67,7 +88,12 @@ func setup100SkillFixture(tb testing.TB) (string, string) {
 		tb.Fatalf("save config.json: %v", err)
 	}
 
-	runFixtureCLI(tb, arsHome, projDir, ExitOK, testCmdInit, testIgnoreArg, testIgnoreNone)
+	ignoreMode := testIgnoreNone
+	if initGit {
+		ignoreMode = schema.IgnoreModeExclude
+	}
+
+	runFixtureCLI(tb, arsHome, projDir, ExitOK, testCmdInit, testIgnoreArg, ignoreMode)
 
 	enableArgs := make([]string, 0, 51)
 	enableArgs = append(enableArgs, "enable")
@@ -184,6 +210,41 @@ func BenchmarkDoctor100(b *testing.B) {
 
 func BenchmarkSync100(b *testing.B) {
 	arsHome, projDir := setup100SkillFixture(b)
+
+	for b.Loop() {
+		runFixtureCLI(b, arsHome, projDir, ExitOK, testCmdSync)
+	}
+}
+
+func BenchmarkEnable100Git(b *testing.B) {
+	arsHome, projDir := setup100SkillGitFixture(b)
+
+	for b.Loop() {
+		runFixtureCLI(b, arsHome, projDir, ExitOK, "enable", "skill-050")
+		b.StopTimer()
+		runFixtureCLI(b, arsHome, projDir, ExitOK, "disable", "skill-050")
+		b.StartTimer()
+	}
+}
+
+func BenchmarkStatus100Git(b *testing.B) {
+	arsHome, projDir := setup100SkillGitFixture(b)
+
+	for b.Loop() {
+		runFixtureCLI(b, arsHome, projDir, ExitOK, testCmdStatus)
+	}
+}
+
+func BenchmarkDoctor100Git(b *testing.B) {
+	arsHome, projDir := setup100SkillGitFixture(b)
+
+	for b.Loop() {
+		runFixtureCLI(b, arsHome, projDir, ExitOK, testCmdDoctor)
+	}
+}
+
+func BenchmarkSync100Git(b *testing.B) {
+	arsHome, projDir := setup100SkillGitFixture(b)
 
 	for b.Loop() {
 		runFixtureCLI(b, arsHome, projDir, ExitOK, testCmdSync)

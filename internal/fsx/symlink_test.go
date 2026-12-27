@@ -244,3 +244,95 @@ func TestClassifyTargetEntryMissingStoreUnderSymlinkedAncestor(t *testing.T) {
 		t.Fatalf("kind = %s (resolved=%q), want EntryManagedDangling", kind, resolved)
 	}
 }
+
+func TestTargetClassifier(t *testing.T) {
+	t.Parallel()
+
+	if _, err := fsx.NewTargetClassifier(""); err == nil {
+		t.Fatal("NewTargetClassifier empty storeDir succeeded")
+	}
+
+	root := t.TempDir()
+	realHome := filepath.Join(root, "real-home")
+	aliasHome := filepath.Join(root, "alias-home")
+	storeDir := filepath.Join(realHome, "store")
+	aliasStore := filepath.Join(aliasHome, "store")
+	targetDir := filepath.Join(root, "project", ".agents", "skills")
+	externalDir := filepath.Join(root, "dev", "linked")
+
+	for _, d := range []string{storeDir, targetDir, externalDir} {
+		mustMkdirAll(t, d)
+	}
+
+	mustSymlink(t, realHome, aliasHome)
+	mustMkdirAll(t, filepath.Join(storeDir, "direct"))
+	mustSymlink(t, externalDir, filepath.Join(storeDir, "linked"))
+	mustSymlink(t, filepath.Join(root, "dev", "gone"), filepath.Join(storeDir, "broken-linked"))
+
+	mustSymlink(t, filepath.Join(storeDir, "direct"), filepath.Join(targetDir, "direct"))
+	mustSymlink(t, filepath.Join(aliasStore, "linked"), filepath.Join(targetDir, "linked"))
+	mustSymlink(t, filepath.Join(storeDir, "direct"), filepath.Join(targetDir, "wrong-dest"))
+	mustSymlink(t, filepath.Join(storeDir, "missing-store"), filepath.Join(targetDir, "missing-store"))
+	mustSymlink(t, filepath.Join(storeDir, "broken-linked"), filepath.Join(targetDir, "broken-linked"))
+	mustSymlink(t, externalDir, filepath.Join(targetDir, "unmanaged-sym"))
+	mustMkdirAll(t, filepath.Join(targetDir, "unmanaged-dir"))
+	mustWriteFile(t, filepath.Join(targetDir, "unmanaged-file"), "data", 0o600)
+
+	classifier, err := fsx.NewTargetClassifier(aliasStore)
+	if err != nil {
+		t.Fatalf("NewTargetClassifier() error = %v", err)
+	}
+
+	if _, _, err := classifier.ClassifyEntry(""); err == nil {
+		t.Fatal("ClassifyEntry empty path succeeded")
+	}
+
+	if _, _, err := classifier.ClassifyDirEntry("", nil); err == nil {
+		t.Fatal("ClassifyDirEntry empty dir succeeded")
+	}
+
+	if _, _, err := classifier.ClassifyDirEntry(targetDir, nil); err == nil {
+		t.Fatal("ClassifyDirEntry nil entry succeeded")
+	}
+
+	wantByName := map[string]fsx.EntryKind{
+		"direct":         fsx.EntryManaged,
+		"linked":         fsx.EntryManaged,
+		"wrong-dest":     fsx.EntryManagedWrongDest,
+		"missing-store":  fsx.EntryManagedDangling,
+		"broken-linked":  fsx.EntryManagedDangling,
+		"unmanaged-sym":  fsx.EntryUnmanagedSymlink,
+		"unmanaged-dir":  fsx.EntryUnmanagedDir,
+		"unmanaged-file": fsx.EntryUnmanagedFile,
+	}
+
+	entries, err := os.ReadDir(targetDir)
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+
+	for _, entry := range entries {
+		wantKind, ok := wantByName[entry.Name()]
+		if !ok {
+			t.Fatalf("unexpected entry %q", entry.Name())
+		}
+
+		gotDirKind, gotDirResolved, err := classifier.ClassifyDirEntry(targetDir, entry)
+		if err != nil {
+			t.Fatalf("ClassifyDirEntry(%s) error = %v", entry.Name(), err)
+		}
+
+		gotEntryKind, gotEntryResolved, err := classifier.ClassifyEntry(filepath.Join(targetDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("ClassifyEntry(%s) error = %v", entry.Name(), err)
+		}
+
+		if gotDirKind != wantKind || gotEntryKind != wantKind {
+			t.Fatalf("%s kinds = (dir=%s, entry=%s), want %s", entry.Name(), gotDirKind, gotEntryKind, wantKind)
+		}
+
+		if gotDirResolved != gotEntryResolved {
+			t.Fatalf("%s resolved mismatch: dir=%q entry=%q", entry.Name(), gotDirResolved, gotEntryResolved)
+		}
+	}
+}

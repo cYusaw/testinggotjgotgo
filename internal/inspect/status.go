@@ -125,6 +125,8 @@ func Status(ctx context.Context, opts StatusOptions) (StatusResult, error) {
 	return buildStatusResult(ctx, opts.HomeDir, opts.ProjectRoot, manifestPath, manifest, cfg, lockFile)
 }
 
+type targetScannerFunc func(projectRoot, homeDir string, targets []string) ([]project.TargetSnapshot, error)
+
 // buildStatusResult evaluates status from an already-loaded manifest, config,
 // and lockfile (shared by Status and Projects).
 func buildStatusResult(
@@ -134,19 +136,39 @@ func buildStatusResult(
 	cfg *schema.Config,
 	lockFile *schema.LockFile,
 ) (StatusResult, error) {
+	return buildStatusResultWithScanner(
+		ctx,
+		homeDir,
+		projectRoot,
+		manifestPath,
+		manifest,
+		cfg,
+		lockFile,
+		project.ScanTargets,
+	)
+}
+
+func buildStatusResultWithScanner(
+	ctx context.Context,
+	homeDir, projectRoot, manifestPath string,
+	manifest *schema.Manifest,
+	cfg *schema.Config,
+	lockFile *schema.LockFile,
+	scanTargets targetScannerFunc,
+) (StatusResult, error) {
 	res := project.ResolveActive(manifest, cfg)
 
-	targetInfos, err := project.ListTargets(projectRoot, homeDir, manifest)
+	snapshots, err := scanTargets(projectRoot, homeDir, manifest.Targets)
 	if err != nil {
 		return StatusResult{}, fmt.Errorf("inspect targets: %w", err)
 	}
 
-	targets := make([]StatusTarget, 0, len(targetInfos))
-	for _, ti := range targetInfos {
+	targets := make([]StatusTarget, 0, len(snapshots))
+	for _, snap := range snapshots {
 		targets = append(targets, StatusTarget{
-			Path:      ti.Path,
-			Managed:   ti.Managed,
-			Unmanaged: ti.Unmanaged,
+			Path:      snap.Target,
+			Managed:   snap.Managed,
+			Unmanaged: snap.Unmanaged,
 		})
 	}
 
@@ -162,7 +184,16 @@ func buildStatusResult(
 		return StatusResult{}, fmt.Errorf("calculate budget: %w", err)
 	}
 
-	details, err := evaluateProjectDrift(ctx, homeDir, projectRoot, manifest, res.Active, cfg, lockFile)
+	details, err := evaluateProjectDriftWithSnapshots(
+		ctx,
+		homeDir,
+		projectRoot,
+		manifest,
+		res.Active,
+		cfg,
+		lockFile,
+		snapshots,
+	)
 	if err != nil {
 		return StatusResult{}, err
 	}
@@ -237,6 +268,27 @@ func evaluateProjectSync(
 		return driftDetails{}, err
 	}
 
+	snapshots, err := project.ScanTargets(projectRoot, homeDir, manifest.Targets)
+	if err != nil {
+		return driftDetails{}, fmt.Errorf("inspect targets: %w", err)
+	}
+
+	return evaluateProjectSyncWithSnapshots(ctx, homeDir, manifest, activeSkills, snapshots)
+}
+
+// evaluateProjectSyncWithSnapshots evaluates core sync status from pre-scanned
+// target snapshots without re-reading or re-classifying target directories.
+func evaluateProjectSyncWithSnapshots(
+	ctx context.Context,
+	homeDir string,
+	manifest *schema.Manifest,
+	activeSkills []string,
+	snapshots []project.TargetSnapshot,
+) (driftDetails, error) {
+	if err := ctx.Err(); err != nil {
+		return driftDetails{}, err
+	}
+
 	storeDir := storeDirPath(homeDir)
 
 	installable, missingStore, err := partitionActiveStoreSkills(storeDir, activeSkills)
@@ -251,30 +303,19 @@ func evaluateProjectSync(
 	conflictSet := make(map[string]struct{})
 
 	hasMispointed := false
+	hasStaleOrDangling := false
 
-	if err := inspectActiveTargetLinks(
-		projectRoot,
-		storeDir,
-		manifest.Targets,
+	evaluateTargetSnapshots(
+		snapshots,
+		activeSkills,
 		installable,
 		missingStore,
 		missingSet,
 		staleSet,
 		conflictSet,
 		&hasMispointed,
-	); err != nil {
-		return driftDetails{}, err
-	}
-
-	staleManaged, err := project.ListStaleManagedSymlinks(projectRoot, homeDir, manifest.Targets, activeSkills)
-	if err != nil {
-		return driftDetails{}, fmt.Errorf("list stale managed symlinks: %w", err)
-	}
-
-	hasStaleOrDangling := len(staleManaged) > 0
-	for _, sm := range staleManaged {
-		staleSet[sm.Target+"/"+sm.Skill] = struct{}{}
-	}
+		&hasStaleOrDangling,
+	)
 
 	missingSymlinks := sortedKeysOrEmpty(missingSet)
 	staleSymlinks := sortedKeysOrEmpty(staleSet)
@@ -301,17 +342,19 @@ func evaluateProjectSync(
 	}, nil
 }
 
-// evaluateProjectDrift inspects target symlinks, missing store skills, git
-// hygiene, and locally edited git skills for a project.
-func evaluateProjectDrift(
+// evaluateProjectDriftWithSnapshots evaluates project drift from pre-scanned
+// target snapshots, adding git hygiene and locally edited git skill checks on
+// top of core sync evaluation.
+func evaluateProjectDriftWithSnapshots(
 	ctx context.Context,
 	homeDir, projectRoot string,
 	manifest *schema.Manifest,
 	activeSkills []string,
 	cfg *schema.Config,
 	lockFile *schema.LockFile,
+	snapshots []project.TargetSnapshot,
 ) (driftDetails, error) {
-	details, err := evaluateProjectSync(ctx, homeDir, projectRoot, manifest, activeSkills)
+	details, err := evaluateProjectSyncWithSnapshots(ctx, homeDir, manifest, activeSkills, snapshots)
 	if err != nil {
 		return driftDetails{}, err
 	}
@@ -391,49 +434,47 @@ func partitionMissingBySource(
 	return fetchable, unfetchable
 }
 
-// inspectActiveTargetLinks classifies active skill entries in each configured
-// target directory to record missing symlinks, mispointed symlinks, and
-// unmanaged conflicts.
-func inspectActiveTargetLinks(
-	projectRoot, storeDir string,
-	targets, installable, missingStore []string,
+// evaluateTargetSnapshots derives missing symlinks, mispointed symlinks,
+// unmanaged conflicts, and stale managed symlinks from pre-scanned target
+// snapshots and the already-computed missingStore partition.
+func evaluateTargetSnapshots(
+	snapshots []project.TargetSnapshot,
+	activeSkills, installable, missingStore []string,
 	missingSet, staleSet, conflictSet map[string]struct{},
-	hasMispointed *bool,
-) error {
-	for _, target := range targets {
-		normTarget, targetDir, err := project.ResolveContainedTargetDir(projectRoot, target)
-		if err != nil {
-			return err
-		}
-
-		if err := inspectInstallableTargetLinks(normTarget, targetDir, storeDir, installable, missingSet, staleSet, conflictSet, hasMispointed); err != nil {
-			return err
-		}
-
-		if err := inspectMissingStoreConflicts(normTarget, targetDir, storeDir, missingStore, conflictSet); err != nil {
-			return err
-		}
+	hasMispointed, hasStaleOrDangling *bool,
+) {
+	activeSet := make(map[string]struct{}, len(activeSkills))
+	for _, name := range activeSkills {
+		activeSet[name] = struct{}{}
 	}
 
-	return nil
+	missingStoreSet := make(map[string]struct{}, len(missingStore))
+	for _, name := range missingStore {
+		missingStoreSet[name] = struct{}{}
+	}
+
+	for _, snap := range snapshots {
+		inspectInstallableTargetLinks(snap, installable, missingSet, staleSet, conflictSet, hasMispointed)
+		inspectMissingStoreConflicts(snap, missingStore, conflictSet)
+		inspectStaleTargetLinks(snap, activeSet, missingStoreSet, staleSet, hasStaleOrDangling)
+	}
 }
 
-// inspectInstallableTargetLinks classifies installable skills in a single target.
+// inspectInstallableTargetLinks checks installable skills against a target
+// snapshot to record missing symlinks, mispointed symlinks, and conflicts.
 func inspectInstallableTargetLinks(
-	normTarget, targetDir, storeDir string,
+	snap project.TargetSnapshot,
 	installable []string,
 	missingSet, staleSet, conflictSet map[string]struct{},
 	hasMispointed *bool,
-) error {
+) {
 	for _, skillName := range installable {
-		linkPath := filepath.Join(targetDir, skillName)
-
-		kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
-		if err != nil {
-			return fmt.Errorf("classify %s: %w", linkPath, err)
+		kind := fsx.EntryMissing
+		if entry, ok := snap.ByName[skillName]; ok {
+			kind = entry.Kind
 		}
 
-		key := normTarget + "/" + skillName
+		key := snap.Target + "/" + skillName
 
 		switch kind {
 		case fsx.EntryMissing:
@@ -447,33 +488,58 @@ func inspectInstallableTargetLinks(
 			// Managed symlink is in place.
 		}
 	}
-
-	return nil
 }
 
 // inspectMissingStoreConflicts records unmanaged target entries blocking
 // active skills that are missing from the local store.
 func inspectMissingStoreConflicts(
-	normTarget, targetDir, storeDir string,
+	snap project.TargetSnapshot,
 	missingStore []string,
 	conflictSet map[string]struct{},
-) error {
+) {
 	for _, skillName := range missingStore {
-		linkPath := filepath.Join(targetDir, skillName)
-
-		kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
-		if err != nil {
-			return fmt.Errorf("classify %s: %w", linkPath, err)
+		entry, ok := snap.ByName[skillName]
+		if !ok {
+			continue
 		}
 
-		if kind == fsx.EntryUnmanagedFile ||
-			kind == fsx.EntryUnmanagedDir ||
-			kind == fsx.EntryUnmanagedSymlink {
-			conflictSet[normTarget+"/"+skillName] = struct{}{}
+		if entry.Kind == fsx.EntryUnmanagedFile ||
+			entry.Kind == fsx.EntryUnmanagedDir ||
+			entry.Kind == fsx.EntryUnmanagedSymlink {
+			conflictSet[snap.Target+"/"+skillName] = struct{}{}
 		}
 	}
+}
 
-	return nil
+// inspectStaleTargetLinks records managed symlinks outside activeSet or
+// dangling because their store entry is in missingStoreSet.
+func inspectStaleTargetLinks(
+	snap project.TargetSnapshot,
+	activeSet, missingStoreSet map[string]struct{},
+	staleSet map[string]struct{},
+	hasStaleOrDangling *bool,
+) {
+	for _, entry := range snap.Entries {
+		if !project.IsManagedKind(entry.Kind) {
+			continue
+		}
+
+		if _, active := activeSet[entry.Name]; !active {
+			staleSet[snap.Target+"/"+entry.Name] = struct{}{}
+			*hasStaleOrDangling = true
+
+			continue
+		}
+
+		if entry.Kind != fsx.EntryManagedDangling {
+			continue
+		}
+
+		if _, missing := missingStoreSet[entry.Name]; missing {
+			staleSet[snap.Target+"/"+entry.Name] = struct{}{}
+			*hasStaleOrDangling = true
+		}
+	}
 }
 
 // collectLocallyEditedActive returns the sorted active git skills whose store

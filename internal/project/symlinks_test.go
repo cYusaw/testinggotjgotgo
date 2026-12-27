@@ -431,8 +431,8 @@ func TestScanTargets_SinglePassMissingAndContainment(t *testing.T) {
 		t.Fatalf("snaps[0] = %+v, want %s exists=true managed=1 unmanaged=1", snaps[0], testTargetAgents)
 	}
 
-	if got, ok := snaps[0].ByName[testSkillAlpha]; !ok || got.Kind != fsx.EntryManaged {
-		t.Fatalf("ByName[%s] = (%+v, %v), want EntryManaged", testSkillAlpha, got, ok)
+	if got, ok := snaps[0].ByName[testSkillAlpha]; !ok || got.Kind != fsx.EntryManaged || got.RawTarget == "" {
+		t.Fatalf("ByName[%s] = (%+v, %v), want EntryManaged with RawTarget", testSkillAlpha, got, ok)
 	}
 
 	if snaps[1].Target != testTargetClaude || snaps[1].Exists || snaps[1].Managed != 0 || snaps[1].Unmanaged != 0 {
@@ -464,5 +464,122 @@ func TestScanTargets_SinglePassMissingAndContainment(t *testing.T) {
 
 	if _, err := ScanTarget(projRoot, homeDir, ".escape/skills"); !errors.Is(err, fsx.ErrPathEscape) {
 		t.Fatalf("ScanTarget(symlink traversal) = %v, want ErrPathEscape", err)
+	}
+}
+
+func TestReconcileTargets_SinglePassAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+	storeDir := filepath.Join(homeDir, StoreDirName)
+
+	for _, name := range []string{testSkillAlpha, testSkillBeta, "gamma", "stale-one"} {
+		createTestStoreSkill(t, homeDir, name)
+	}
+
+	// Create a linked skill in the store whose external directory is gone.
+	mustSymlink(t, filepath.Join(t.TempDir(), "deleted-external"), filepath.Join(storeDir, "broken-linked"))
+
+	canonStoreDir := fsx.CanonicalPath(storeDir)
+	targetDir := filepath.Join(projRoot, filepath.FromSlash(testTargetAgents))
+	mustMkdirAll(t, targetDir)
+
+	// alpha: already canonical (should be no-op).
+	mustSymlink(t, filepath.Join(canonStoreDir, testSkillAlpha), filepath.Join(targetDir, testSkillAlpha))
+
+	// beta: relative managed symlink (should be repaired to canonical path).
+	relBeta, err := filepath.Rel(targetDir, filepath.Join(storeDir, testSkillBeta))
+	if err != nil {
+		t.Fatalf("filepath.Rel: %v", err)
+	}
+
+	mustSymlink(t, relBeta, filepath.Join(targetDir, testSkillBeta))
+
+	// broken-linked: dangling managed symlink whose store symlink still exists (must be preserved).
+	mustSymlink(t, filepath.Join(canonStoreDir, "broken-linked"), filepath.Join(targetDir, "broken-linked"))
+
+	// gone-store: active skill missing from store with dangling managed symlink (must be stale).
+	mustSymlink(t, filepath.Join(canonStoreDir, "gone-store"), filepath.Join(targetDir, "gone-store"))
+
+	// stale-one: inactive managed symlink (must be stale).
+	mustSymlink(t, filepath.Join(canonStoreDir, "stale-one"), filepath.Join(targetDir, "stale-one"))
+
+	// conflict-skill: unmanaged directory blocking an active skill.
+	createTestStoreSkill(t, homeDir, "conflict-skill")
+	mustMkdirAll(t, filepath.Join(targetDir, "conflict-skill"))
+
+	activeSkills := []string{testSkillAlpha, testSkillBeta, "gamma", "broken-linked", "gone-store", "conflict-skill"}
+	targets := []string{testTargetAgents, testTargetClaude}
+
+	// Dry-run with Prune=true must not mutate the filesystem.
+	dryRes, err := ReconcileTargets(ReconcileTargetsOptions{
+		ProjectRoot: projRoot,
+		HomeDir:     homeDir,
+		Targets:     targets,
+		Skills:      activeSkills,
+		Prune:       true,
+		DryRun:      true,
+	})
+	if err != nil {
+		t.Fatalf("ReconcileTargets(dry-run): %v", err)
+	}
+
+	if len(dryRes.Link.MissingStore) != 1 || dryRes.Link.MissingStore[0] != "gone-store" {
+		t.Fatalf("dry MissingStore = %v, want [gone-store]", dryRes.Link.MissingStore)
+	}
+
+	if len(dryRes.Link.Conflicts) != 1 || dryRes.Link.Conflicts[0].Skill != "conflict-skill" {
+		t.Fatalf("dry Conflicts = %+v, want 1 conflict for conflict-skill", dryRes.Link.Conflicts)
+	}
+
+	if len(dryRes.Stale) != 2 || len(dryRes.PruneActions) != 2 {
+		t.Fatalf("dry Stale=%d PruneActions=%d, want 2 each (%+v)", len(dryRes.Stale), len(dryRes.PruneActions), dryRes.Stale)
+	}
+
+	if got := mustReadlink(t, filepath.Join(targetDir, testSkillBeta)); got != relBeta {
+		t.Fatalf("dry-run mutated beta symlink to %q, want %q", got, relBeta)
+	}
+
+	// Live run with Prune=true reconciles links and prunes stale symlinks in one pass.
+	liveRes, err := ReconcileTargets(ReconcileTargetsOptions{
+		ProjectRoot: projRoot,
+		HomeDir:     homeDir,
+		Targets:     targets,
+		Skills:      activeSkills,
+		Prune:       true,
+		DryRun:      false,
+	})
+	if err != nil {
+		t.Fatalf("ReconcileTargets(live): %v", err)
+	}
+
+	if len(liveRes.PruneActions) != 2 {
+		t.Fatalf("live PruneActions = %+v, want 2", liveRes.PruneActions)
+	}
+
+	// beta must be repaired to canonical destination.
+	if got := mustReadlink(t, filepath.Join(targetDir, testSkillBeta)); got != filepath.Join(canonStoreDir, testSkillBeta) {
+		t.Fatalf("beta target = %q, want %q", got, filepath.Join(canonStoreDir, testSkillBeta))
+	}
+
+	// broken-linked must be preserved.
+	if got := mustReadlink(t, filepath.Join(targetDir, "broken-linked")); got != filepath.Join(canonStoreDir, "broken-linked") {
+		t.Fatalf("broken-linked target = %q, want preserved", got)
+	}
+
+	// stale-one and gone-store must be pruned.
+	for _, pruned := range []string{"stale-one", "gone-store"} {
+		if _, statErr := os.Lstat(filepath.Join(targetDir, pruned)); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("expected %s to be pruned, statErr=%v", pruned, statErr)
+		}
+	}
+
+	// gamma must be linked in both targets (including previously missing .claude/skills).
+	for _, target := range targets {
+		linkPath := filepath.Join(projRoot, filepath.FromSlash(target), "gamma")
+		if got := mustReadlink(t, linkPath); got != filepath.Join(canonStoreDir, "gamma") {
+			t.Fatalf("%s/gamma target = %q, want %q", target, got, filepath.Join(canonStoreDir, "gamma"))
+		}
 	}
 }

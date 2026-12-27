@@ -112,19 +112,48 @@ func CheckSymlinkCapability(dir string) error {
 	return nil
 }
 
-// ClassifyTargetEntry inspects entryPath via os.Lstat and a single-hop
-// os.Readlink without dereferencing the final skill segment, so linked skills
-// in storeDir remain classified as managed. It returns the EntryKind, the
-// canonical store target path for EntryManaged* kinds (or the raw Readlink
-// target for EntryUnmanagedSymlink, and "" for non-symlinks), and any
-// unexpected I/O error.
-func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) {
-	if entryPath == "" {
-		return EntryMissing, "", errors.New("classify target entry: entry path must not be empty")
+// TargetClassifier classifies target directory entries relative to a single
+// library store directory. It resolves storeDir's canonical path once and
+// caches canonicalized parent directories for the lifetime of the instance.
+type TargetClassifier struct {
+	cleanStore   string
+	canonStore   string
+	parentCache  map[string]string
+	canonicalize func(string) string
+}
+
+// NewTargetClassifier constructs a TargetClassifier for storeDir, resolving
+// storeDir's absolute and canonical paths once.
+func NewTargetClassifier(storeDir string) (*TargetClassifier, error) {
+	return newTargetClassifierWithCanonicalizer(storeDir, CanonicalPath)
+}
+
+func newTargetClassifierWithCanonicalizer(storeDir string, canonicalize func(string) string) (*TargetClassifier, error) {
+	if storeDir == "" {
+		return nil, errors.New("classify target entry: store dir must not be empty")
 	}
 
-	if storeDir == "" {
-		return EntryMissing, "", errors.New("classify target entry: store dir must not be empty")
+	if canonicalize == nil {
+		canonicalize = CanonicalPath
+	}
+
+	cleanStore := absClean(storeDir)
+	canonStore := canonicalize(cleanStore)
+
+	return &TargetClassifier{
+		cleanStore:   cleanStore,
+		canonStore:   canonStore,
+		parentCache:  make(map[string]string),
+		canonicalize: canonicalize,
+	}, nil
+}
+
+// ClassifyEntry inspects entryPath via os.Lstat and a single-hop os.Readlink
+// without dereferencing the final skill segment, reusing pre-resolved store
+// and parent paths.
+func (c *TargetClassifier) ClassifyEntry(entryPath string) (EntryKind, string, error) {
+	if entryPath == "" {
+		return EntryMissing, "", errors.New("classify target entry: entry path must not be empty")
 	}
 
 	// Clean before Lstat so a trailing "/" does not cause POSIX lstat to
@@ -148,21 +177,72 @@ func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) 
 		return EntryUnmanagedFile, "", nil
 	}
 
-	return classifySymlinkTarget(cleanEntry, storeDir)
+	return c.classifySymlinkTarget(cleanEntry, false)
 }
 
-// classifySymlinkTarget resolves a single symlink hop against storeDir without
-// dereferencing the final skill segment, distinguishing managed, wrong-dest,
-// dangling, and unmanaged symlinks.
-func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, error) {
+// ClassifyDirEntry classifies a directory entry already obtained from
+// os.ReadDir without issuing a redundant os.Lstat call.
+func (c *TargetClassifier) ClassifyDirEntry(dir string, entry os.DirEntry) (EntryKind, string, error) {
+	if dir == "" {
+		return EntryMissing, "", errors.New("classify target entry: dir must not be empty")
+	}
+
+	if entry == nil {
+		return EntryMissing, "", errors.New("classify target entry: dir entry must not be nil")
+	}
+
+	mode := entry.Type()
+	if mode&os.ModeSymlink == 0 {
+		if mode.IsDir() {
+			return EntryUnmanagedDir, "", nil
+		}
+
+		return EntryUnmanagedFile, "", nil
+	}
+
+	cleanEntry := filepath.Clean(filepath.Join(dir, entry.Name()))
+
+	return c.classifySymlinkTarget(cleanEntry, true)
+}
+
+// ClassifyTargetEntry inspects entryPath via os.Lstat and a single-hop
+// os.Readlink without dereferencing the final skill segment, so linked skills
+// in storeDir remain classified as managed. It returns the EntryKind, the
+// canonical store target path for EntryManaged* kinds (or the raw Readlink
+// target for EntryUnmanagedSymlink, and "" for non-symlinks), and any
+// unexpected I/O error.
+func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) {
+	if entryPath == "" {
+		return EntryMissing, "", errors.New("classify target entry: entry path must not be empty")
+	}
+
+	classifier, err := NewTargetClassifier(storeDir)
+	if err != nil {
+		return EntryMissing, "", err
+	}
+
+	return classifier.ClassifyEntry(entryPath)
+}
+
+// classifySymlinkTarget resolves a single symlink hop against the pre-resolved
+// storeDir without dereferencing the final skill segment, distinguishing
+// managed, wrong-dest, dangling, and unmanaged symlinks.
+func (c *TargetClassifier) classifySymlinkTarget(cleanEntry string, missingOnNotExist bool) (EntryKind, string, error) {
 	rawTarget, err := os.Readlink(cleanEntry)
 	if err != nil {
+		if missingOnNotExist && errors.Is(err, fs.ErrNotExist) {
+			return EntryMissing, "", nil
+		}
+
 		return EntryUnmanagedSymlink, "", fmt.Errorf("readlink %s: %w", cleanEntry, err)
 	}
 
-	absEntry, err := filepath.Abs(cleanEntry)
-	if err != nil {
-		return EntryUnmanagedSymlink, "", fmt.Errorf("abs %s: %w", cleanEntry, err)
+	absEntry := cleanEntry
+	if !filepath.IsAbs(absEntry) {
+		absEntry, err = filepath.Abs(cleanEntry)
+		if err != nil {
+			return EntryUnmanagedSymlink, "", fmt.Errorf("abs %s: %w", cleanEntry, err)
+		}
 	}
 
 	resolved := rawTarget
@@ -170,7 +250,7 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 		// Canonicalize the symlink's parent directory before joining a relative
 		// target so ancestor symlinks (e.g. /var -> /private/var) match OS
 		// resolution rather than lexical .. collapsing.
-		entryParent := CanonicalPath(filepath.Dir(absEntry))
+		entryParent := c.canonicalParent(filepath.Dir(absEntry))
 		resolved = filepath.Join(entryParent, resolved)
 	}
 
@@ -178,13 +258,13 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 	targetParent := filepath.Dir(resolved)
 	targetName := filepath.Base(resolved)
 
-	canonParent := CanonicalPath(targetParent)
-	cleanStore := absClean(storeDir)
-	canonStore := CanonicalPath(cleanStore)
+	// Fast-path absolute/cleaned targets whose parent already matches the
+	// canonical or cleaned store path without invoking EvalSymlinks.
+	canonParent := c.canonicalParent(targetParent)
 
 	// Compare only the parent directory against storeDir (never EvalSymlinks on
 	// targetName) so linked skills inside storeDir remain classified as managed.
-	pointsToStore := canonParent == canonStore || filepath.Clean(targetParent) == cleanStore
+	pointsToStore := canonParent == c.canonStore || targetParent == c.cleanStore
 	if !pointsToStore {
 		return EntryUnmanagedSymlink, rawTarget, nil
 	}
@@ -205,6 +285,23 @@ func classifySymlinkTarget(cleanEntry, storeDir string) (EntryKind, string, erro
 	}
 
 	return EntryManaged, resolvedCanon, nil
+}
+
+// canonicalParent returns the canonical path of dir, fast-pathing store paths
+// and caching other parent directories for the lifetime of c.
+func (c *TargetClassifier) canonicalParent(dir string) string {
+	if dir == c.canonStore || dir == c.cleanStore {
+		return c.canonStore
+	}
+
+	if cached, ok := c.parentCache[dir]; ok {
+		return cached
+	}
+
+	canon := c.canonicalize(dir)
+	c.parentCache[dir] = canon
+
+	return canon
 }
 
 // UnlinkOnly removes the symbolic link at path without traversing into or

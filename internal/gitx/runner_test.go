@@ -1747,3 +1747,104 @@ func TestMissingGitFallbacks_RejectsSymlinkAndNonGitMetadata(t *testing.T) {
 		t.Errorf("ExcludeInfo fallback(missing info) = (linked=%v, inGit=%v, err=%v), want valid repo", isLinked, inGit, err)
 	}
 }
+
+func installFailingGitShim(t *testing.T) (string, string) {
+	t.Helper()
+
+	binDir := t.TempDir()
+	logPath := filepath.Join(binDir, "git-invocations.log")
+	shimPath := filepath.Join(binDir, "git")
+	script := "#!/bin/sh\necho \"$*\" >> " + logPath + "\nexit 99\n"
+
+	if err := os.WriteFile(shimPath, []byte(script), 0o700); err != nil { //nolint:gosec // test shim executable
+		t.Fatalf("write git shim: %v", err)
+	}
+
+	return binDir, logPath
+}
+
+func TestPureGoResolvers_NoGitSubprocess(t *testing.T) {
+	workDir := createTestWorkingRepo(t)
+	nestedDir := filepath.Join(workDir, "packages", "api")
+
+	if err := os.MkdirAll(nestedDir, 0o750); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+
+	wtDir := filepath.Join(t.TempDir(), "linked-wt-nosubproc")
+	runTestGit(t, workDir, "worktree", "add", "-b", "wt-nosubproc", wtDir)
+
+	subWorkDir := createSubmoduleUnderWorktreesParent(t)
+	nonGitDir := t.TempDir()
+
+	binDir, logPath := installFailingGitShim(t)
+	t.Setenv("PATH", binDir)
+
+	wantExclude := filepath.Join(evalClean(t, workDir), ".git", "info", "exclude")
+	wantRoot := evalClean(t, workDir)
+
+	// RepoRoot must resolve without spawning git.
+	if root, ok := gitx.RepoRoot(testCtx(t), nestedDir); !ok || evalClean(t, root) != wantRoot {
+		t.Fatalf("RepoRoot(nested) = (%q, %v), want (%q, true)", root, ok, wantRoot)
+	}
+
+	if root, ok := gitx.RepoRoot(testCtx(t), wtDir); !ok || evalClean(t, root) != evalClean(t, wtDir) {
+		t.Fatalf("RepoRoot(worktree) = (%q, %v), want (%q, true)", root, ok, wtDir)
+	}
+
+	if root, ok := gitx.RepoRoot(testCtx(t), nonGitDir); ok || root != "" {
+		t.Fatalf("RepoRoot(non-git) = (%q, %v), want (\"\", false)", root, ok)
+	}
+
+	// ResolveExcludeInfo and ExcludeInfo must resolve without spawning git.
+	assertResolveExcludeNoSubproc(t, nestedDir, wantRoot, wantExclude, true, false)
+	assertResolveExcludeNoSubproc(t, wtDir, evalClean(t, wtDir), wantExclude, true, true)
+	assertResolveExcludeNoSubproc(t, subWorkDir, evalClean(t, subWorkDir), "", true, false)
+	assertResolveExcludeNoSubproc(t, nonGitDir, "", "", false, false)
+
+	// Canceled context must fail fast without spawning git.
+	canceledCtx, cancel := context.WithCancel(testCtx(t))
+	cancel()
+
+	if _, err := gitx.ResolveExcludeInfo(canceledCtx, workDir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ResolveExcludeInfo(canceled) err = %v, want context.Canceled", err)
+	}
+
+	if root, ok := gitx.RepoRoot(canceledCtx, workDir); ok || root != "" {
+		t.Fatalf("RepoRoot(canceled) = (%q, %v), want (\"\", false)", root, ok)
+	}
+
+	if data, err := os.ReadFile(logPath); err == nil { //nolint:gosec // test log path inside t.TempDir()
+		t.Fatalf("git subprocess was unexpectedly invoked:\n%s", string(data))
+	}
+}
+
+func assertResolveExcludeNoSubproc(
+	t *testing.T,
+	dir, wantRoot, wantExclude string,
+	wantInGit, wantLinked bool,
+) {
+	t.Helper()
+
+	info, err := gitx.ResolveExcludeInfo(testCtx(t), dir)
+	if err != nil {
+		t.Fatalf("ResolveExcludeInfo(%q) error: %v", dir, err)
+	}
+
+	if info.InGit != wantInGit || info.IsLinkedWorktree != wantLinked {
+		t.Fatalf("ResolveExcludeInfo(%q) = (inGit=%v, linked=%v), want (%v, %v)", dir, info.InGit, info.IsLinkedWorktree, wantInGit, wantLinked)
+	}
+
+	if wantRoot != "" && evalClean(t, info.RepoRoot) != wantRoot {
+		t.Fatalf("ResolveExcludeInfo(%q) RepoRoot = %q, want %q", dir, info.RepoRoot, wantRoot)
+	}
+
+	if wantExclude != "" && evalClean(t, info.ExcludePath) != wantExclude {
+		t.Fatalf("ResolveExcludeInfo(%q) ExcludePath = %q, want %q", dir, info.ExcludePath, wantExclude)
+	}
+
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(testCtx(t), dir)
+	if err != nil || inGit != wantInGit || isLinked != wantLinked {
+		t.Fatalf("ExcludeInfo(%q) = (%q, linked=%v, inGit=%v, err=%v), want (linked=%v, inGit=%v, nil)", dir, excludePath, isLinked, inGit, err, wantLinked, wantInGit)
+	}
+}

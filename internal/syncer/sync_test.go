@@ -3,10 +3,13 @@ package syncer_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -734,4 +737,126 @@ func testCtx(t *testing.T) context.Context {
 	t.Helper()
 
 	return gitx.WithEnvLookup(t.Context(), func(string) string { return "" })
+}
+
+func TestSync_AllProjectsReleasesLockDuringReconciliationAndBatchesRegistry(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	createLocalSkillInStore(t, homeDir, testSkillAlpha, "Alpha skill")
+
+	const projectCount = 6
+
+	projects := make([]string, 0, projectCount)
+	for i := range projectCount {
+		projDir := filepath.Join(t.TempDir(), fmt.Sprintf("proj-%d", i))
+		if err := os.MkdirAll(projDir, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", projDir, err)
+		}
+
+		// Initialize a real git repo so project.RefreshGitHygiene spawns git subprocesses.
+		gitInit := exec.CommandContext(t.Context(), "git", "init", projDir)
+		if out, err := gitInit.CombinedOutput(); err != nil {
+			t.Fatalf("git init %s: %v (%s)", projDir, err, string(out))
+		}
+
+		initSyncProject(t, homeDir, projDir)
+
+		manifestPath := filepath.Join(projDir, project.ManifestFilename)
+		m, err := schema.LoadManifest(manifestPath)
+		if err != nil {
+			t.Fatalf("load manifest %d: %v", i, err)
+		}
+
+		m.Enabled = []string{testSkillAlpha}
+		if err := schema.SaveManifest(manifestPath, homeDir, m); err != nil {
+			t.Fatalf("save manifest %d: %v", i, err)
+		}
+
+		projects = append(projects, projDir)
+	}
+
+	syncNow := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	// Concurrently acquire ~/.ars/.lock with a short timeout while multi-project
+	// sync runs Git hygiene and target symlinking across all 6 repositories.
+	done := make(chan struct{})
+	var (
+		wg            sync.WaitGroup
+		lockErr       error
+		acquisitions  int
+		maxWaitMillis int64
+	)
+
+	wg.Go(func() {
+		lockPath := schema.LibraryLockPath(homeDir)
+
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+
+			start := time.Now()
+			lk, err := fsx.AcquireLock(t.Context(), lockPath, "concurrent-probe", 500*time.Millisecond)
+			waited := time.Since(start).Milliseconds()
+
+			if waited > maxWaitMillis {
+				maxWaitMillis = waited
+			}
+
+			if err != nil {
+				lockErr = err
+
+				return
+			}
+
+			acquisitions++
+			_ = lk.Unlock()
+		}
+	})
+
+	res, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
+		HomeDir:     homeDir,
+		AllProjects: true,
+		Yes:         true,
+		Now:         func() time.Time { return syncNow },
+	})
+
+	close(done)
+	wg.Wait()
+
+	if err != nil {
+		t.Fatalf("Sync(--all-projects): %v", err)
+	}
+
+	if lockErr != nil {
+		t.Fatalf("concurrent lock acquisition failed during multi-project sync: %v", lockErr)
+	}
+
+	if acquisitions == 0 {
+		t.Fatalf("expected concurrent lock probe to acquire ~/.ars/.lock during sync reconciliation")
+	}
+
+	if len(res.Projects) != projectCount {
+		t.Fatalf("len(res.Projects) = %d, want %d", len(res.Projects), projectCount)
+	}
+
+	pf, err := schema.LoadProjectsFile(filepath.Join(homeDir, project.ProjectsFilename))
+	if err != nil {
+		t.Fatalf("load projects.json: %v", err)
+	}
+
+	wantTS := syncNow.Format(time.RFC3339)
+	for _, projDir := range projects {
+		canon, err := project.CanonicalRoot(projDir)
+		if err != nil {
+			t.Fatalf("CanonicalRoot(%s): %v", projDir, err)
+		}
+
+		if got := pf.Projects[canon].LastSynced; got != wantTS {
+			t.Fatalf("project %s lastSynced = %q, want %q", canon, got, wantTS)
+		}
+	}
 }

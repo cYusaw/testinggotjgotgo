@@ -354,6 +354,8 @@ func executeRestore(
 		return RestoreResult{}, errors.Join(err, unlockErr)
 	}
 
+	warnings = append(warnings, swapRes.Deferred.Cleanup()...)
+
 	if unlockErr != nil {
 		return RestoreResult{}, fmt.Errorf("release library lock: %w", unlockErr)
 	}

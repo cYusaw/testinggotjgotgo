@@ -638,7 +638,7 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fullArgs := make([]string, 0, 6+len(args))
+	fullArgs := make([]string, 0, 8+len(args))
 	fullArgs = append(
 		fullArgs,
 		"-c",
@@ -647,6 +647,8 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 		"core.hooksPath=/dev/null",
 		"-c",
 		"submodule.recurse=false",
+		"-c",
+		"core.fsmonitor=false",
 	)
 	fullArgs = append(fullArgs, args...)
 

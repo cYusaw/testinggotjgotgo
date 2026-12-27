@@ -3,10 +3,12 @@ package library
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -986,4 +988,413 @@ func TestUpdate_MidBatchSwapErrorPreservesOtherSkills(t *testing.T) {
 	if len(res.Errors) != 1 || !strings.Contains(res.Errors[0], "sb:") {
 		t.Fatalf("expected 1 error for sb, got %+v", res.Errors)
 	}
+}
+
+func TestUpdate_PrecheckSkipsCloneForUnchangedUneditedGitSkills(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repoA := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: alpha\ndescription: Alpha v1.\n---\n\n# Alpha\n",
+	}, nil)
+	repoB := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: beta\ndescription: Beta v1.\n---\n\n# Beta\n",
+	}, nil)
+
+	cA := strings.TrimSpace(runGitTest(t, repoA.workDir, "rev-parse", "HEAD"))
+	cB := strings.TrimSpace(runGitTest(t, repoB.workDir, "rev-parse", "HEAD"))
+
+	installGitSkillFixture(t, homeDir, "alpha", repoA.bareDir, "", "main", false, cA, repoA.workDir)
+	installGitSkillFixture(t, homeDir, "beta", repoB.bareDir, "", "main", false, cB, repoB.workDir)
+
+	var fetchCalls atomic.Int32
+
+	res := mustUpdate(t, UpdateOptions{
+		HomeDir:            homeDir,
+		ProbeRemoteRefFunc: gitx.ProbeRemoteRef,
+		FetchFunc: func(ctx context.Context, repoURL, ref, destDir string) (string, string, error) {
+			fetchCalls.Add(1)
+
+			return gitx.Fetch(ctx, repoURL, ref, destDir)
+		},
+	})
+
+	if res.Outcome != UpdateOutcomeOK || len(res.Items) != 2 {
+		t.Fatalf("unexpected result: outcome=%q items=%+v", res.Outcome, res.Items)
+	}
+
+	for _, item := range res.Items {
+		if item.Status != UpdateStatusUpToDate {
+			t.Fatalf("skill %q status = %q, want %q", item.Skill, item.Status, UpdateStatusUpToDate)
+		}
+	}
+
+	if got := fetchCalls.Load(); got != 0 {
+		t.Fatalf("fetchCalls = %d, want 0 when remote commit and store hash are unchanged", got)
+	}
+}
+
+func TestUpdate_PrecheckFallsBackOnLocalEditAndDiff(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repo := newUpdateTestRepo(t, map[string]string{
+		skillMDFilename: "---\nname: edited\ndescription: Upstream v1.\n---\n\n# v1\n",
+	}, nil)
+	c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
+	installGitSkillFixture(t, homeDir, "edited", repo.bareDir, "", "main", false, c1, repo.workDir)
+
+	storeSkillMD := filepath.Join(SkillStorePath(homeDir, "edited"), skillMDFilename)
+	if err := os.WriteFile(storeSkillMD, []byte("---\nname: edited\ndescription: Local edit.\n---\n\n# local\n"), 0o600); err != nil {
+		t.Fatalf("edit store skill: %v", err)
+	}
+
+	var fetchCalls atomic.Int32
+
+	countingFetch := func(ctx context.Context, repoURL, ref, destDir string) (string, string, error) {
+		fetchCalls.Add(1)
+
+		return gitx.Fetch(ctx, repoURL, ref, destDir)
+	}
+
+	res := mustUpdate(t, UpdateOptions{
+		HomeDir:            homeDir,
+		ProbeRemoteRefFunc: gitx.ProbeRemoteRef,
+		FetchFunc:          countingFetch,
+	})
+	assertSingleItemStatus(t, res, UpdateOutcomeFindings, UpdateStatusSkippedEdited)
+
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("expected fallback clone on local edit, fetchCalls = %d", fetchCalls.Load())
+	}
+
+	diffRes := mustUpdate(t, UpdateOptions{
+		HomeDir:            homeDir,
+		Diff:               true,
+		ProbeRemoteRefFunc: gitx.ProbeRemoteRef,
+		FetchFunc:          countingFetch,
+	})
+	if len(diffRes.Items) != 1 || diffRes.Items[0].Diff == "" {
+		t.Fatalf("expected unified diff on local edit with --diff, got %+v", diffRes.Items)
+	}
+
+	if fetchCalls.Load() != 2 {
+		t.Fatalf("expected fallback clone on --diff with local edit, fetchCalls = %d", fetchCalls.Load())
+	}
+}
+
+func TestUpdate_PrecheckFallsBackOnMissingHashUnpinAndAnnotatedTag(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing content hash falls back", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		repo := newUpdateTestRepo(t, map[string]string{
+			skillMDFilename: "---\nname: nohash\ndescription: No hash.\n---\n",
+		}, nil)
+		c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
+		installGitSkillFixture(t, homeDir, "nohash", repo.bareDir, "", "main", false, c1, repo.workDir)
+
+		lf, err := schema.LoadLockFile(LockFilePath(homeDir))
+		if err != nil {
+			t.Fatalf("load lockfile: %v", err)
+		}
+
+		e := lf.Skills["nohash"]
+		e.ContentHash = ""
+		lf.Skills["nohash"] = e
+
+		if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+			t.Fatalf("save lockfile: %v", err)
+		}
+
+		var fetchCalls atomic.Int32
+
+		res := mustUpdate(t, UpdateOptions{
+			HomeDir:            homeDir,
+			ProbeRemoteRefFunc: gitx.ProbeRemoteRef,
+			FetchFunc: func(ctx context.Context, repoURL, ref, destDir string) (string, string, error) {
+				fetchCalls.Add(1)
+
+				return gitx.Fetch(ctx, repoURL, ref, destDir)
+			},
+		})
+		assertSingleItemStatus(t, res, UpdateOutcomeFindings, UpdateStatusSkippedEdited)
+
+		if fetchCalls.Load() != 1 {
+			t.Fatalf("expected fallback clone on missing ContentHash, got %d calls", fetchCalls.Load())
+		}
+	})
+
+	t.Run("annotated tag falls back to fetch", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		repo := newUpdateTestRepo(t, map[string]string{
+			skillMDFilename: "---\nname: tagged\ndescription: Tagged v1.\n---\n",
+		}, nil)
+		c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
+		runGitTest(t, repo.workDir, "tag", "-a", "v1.0.0-annot", "-m", "annotated")
+		runGitTest(t, repo.workDir, "push", "origin", "v1.0.0-annot")
+
+		installGitSkillFixture(t, homeDir, "tagged", repo.bareDir, "", "v1.0.0-annot", true, c1, repo.workDir)
+
+		var fetchCalls atomic.Int32
+
+		res := mustUpdate(t, UpdateOptions{
+			HomeDir:            homeDir,
+			Skills:             []string{"tagged"},
+			Ref:                "v1.0.0-annot",
+			ProbeRemoteRefFunc: gitx.ProbeRemoteRef,
+			FetchFunc: func(ctx context.Context, repoURL, ref, destDir string) (string, string, error) {
+				fetchCalls.Add(1)
+
+				return gitx.Fetch(ctx, repoURL, ref, destDir)
+			},
+		})
+		assertSingleItemStatus(t, res, UpdateOutcomeOK, UpdateStatusUpToDate)
+
+		if fetchCalls.Load() != 1 {
+			t.Fatalf("expected annotated tag to fall back to fetch, got %d calls", fetchCalls.Load())
+		}
+	})
+
+	t.Run("unpin falls back even when commit matches", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		repo := newUpdateTestRepo(t, map[string]string{
+			skillMDFilename: "---\nname: unpin-me\ndescription: Unpin.\n---\n",
+		}, nil)
+		c1 := strings.TrimSpace(runGitTest(t, repo.workDir, "rev-parse", "HEAD"))
+		installGitSkillFixture(t, homeDir, "unpin-me", repo.bareDir, "", "main", true, c1, repo.workDir)
+
+		var fetchCalls atomic.Int32
+
+		res := mustUpdate(t, UpdateOptions{
+			HomeDir:            homeDir,
+			Skills:             []string{"unpin-me"},
+			Unpin:              true,
+			ProbeRemoteRefFunc: gitx.ProbeRemoteRef,
+			FetchFunc: func(ctx context.Context, repoURL, ref, destDir string) (string, string, error) {
+				fetchCalls.Add(1)
+
+				return gitx.Fetch(ctx, repoURL, ref, destDir)
+			},
+		})
+		assertSingleItemStatus(t, res, UpdateOutcomeOK, UpdateStatusUpdated)
+
+		if fetchCalls.Load() != 1 {
+			t.Fatalf("expected unpin to fall back to fetch, got %d calls", fetchCalls.Load())
+		}
+	})
+}
+
+func TestUpdate_BoundedParallelFetchAndDeterministicOrder(t *testing.T) {
+	t.Parallel()
+
+	const repoCount = 6
+
+	homeDir := t.TempDir()
+	skillNames := make([]string, 0, repoCount)
+	fixtureBodyByURL := make(map[string]string, repoCount)
+
+	for i := range repoCount {
+		name := fmt.Sprintf("skill-%02d", i)
+		skillNames = append(skillNames, name)
+		url := fmt.Sprintf("https://github.com/example/repo-%02d.git", i)
+		v1Dir := t.TempDir()
+
+		if err := os.WriteFile(
+			filepath.Join(v1Dir, skillMDFilename),
+			[]byte(fmt.Sprintf("---\nname: %s\ndescription: v1\n---\n", name)),
+			0o600,
+		); err != nil {
+			t.Fatalf("write fixture %s: %v", name, err)
+		}
+
+		installGitSkillFixture(t, homeDir, name, url, "", "main", false, "1111111111111111111111111111111111111111", v1Dir)
+		fixtureBodyByURL[url] = fmt.Sprintf("---\nname: %s\ndescription: v2\n---\n", name)
+	}
+
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		arrived     atomic.Int32
+		barrierOnce sync.Once
+		releaseCh   = make(chan struct{})
+	)
+
+	res := mustUpdate(t, UpdateOptions{
+		HomeDir: homeDir,
+		FetchFunc: func(_ context.Context, repoURL, ref, destDir string) (string, string, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+
+			defer inFlight.Add(-1)
+
+			// Wait until at least 2 workers are concurrently inside FetchFunc.
+			if arrived.Add(1) >= 2 {
+				barrierOnce.Do(func() { close(releaseCh) })
+			} else {
+				<-releaseCh
+			}
+
+			if err := os.MkdirAll(destDir, 0o750); err != nil {
+				return "", "", err
+			}
+
+			if err := os.WriteFile(filepath.Join(destDir, skillMDFilename), []byte(fixtureBodyByURL[repoURL]), 0o600); err != nil {
+				return "", "", err
+			}
+
+			return ref, "2222222222222222222222222222222222222222", nil
+		},
+	})
+
+	if res.Outcome != UpdateOutcomeOK || len(res.Items) != repoCount {
+		t.Fatalf("unexpected outcome=%q len(Items)=%d", res.Outcome, len(res.Items))
+	}
+
+	if gotMax := int(maxInFlight.Load()); gotMax < 2 || gotMax > gitx.DefaultFetchConcurrency {
+		t.Fatalf("maxInFlight = %d, want between 2 and %d", gotMax, gitx.DefaultFetchConcurrency)
+	}
+
+	for i, want := range skillNames {
+		if res.Items[i].Skill != want || res.Items[i].Status != UpdateStatusUpdated {
+			t.Fatalf("item[%d] = (%q, %q), want (%q, %q)", i, res.Items[i].Skill, res.Items[i].Status, want, UpdateStatusUpdated)
+		}
+	}
+}
+
+func BenchmarkUpdate_MultiRepoSequentialVsParallel(b *testing.B) {
+	const (
+		repoCount    = 6
+		fetchLatency = 25 * time.Millisecond
+	)
+
+	setupHome := func(tb testing.TB) (string, map[string]string) {
+		tb.Helper()
+
+		homeDir := tb.TempDir()
+		bodies := make(map[string]string, repoCount)
+
+		for i := range repoCount {
+			name := fmt.Sprintf("bench-skill-%02d", i)
+			url := fmt.Sprintf("https://github.com/example/bench-%02d.git", i)
+			srcDir := tb.TempDir()
+
+			if err := os.WriteFile(
+				filepath.Join(srcDir, skillMDFilename),
+				[]byte(fmt.Sprintf("---\nname: %s\ndescription: v1\n---\n", name)),
+				0o600,
+			); err != nil {
+				tb.Fatalf("write fixture: %v", err)
+			}
+
+			storePath := SkillStorePath(homeDir, name)
+			if err := os.MkdirAll(filepath.Dir(storePath), 0o750); err != nil {
+				tb.Fatalf("mkdir store: %v", err)
+			}
+
+			if err := fsx.CopyDirContained(srcDir, storePath); err != nil {
+				tb.Fatalf("copy fixture: %v", err)
+			}
+
+			hash, err := fsx.HashSkillDir(storePath)
+			if err != nil {
+				tb.Fatalf("hash fixture: %v", err)
+			}
+
+			lf, err := schema.LoadLockFile(LockFilePath(homeDir))
+			if err != nil {
+				tb.Fatalf("load lockfile: %v", err)
+			}
+
+			lf.Skills[name] = schema.LockEntry{
+				Kind:        schema.KindGit,
+				Source:      url,
+				Ref:         "main",
+				Commit:      "1111111111111111111111111111111111111111",
+				ContentHash: hash,
+			}
+
+			if err := schema.SaveLockFile(LockFilePath(homeDir), lf); err != nil {
+				tb.Fatalf("save lockfile: %v", err)
+			}
+
+			bodies[url] = fmt.Sprintf("---\nname: %s\ndescription: v2\n---\n", name)
+		}
+
+		return homeDir, bodies
+	}
+
+	b.Run("sequential_baseline_6_repos", func(b *testing.B) {
+		for b.Loop() {
+			for range repoCount {
+				time.Sleep(fetchLatency)
+			}
+		}
+	})
+
+	b.Run("bounded_parallel_6_repos", func(b *testing.B) {
+		homeDir, bodies := setupHome(b)
+		ctx := gitx.WithEnvLookup(b.Context(), func(string) string { return "" })
+
+		b.ResetTimer()
+
+		for b.Loop() {
+			_, err := Update(ctx, UpdateOptions{
+				HomeDir: homeDir,
+				DryRun:  true,
+				FetchFunc: func(_ context.Context, repoURL, ref, destDir string) (string, string, error) {
+					time.Sleep(fetchLatency)
+
+					if err := os.MkdirAll(destDir, 0o750); err != nil {
+						return "", "", err
+					}
+
+					if err := os.WriteFile(filepath.Join(destDir, skillMDFilename), []byte(bodies[repoURL]), 0o600); err != nil {
+						return "", "", err
+					}
+
+					return ref, "2222222222222222222222222222222222222222", nil
+				},
+			})
+			if err != nil {
+				b.Fatalf("Update: %v", err)
+			}
+		}
+	})
+
+	b.Run("precheck_skip_unchanged_6_repos", func(b *testing.B) {
+		homeDir, _ := setupHome(b)
+		ctx := gitx.WithEnvLookup(b.Context(), func(string) string { return "" })
+
+		b.ResetTimer()
+
+		for b.Loop() {
+			_, err := Update(ctx, UpdateOptions{
+				HomeDir: homeDir,
+				DryRun:  true,
+				ProbeRemoteRefFunc: func(_ context.Context, _, ref string) (string, string, bool) {
+					return ref, "1111111111111111111111111111111111111111", true
+				},
+				FetchFunc: func(_ context.Context, _, _, _ string) (string, string, error) {
+					b.Fatal("FetchFunc must not be called when commit is unchanged")
+
+					return "", "", nil
+				},
+			})
+			if err != nil {
+				b.Fatalf("Update: %v", err)
+			}
+		}
+	})
 }

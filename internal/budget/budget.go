@@ -72,8 +72,19 @@ func Calculate(opts Options) (Result, error) {
 		MaxMetadataTokens: maxTokens,
 	}
 
+	storeReader, err := fsx.OpenStoreReader(storeDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Result{}, fmt.Errorf("open store directory: %w", err)
+	}
+
+	defer func() {
+		if storeReader != nil {
+			_ = storeReader.Close()
+		}
+	}()
+
 	for _, name := range skills {
-		usage, missing, warnings, err := measureSkill(storeDir, name, opts.IncludeReferences, opts.Sources)
+		usage, missing, warnings, err := measureSkillWithReader(storeReader, storeDir, name, opts.IncludeReferences, opts.Sources)
 		if err != nil {
 			return Result{}, err
 		}
@@ -114,6 +125,17 @@ func measureSkill(
 	includeRefs bool,
 	sources map[string]schema.SourceEntry,
 ) (SkillUsage, bool, []string, error) {
+	return measureSkillWithReader(nil, storeDir, name, includeRefs, sources)
+}
+
+// measureSkillWithReader computes token counts for a single skill directory,
+// reusing storeReader when provided.
+func measureSkillWithReader(
+	storeReader *fsx.StoreReader,
+	storeDir, name string,
+	includeRefs bool,
+	sources map[string]schema.SourceEntry,
+) (SkillUsage, bool, []string, error) {
 	if !isSafeStoreEntryName(name) {
 		return SkillUsage{}, false, nil, fmt.Errorf("invalid skill name %q: %w", name, fsx.ErrPathEscape)
 	}
@@ -134,7 +156,7 @@ func measureSkill(
 		return usage, true, []string{missingStoreWarning(name, sources)}, nil
 	}
 
-	metaTokens, bodyTokens, warnings, err := measureSkillMD(skillDir, name)
+	metaTokens, bodyTokens, warnings, err := measureSkillMD(storeReader, skillDir, name)
 	if err != nil {
 		return SkillUsage{}, false, nil, err
 	}
@@ -156,8 +178,18 @@ func measureSkill(
 
 // measureSkillMD reads SKILL.md inside skillDir and computes metadata and body
 // token counts along with any lint-pointer warnings.
-func measureSkillMD(skillDir, name string) (int, int, []string, error) {
-	data, err := fsx.ReadFileContained(skillDir, "SKILL.md")
+func measureSkillMD(storeReader *fsx.StoreReader, skillDir, name string) (int, int, []string, error) {
+	var (
+		data []byte
+		err  error
+	)
+
+	if storeReader != nil {
+		data, err = storeReader.ReadSkillFile(name, "SKILL.md")
+	} else {
+		data, err = fsx.ReadFileContained(skillDir, "SKILL.md")
+	}
+
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, 0, []string{fmt.Sprintf("skill %q is missing SKILL.md (run 'ars lint %s' for details)", name, name)}, nil
@@ -166,8 +198,8 @@ func measureSkillMD(skillDir, name string) (int, int, []string, error) {
 		return 0, 0, nil, fmt.Errorf("read SKILL.md for %q: %w", name, err)
 	}
 
-	if parsed, parseErr := skill.ParseSkillMD(data); parseErr == nil {
-		return skill.EstimateMetadataTokens(parsed.Name, parsed.Description), skill.EstimateBodyTokens(parsed.Body), nil, nil
+	if meta, parseErr := skill.ParseSkillMDMeta(data); parseErr == nil {
+		return skill.EstimateMetadataTokens(meta.Name, meta.Description), skill.EstimateTokens(meta.BodyBytes), nil, nil
 	}
 
 	warn := fmt.Sprintf("skill %q has missing or invalid frontmatter (run 'ars lint %s' for details)", name, name)

@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"time"
 
+	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -232,17 +234,29 @@ func collectSkillFindings(
 		fixTargets []scriptFixTarget
 	)
 
+	storeReader, err := fsx.OpenStoreReader(storeDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil, fmt.Errorf("open store directory: %w", err)
+	}
+
+	defer func() {
+		if storeReader != nil {
+			_ = storeReader.Close()
+		}
+	}()
+
 	for _, skillName := range dedupSortedSkills(opts.Skills) {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
 
 		outcome, err := lintSingleSkill(skillLintInput{
-			skillName:  skillName,
-			storeDir:   storeDir,
-			lockFile:   lockFile,
-			sources:    opts.Sources,
-			thresholds: thresholds,
+			skillName:   skillName,
+			storeDir:    storeDir,
+			storeReader: storeReader,
+			lockFile:    lockFile,
+			sources:     opts.Sources,
+			thresholds:  thresholds,
 		})
 		if err != nil {
 			return nil, nil, nil, err

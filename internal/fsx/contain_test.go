@@ -414,3 +414,120 @@ func TestCheckSkillManifest_SymlinkSemantics(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreReader(t *testing.T) {
+	t.Parallel()
+
+	storeDir := t.TempDir()
+	externalRoot := t.TempDir()
+
+	// Regular skill with regular SKILL.md and nested file.
+	regularDir := filepath.Join(storeDir, "regular-skill")
+	mustMkdirAll(t, filepath.Join(regularDir, "docs"))
+	mustWriteFile(t, filepath.Join(regularDir, skillMarkdownName), "# Regular\n", 0o600)
+	mustWriteFile(t, filepath.Join(regularDir, "docs", "real.md"), "# Internal\n", 0o600)
+
+	// Sibling skill used to test sibling-skill symlink traversal rejection.
+	siblingDir := filepath.Join(storeDir, "sibling-skill")
+	mustMkdirAll(t, siblingDir)
+	mustWriteFile(t, filepath.Join(siblingDir, skillMarkdownName), "# Secret Sibling\n", 0o600)
+
+	// Skill with internal symlink SKILL.md -> docs/real.md.
+	internalLinkDir := filepath.Join(storeDir, "internal-link-skill")
+	mustMkdirAll(t, filepath.Join(internalLinkDir, "docs"))
+	mustWriteFile(t, filepath.Join(internalLinkDir, "docs", "real.md"), "# Internal Target\n", 0o600)
+	mustSymlink(t, "docs/real.md", filepath.Join(internalLinkDir, skillMarkdownName))
+
+	// Skill whose SKILL.md symlinks into sibling-skill (must be rejected!).
+	siblingEscapeDir := filepath.Join(storeDir, "sibling-escape-skill")
+	mustMkdirAll(t, siblingEscapeDir)
+	mustSymlink(t, "../sibling-skill/"+skillMarkdownName, filepath.Join(siblingEscapeDir, skillMarkdownName))
+	mustSymlink(t, "../sibling-skill", filepath.Join(siblingEscapeDir, "sub"))
+
+	// Skill whose SKILL.md symlinks outside storeDir (must be rejected!).
+	outsideFile := filepath.Join(externalRoot, "outside.md")
+	mustWriteFile(t, outsideFile, "# Outside\n", 0o600)
+
+	externalEscapeDir := filepath.Join(storeDir, "external-escape-skill")
+	mustMkdirAll(t, externalEscapeDir)
+	mustSymlink(t, outsideFile, filepath.Join(externalEscapeDir, skillMarkdownName))
+
+	// Skill whose SKILL.md is a directory (must be rejected with ErrNotRegularFile).
+	dirManifestSkill := filepath.Join(storeDir, "dir-manifest-skill")
+	mustMkdirAll(t, filepath.Join(dirManifestSkill, skillMarkdownName))
+
+	// Linked skill (symlinked skill directory pointing to external dir).
+	linkedTarget := filepath.Join(externalRoot, "linked-target")
+	mustMkdirAll(t, linkedTarget)
+	mustWriteFile(t, filepath.Join(linkedTarget, skillMarkdownName), "# Linked\n", 0o600)
+	mustSymlink(t, linkedTarget, filepath.Join(storeDir, "linked-skill"))
+
+	// Dangling linked skill.
+	mustSymlink(t, filepath.Join(externalRoot, "missing-target"), filepath.Join(storeDir, "dangling-skill"))
+
+	reader, err := fsx.OpenStoreReader(storeDir)
+	if err != nil {
+		t.Fatalf("OpenStoreReader() error = %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = reader.Close()
+	})
+
+	successCases := []struct {
+		name      string
+		skillName string
+		relPath   string
+		want      string
+	}{
+		{name: "regular skill", skillName: "regular-skill", relPath: skillMarkdownName, want: "# Regular\n"},
+		{name: "regular nested file", skillName: "regular-skill", relPath: "docs/real.md", want: "# Internal\n"},
+		{name: "linked skill", skillName: "linked-skill", relPath: skillMarkdownName, want: "# Linked\n"},
+		{name: "internal symlink", skillName: "internal-link-skill", relPath: skillMarkdownName, want: "# Internal Target\n"},
+	}
+
+	for _, tc := range successCases {
+		t.Run("ok/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			data, err := reader.ReadSkillFile(tc.skillName, tc.relPath)
+			if err != nil {
+				t.Fatalf("ReadSkillFile(%q, %q) error = %v", tc.skillName, tc.relPath, err)
+			}
+
+			if string(data) != tc.want {
+				t.Errorf("content = %q, want %q", data, tc.want)
+			}
+		})
+	}
+
+	errorCases := []struct {
+		name      string
+		skillName string
+		relPath   string
+		wantErr   error
+	}{
+		{name: "sibling skill symlink traversal", skillName: "sibling-escape-skill", relPath: skillMarkdownName, wantErr: fsx.ErrPathEscape},
+		{name: "sibling skill subdir symlink traversal", skillName: "sibling-escape-skill", relPath: "sub/" + skillMarkdownName, wantErr: fsx.ErrPathEscape},
+		{name: "external symlink escape", skillName: "external-escape-skill", relPath: skillMarkdownName, wantErr: fsx.ErrPathEscape},
+		{name: "directory as SKILL.md", skillName: "dir-manifest-skill", relPath: skillMarkdownName, wantErr: fsx.ErrNotRegularFile},
+		{name: "dangling linked skill", skillName: "dangling-skill", relPath: skillMarkdownName, wantErr: os.ErrNotExist},
+		{name: "missing skill dir", skillName: "nonexistent-skill", relPath: skillMarkdownName, wantErr: os.ErrNotExist},
+		{name: "missing file in skill", skillName: "regular-skill", relPath: "MISSING.md", wantErr: os.ErrNotExist},
+		{name: "empty skill name", skillName: "", relPath: skillMarkdownName, wantErr: fsx.ErrInvalidPath},
+		{name: "parent traversal skill name", skillName: "..", relPath: skillMarkdownName, wantErr: fsx.ErrPathEscape},
+		{name: "slash in skill name", skillName: "a/b", relPath: skillMarkdownName, wantErr: fsx.ErrPathEscape},
+		{name: "trailing slash relPath", skillName: "regular-skill", relPath: skillMarkdownName + "/", wantErr: fsx.ErrInvalidPath},
+	}
+
+	for _, tc := range errorCases {
+		t.Run("err/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := reader.ReadSkillFile(tc.skillName, tc.relPath)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ReadSkillFile(%q, %q) err = %v, want %v", tc.skillName, tc.relPath, err, tc.wantErr)
+			}
+		})
+	}
+}

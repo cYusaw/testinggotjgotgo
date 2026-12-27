@@ -279,12 +279,182 @@ func ReadFileContained(rootDir, relPath string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, relPath)
 	}
 
-	data, err := io.ReadAll(f)
+	data, err := readRegularFile(f, info.Size())
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", relPath, err)
 	}
 
 	return data, nil
+}
+
+// StoreReader reads contained files from skill directories under a single store
+// directory while reusing one os.Root handle for regular non-symlink entries.
+// Symlinked skill directories (such as linked skills), symlinked target files,
+// and multi-component relative paths fall back to per-skill ReadFileContained
+// so per-skill containment is always preserved.
+type StoreReader struct {
+	storeDir string
+	root     *os.Root
+}
+
+// OpenStoreReader opens a reusable os.Root handle for storeDir. Callers must
+// call Close when done.
+func OpenStoreReader(storeDir string) (*StoreReader, error) {
+	root, err := os.OpenRoot(storeDir)
+	if err != nil {
+		return nil, fmt.Errorf("open root %s: %w", storeDir, err)
+	}
+
+	return &StoreReader{
+		storeDir: storeDir,
+		root:     root,
+	}, nil
+}
+
+// Close releases the underlying store os.Root handle.
+func (r *StoreReader) Close() error {
+	if r == nil || r.root == nil {
+		return nil
+	}
+
+	return r.root.Close()
+}
+
+// ReadSkillFile reads relPath inside skillName under the store root. Regular
+// non-symlink skill directories and single-component regular files are read
+// directly through the shared store os.Root without reopening a root handle.
+// Linked skills, symlinked files, and multi-component paths fall back to
+// per-skill ReadFileContained to enforce strict per-skill containment.
+func (r *StoreReader) ReadSkillFile(skillName, relPath string) ([]byte, error) {
+	if err := validateStoreSkillName(skillName); err != nil {
+		return nil, err
+	}
+
+	if hasTrailingPathSeparator(relPath) {
+		return nil, fmt.Errorf("%w: %q refers to a directory", ErrInvalidPath, relPath)
+	}
+
+	cleanRel, err := normalizeContainedRelPath(relPath)
+	if err != nil {
+		return nil, err
+	}
+
+	skillDir := filepath.Join(r.storeDir, skillName)
+	if r == nil || r.root == nil || strings.ContainsRune(cleanRel, filepath.Separator) {
+		return ReadFileContained(skillDir, relPath)
+	}
+
+	dirInfo, err := r.root.Lstat(skillName)
+	if err != nil {
+		return nil, classifyRootError(skillName, err)
+	}
+
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return ReadFileContained(skillDir, relPath)
+	}
+
+	joined := filepath.Join(skillName, cleanRel)
+
+	fileLinfo, err := r.root.Lstat(joined)
+	if err != nil {
+		return nil, classifyRootError(relPath, err)
+	}
+
+	if fileLinfo.Mode()&os.ModeSymlink != 0 {
+		return ReadFileContained(skillDir, relPath)
+	}
+
+	if !fileLinfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, relPath)
+	}
+
+	return r.openAndReadRegular(joined, relPath, skillDir, fileLinfo)
+}
+
+// openAndReadRegular opens joined through r.root, re-stats the descriptor to
+// close the TOCTOU window (falling back to per-skill ReadFileContained if the
+// entry was swapped), and returns the file bytes.
+func (r *StoreReader) openAndReadRegular(
+	joined, relPath, skillDir string,
+	expectedInfo fs.FileInfo,
+) ([]byte, error) {
+	f, err := r.root.Open(joined)
+	if err != nil {
+		return nil, classifyRootError(relPath, err)
+	}
+
+	defer func() {
+		_ = f.Close()
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", relPath, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, relPath)
+	}
+
+	if !os.SameFile(expectedInfo, info) {
+		return ReadFileContained(skillDir, relPath)
+	}
+
+	data, err := readRegularFile(f, info.Size())
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", relPath, err)
+	}
+
+	return data, nil
+}
+
+// validateStoreSkillName verifies that skillName is a single non-traversal path
+// segment within a store directory.
+func validateStoreSkillName(skillName string) error {
+	if skillName == "" || skillName == "." {
+		return fmt.Errorf("%w: skill name %q must be a single path segment", ErrInvalidPath, skillName)
+	}
+
+	if skillName == ".." || strings.ContainsAny(skillName, "/\\") || filepath.Base(skillName) != skillName {
+		return fmt.Errorf("%w: %q", ErrPathEscape, skillName)
+	}
+
+	return nil
+}
+
+// readRegularFile reads all bytes from f using sizeHint to pre-size the
+// destination buffer and avoid repeated slice growth on typical SKILL.md files.
+func readRegularFile(f *os.File, sizeHint int64) ([]byte, error) {
+	const (
+		minReadBuf = 512
+		maxHintBuf = 1 << 20
+	)
+
+	var capacity int
+	if sizeHint > 0 && sizeHint < maxHintBuf {
+		capacity = int(sizeHint) + 1
+	} else {
+		capacity = minReadBuf
+	}
+
+	buf := make([]byte, 0, capacity)
+
+	for {
+		n, err := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+
+			return nil, err
+		}
+
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+	}
 }
 
 // OpenOrCreateContained opens or creates relPath inside rootDir using os.Root

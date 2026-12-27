@@ -771,3 +771,185 @@ func TestParseSkillMDRejectsNonScalarKey(t *testing.T) {
 		t.Fatalf("ParseSkillMD(non-scalar key) err = %v, want ErrInvalidFrontmatter", err)
 	}
 }
+
+func TestParseFrontmatterFastPathAndFallback(t *testing.T) {
+	t.Parallel()
+
+	fastInputs := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "simple name and description",
+			input: "---\nname: alpha\ndescription: Handles alpha workflows cleanly.\n---\n# Body\n",
+		},
+		{
+			name:  "crlf and utf8 description",
+			input: "---\r\nname: alpha\r\ndescription: Handles café workflows — fast.\r\n---\r\nBody\r\n",
+		},
+		{
+			name:  "extra keys and blank lines",
+			input: "---\nname: alpha\n\nauthor: alice\nversion: 1.2.3\ndescription: Plain description with https://example.com/path\n---\nBody\n",
+		},
+		{
+			name:  "empty frontmatter",
+			input: "---\n---\nBody\n",
+		},
+		{
+			name:  "duplicate key on fast path",
+			input: "---\nname: one\nname: two\n---\nBody\n",
+		},
+	}
+
+	for _, tc := range fastInputs {
+		t.Run("fast/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fmBytes, closeLine, _, err := extractFrontmatter([]byte(tc.input))
+			if err != nil {
+				t.Fatalf("extractFrontmatter() error = %v", err)
+			}
+
+			gotFast, ok, fastErr := parseFrontmatterFast(fmBytes)
+			if !ok {
+				t.Fatalf("parseFrontmatterFast() returned ok=false, want fast path")
+			}
+
+			gotYAML, yamlErr := parseFrontmatterYAML(fmBytes, max(closeLine-1, 2))
+			if (fastErr != nil) != (yamlErr != nil) {
+				t.Fatalf("fastErr=%v, yamlErr=%v", fastErr, yamlErr)
+			}
+
+			if fastErr != nil {
+				if fastErr.Error() != yamlErr.Error() {
+					t.Errorf("fastErr=%q, yamlErr=%q", fastErr.Error(), yamlErr.Error())
+				}
+
+				return
+			}
+
+			if gotFast.Name != gotYAML.Name ||
+				gotFast.Description != gotYAML.Description ||
+				gotFast.HasName != gotYAML.HasName ||
+				gotFast.HasDescription != gotYAML.HasDescription ||
+				gotFast.NameLine != gotYAML.NameLine ||
+				gotFast.DescriptionLine != gotYAML.DescriptionLine {
+				t.Errorf("fast=%+v, yaml=%+v", gotFast, gotYAML)
+			}
+		})
+	}
+
+	fallbackInputs := []struct {
+		name  string
+		input string
+	}{
+		{name: "double quoted", input: "---\nname: \"alpha\"\ndescription: ok\n---\n"},
+		{name: "single quoted", input: "---\nname: 'alpha'\ndescription: ok\n---\n"},
+		{name: "backslash escape", input: "---\nname: alpha\ndescription: a\\nb\n---\n"},
+		{name: "literal block scalar", input: "---\nname: alpha\ndescription: |\n  line\n---\n"},
+		{name: "folded block scalar", input: "---\nname: alpha\ndescription: >\n  line\n---\n"},
+		{name: "flow sequence", input: "---\nname: [alpha]\ndescription: ok\n---\n"},
+		{name: "flow mapping", input: "---\nname: alpha\ndescription: {a: 1}\n---\n"},
+		{name: "comment line", input: "---\n# comment\nname: alpha\n---\n"},
+		{name: "inline comment", input: "---\nname: alpha # comment\n---\n"},
+		{name: "anchor and alias", input: "---\nname: &n alpha\ndescription: *n\n---\n"},
+		{name: "explicit tag", input: "---\nname: !!str alpha\n---\n"},
+		{name: "null literal", input: "---\nname: null\ndescription: ok\n---\n"},
+		{name: "tilde null literal", input: "---\nname: ~\ndescription: ok\n---\n"},
+		{name: "multiline continuation", input: "---\nname: alpha\ndescription: first\n  second\n---\n"},
+		{name: "duplicate followed by syntax error", input: "---\nname: one\nname: two\nbad: \"unterminated\n---\n"},
+	}
+
+	for _, tc := range fallbackInputs {
+		t.Run("fallback/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fmBytes, _, _, err := extractFrontmatter([]byte(tc.input))
+			if err != nil {
+				t.Fatalf("extractFrontmatter() error = %v", err)
+			}
+
+			_, ok, _ := parseFrontmatterFast(fmBytes)
+			if ok {
+				t.Fatalf("parseFrontmatterFast() returned ok=true, want fallback to yaml.v3")
+			}
+		})
+	}
+}
+
+func TestParseSkillMDMetaMatchesParseSkillMD(t *testing.T) {
+	t.Parallel()
+
+	inputs := []string{
+		"---\nname: alpha\ndescription: Simple description\n---\n# Heading\n\nBody text.\n",
+		"\xEF\xBB\xBF---\r\nname: crlf\r\ndescription: CRLF desc\r\n---\r\nBody\r\n",
+		"---\nname: 'quoted'\ndescription: |\n  block\n---\nTail",
+		"---\n---\n",
+	}
+
+	for _, in := range inputs {
+		full, fullErr := ParseSkillMD([]byte(in))
+		meta, metaErr := ParseSkillMDMeta([]byte(in))
+
+		if fullErr != nil || metaErr != nil {
+			t.Fatalf("unexpected errors: full=%v meta=%v", fullErr, metaErr)
+		}
+
+		if meta.Name != full.Name ||
+			meta.Description != full.Description ||
+			meta.HasName != full.HasName ||
+			meta.HasDescription != full.HasDescription ||
+			meta.NameLine != full.NameLine ||
+			meta.DescriptionLine != full.DescriptionLine ||
+			meta.FrontmatterStartLine != full.FrontmatterStartLine ||
+			meta.FrontmatterEndLine != full.FrontmatterEndLine ||
+			meta.BodyStartLine != full.BodyStartLine ||
+			meta.BodyBytes != len(full.Body) {
+			t.Errorf("ParseSkillMDMeta() = %+v, want match for %+v (bodyLen=%d)", meta, full, len(full.Body))
+		}
+	}
+}
+
+func TestParseSkillMDFastPathAllocBudget(t *testing.T) { //nolint:paralleltest // testing.AllocsPerRun requires sequential execution
+	largeBody := bytes.Repeat([]byte("Markdown body line with content.\n"), 2000)
+	doc := append([]byte("---\nname: fast-skill\ndescription: Deterministic fast-path frontmatter test.\n---\n"), largeBody...)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		meta, err := ParseSkillMDMeta(doc)
+		if err != nil {
+			t.Fatalf("ParseSkillMDMeta() error = %v", err)
+		}
+
+		if meta.BodyBytes != len(largeBody) {
+			t.Fatalf("BodyBytes = %d, want %d", meta.BodyBytes, len(largeBody))
+		}
+	})
+
+	// Expect at most 2 allocations (Name and Description strings): zero
+	// []sourceLine allocations, zero yaml.Node allocations, and zero body clone.
+	if allocs > 2 {
+		t.Fatalf("ParseSkillMDMeta(fast path) allocs/op = %.1f, want <= 2", allocs)
+	}
+}
+
+func BenchmarkParseSkillMDFastPath(b *testing.B) {
+	body := bytes.Repeat([]byte("# Section\n\nFollow deterministic instructions for this workflow.\n\n"), 200)
+	doc := append([]byte("---\nname: bench-skill\ndescription: Domain workflow handling verification and automation.\n---\n"), body...)
+
+	for b.Loop() {
+		if _, err := ParseSkillMD(doc); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkParseSkillMDMetaFastPath(b *testing.B) {
+	body := bytes.Repeat([]byte("# Section\n\nFollow deterministic instructions for this workflow.\n\n"), 200)
+	doc := append([]byte("---\nname: bench-skill\ndescription: Domain workflow handling verification and automation.\n---\n"), body...)
+
+	for b.Loop() {
+		if _, err := ParseSkillMDMeta(doc); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

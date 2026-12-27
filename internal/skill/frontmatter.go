@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -49,109 +51,409 @@ type ParsedSkill struct {
 	Body                 []byte
 }
 
-// sourceLine stores a single line's content (without CR/LF), its 1-indexed line
-// number, and the byte offset in the original buffer immediately after its
-// line ending.
-type sourceLine struct {
-	text    string
-	lineNum int
-	endOff  int
+// SkillMetadata holds the extracted frontmatter metadata, line offsets, and
+// body byte length of a SKILL.md document without cloning the Markdown body.
+type SkillMetadata struct {
+	Name                 string
+	Description          string
+	HasName              bool
+	HasDescription       bool
+	NameLine             int
+	DescriptionLine      int
+	FrontmatterStartLine int
+	FrontmatterEndLine   int
+	BodyStartLine        int
+	BodyBytes            int
 }
 
 // ParseSkillMD parses YAML frontmatter and body bytes from a SKILL.md file.
 func ParseSkillMD(data []byte) (ParsedSkill, error) {
+	parsed, _, err := parseSkillMD(data, true)
+	if err != nil {
+		return ParsedSkill{}, err
+	}
+
+	return parsed, nil
+}
+
+// ParseSkillMDMeta parses YAML frontmatter and body byte length from a SKILL.md
+// file without cloning the Markdown body bytes.
+func ParseSkillMDMeta(data []byte) (SkillMetadata, error) {
+	parsed, bodyLen, err := parseSkillMD(data, false)
+	if err != nil {
+		return SkillMetadata{}, err
+	}
+
+	return SkillMetadata{
+		Name:                 parsed.Name,
+		Description:          parsed.Description,
+		HasName:              parsed.HasName,
+		HasDescription:       parsed.HasDescription,
+		NameLine:             parsed.NameLine,
+		DescriptionLine:      parsed.DescriptionLine,
+		FrontmatterStartLine: parsed.FrontmatterStartLine,
+		FrontmatterEndLine:   parsed.FrontmatterEndLine,
+		BodyStartLine:        parsed.BodyStartLine,
+		BodyBytes:            bodyLen,
+	}, nil
+}
+
+// parseSkillMD extracts frontmatter bounded by opening and closing --- fences,
+// parses it via the fast path when eligible (falling back to yaml.v3 otherwise),
+// and optionally clones the body slice.
+func parseSkillMD(data []byte, cloneBody bool) (ParsedSkill, int, error) {
 	bodyBase := data
 	if bytes.HasPrefix(bodyBase, []byte{0xEF, 0xBB, 0xBF}) {
 		bodyBase = bodyBase[3:]
 	}
 
-	lines := splitLinesWithOffsets(bodyBase)
-	if len(lines) == 0 || !isFenceLine(lines[0].text) {
-		return ParsedSkill{}, &FrontmatterError{
+	fmBytes, closeLine, bodyStartOff, err := extractFrontmatter(bodyBase)
+	if err != nil {
+		return ParsedSkill{}, 0, err
+	}
+
+	parsed, ok, err := parseFrontmatterFast(fmBytes)
+	if err != nil {
+		return ParsedSkill{}, 0, err
+	}
+
+	if !ok {
+		parsed, err = parseFrontmatterYAML(fmBytes, max(closeLine-1, 2))
+		if err != nil {
+			return ParsedSkill{}, 0, err
+		}
+	}
+
+	parsed.FrontmatterStartLine = 1
+	parsed.FrontmatterEndLine = closeLine
+	parsed.BodyStartLine = closeLine + 1
+
+	bodySlice := bodyBase[bodyStartOff:]
+	if cloneBody {
+		parsed.Body = bytes.Clone(bodySlice)
+	}
+
+	return parsed, len(bodySlice), nil
+}
+
+// extractFrontmatter scans bodyBase line by line until the closing --- fence,
+// returning the frontmatter slice, 1-indexed closing fence line number, and
+// byte offset where the Markdown body begins. Bytes after the closing fence are
+// never scanned.
+func extractFrontmatter(bodyBase []byte) ([]byte, int, int, error) {
+	if len(bodyBase) == 0 {
+		return nil, 0, 0, &FrontmatterError{
 			Line:    1,
 			Message: "missing opening --- frontmatter fence",
 		}
 	}
 
-	closeIdx := -1
-
-	for i := 1; i < len(lines); i++ {
-		if isFenceLine(lines[i].text) {
-			closeIdx = i
-
-			break
+	line1, pos, hasNext := nextLineBytes(bodyBase, 0)
+	if !isFenceLineBytes(line1) {
+		return nil, 0, 0, &FrontmatterError{
+			Line:    1,
+			Message: "missing opening --- frontmatter fence",
 		}
 	}
 
-	if closeIdx < 0 {
-		return ParsedSkill{}, &FrontmatterError{
+	if !hasNext {
+		return nil, 0, 0, &FrontmatterError{
 			Line:    1,
 			Message: "missing closing --- frontmatter fence",
 		}
 	}
 
-	var fmBytes []byte
-	if closeIdx > 1 {
-		fmBytes = bodyBase[lines[0].endOff:lines[closeIdx-1].endOff]
+	fmStartOff := pos
+	lineNum := 2
+
+	for pos < len(bodyBase) {
+		lineStart := pos
+		line, nextPos, _ := nextLineBytes(bodyBase, pos)
+
+		if isFenceLineBytes(line) {
+			return bodyBase[fmStartOff:lineStart], lineNum, nextPos, nil
+		}
+
+		pos = nextPos
+		lineNum++
 	}
 
-	parsed, err := parseFrontmatterYAML(fmBytes, max(closeIdx, 2))
-	if err != nil {
-		return ParsedSkill{}, err
+	return nil, 0, 0, &FrontmatterError{
+		Line:    1,
+		Message: "missing closing --- frontmatter fence",
 	}
-
-	parsed.FrontmatterStartLine = 1
-	parsed.FrontmatterEndLine = lines[closeIdx].lineNum
-	parsed.BodyStartLine = lines[closeIdx].lineNum + 1
-	parsed.Body = bytes.Clone(bodyBase[lines[closeIdx].endOff:])
-
-	return parsed, nil
 }
 
-// splitLinesWithOffsets splits data into lines while tracking each line's
-// 1-indexed line number and the byte offset immediately after its newline.
-func splitLinesWithOffsets(data []byte) []sourceLine {
-	if len(data) == 0 {
-		return nil
+// nextLineBytes returns the line starting at start (with trailing CR/LF
+// stripped), the byte offset immediately after its newline (or len(data)), and
+// whether more bytes follow that newline.
+func nextLineBytes(data []byte, start int) ([]byte, int, bool) {
+	nl := bytes.IndexByte(data[start:], '\n')
+	if nl < 0 {
+		return bytes.TrimSuffix(data[start:], []byte{'\r'}), len(data), false
 	}
 
-	var lines []sourceLine
+	end := start + nl
+	nextPos := end + 1
 
-	start := 0
-	lineNum := 1
+	return bytes.TrimSuffix(data[start:end], []byte{'\r'}), nextPos, nextPos < len(data)
+}
 
-	for start < len(data) {
-		nl := bytes.IndexByte(data[start:], '\n')
-		if nl < 0 {
-			raw := bytes.TrimSuffix(data[start:], []byte{'\r'})
-			lines = append(lines, sourceLine{
-				text:    string(raw),
-				lineNum: lineNum,
-				endOff:  len(data),
-			})
+// isFenceLineBytes reports whether line is a YAML document separator fence
+// ("---") with optional trailing horizontal whitespace.
+func isFenceLineBytes(line []byte) bool {
+	end := len(line)
+	for end > 0 && (line[end-1] == ' ' || line[end-1] == '\t') {
+		end--
+	}
+
+	return end == 3 && line[0] == '-' && line[1] == '-' && line[2] == '-'
+}
+
+// parseFrontmatterFast parses simple single-line plain "key: value" frontmatter
+// without invoking yaml.v3. It returns (parsed, true, nil) on success,
+// (ParsedSkill{}, true, err) on a duplicate key in otherwise fast-path-valid
+// frontmatter, and (ParsedSkill{}, false, nil) whenever any complex YAML
+// construct or syntax error requires delegation to parseFrontmatterYAML.
+func parseFrontmatterFast(fmBytes []byte) (ParsedSkill, bool, error) {
+	if len(bytes.TrimSpace(fmBytes)) == 0 {
+		return ParsedSkill{}, true, nil
+	}
+
+	var (
+		parsed   ParsedSkill
+		seenBuf  [8]string
+		seenKeys map[string]bool
+		dupKey   string
+		dupLine  int
+	)
+
+	seen := seenBuf[:0]
+	pos := 0
+	lineNum := 2
+
+	for pos < len(fmBytes) {
+		line, nextPos, _ := nextLineBytes(fmBytes, pos)
+		pos = nextPos
+
+		if len(line) == 0 {
+			lineNum++
+
+			continue
+		}
+
+		keyBytes, valBytes, ok := parseFastKeyValueLine(line)
+		if !ok {
+			return ParsedSkill{}, false, nil
+		}
+
+		key := internKnownKey(keyBytes)
+		if hasSeenFastKey(seen, seenKeys, key) {
+			if dupLine == 0 {
+				dupKey = key
+				dupLine = lineNum
+			}
+		} else {
+			seen, seenKeys = recordFastKey(seen, seenKeys, key)
+		}
+
+		if dupLine == 0 {
+			recordFastKnownField(&parsed, key, valBytes, lineNum)
+		}
+
+		lineNum++
+	}
+
+	if dupLine > 0 {
+		return ParsedSkill{}, true, &FrontmatterError{
+			Line:    dupLine,
+			Message: fmt.Sprintf("duplicate frontmatter key %q", dupKey),
+		}
+	}
+
+	return parsed, true, nil
+}
+
+// parseFastKeyValueLine parses a single unindented plain "key: value" line.
+// It returns ok=false whenever quotes, escapes, block scalars, flow
+// collections, comments, anchors, aliases, tags, null literals, tabs, control
+// bytes, or potential multi-line/syntax-error forms are present.
+func parseFastKeyValueLine(line []byte) ([]byte, []byte, bool) {
+	if len(line) == 0 || !isFastKeyStart(line[0]) {
+		return nil, nil, false
+	}
+
+	colonIdx := -1
+
+	for i, b := range line {
+		if b == ':' {
+			colonIdx = i
 
 			break
 		}
 
-		end := start + nl
-		raw := bytes.TrimSuffix(data[start:end], []byte{'\r'})
-		lines = append(lines, sourceLine{
-			text:    string(raw),
-			lineNum: lineNum,
-			endOff:  end + 1,
-		})
-
-		start = end + 1
-		lineNum++
+		if !isFastKeyByte(b) {
+			return nil, nil, false
+		}
 	}
 
-	return lines
+	if colonIdx <= 0 || colonIdx+1 >= len(line) || line[colonIdx+1] != ' ' {
+		return nil, nil, false
+	}
+
+	valBytes := trimASCIISpaces(line[colonIdx+1:])
+	if !isFastPlainScalar(valBytes) {
+		return nil, nil, false
+	}
+
+	return line[:colonIdx], valBytes, true
 }
 
-// isFenceLine reports whether text is a YAML document separator fence ("---")
-// with optional trailing horizontal whitespace.
-func isFenceLine(text string) bool {
-	return strings.TrimRight(text, " \t") == "---"
+// isFastKeyStart reports whether b can start a simple plain YAML key on the
+// fast path.
+func isFastKeyStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+// isFastKeyByte reports whether b can appear in a simple plain YAML key on the
+// fast path.
+func isFastKeyByte(b byte) bool {
+	return isFastKeyStart(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+// trimASCIISpaces strips leading and trailing ASCII space (' ') bytes.
+func trimASCIISpaces(b []byte) []byte {
+	start := 0
+	for start < len(b) && b[start] == ' ' {
+		start++
+	}
+
+	end := len(b)
+	for end > start && b[end-1] == ' ' {
+		end--
+	}
+
+	return b[start:end]
+}
+
+// isFastPlainScalar reports whether val is a non-empty, single-line plain YAML
+// 1.2 scalar guaranteed to have identical semantics without invoking yaml.v3.
+func isFastPlainScalar(val []byte) bool {
+	if len(val) == 0 || isYAMLNullLiteral(val) || isFastScalarDisallowedFirst(val[0]) {
+		return false
+	}
+
+	hasNonASCII := false
+
+	for i, b := range val {
+		if b < 0x20 || b == 0x7F || isFastScalarDisallowedByte(b) {
+			return false
+		}
+
+		if b == ':' && (i+1 == len(val) || val[i+1] == ' ') {
+			return false
+		}
+
+		if b >= utf8.RuneSelf {
+			hasNonASCII = true
+		}
+	}
+
+	return !hasNonASCII || utf8.Valid(val)
+}
+
+// isFastScalarDisallowedFirst reports whether b is a YAML indicator character
+// that cannot start a plain scalar on the fast path.
+func isFastScalarDisallowedFirst(b byte) bool {
+	switch b {
+	case '-', '?', ':', ',', '%', '@', '`', '~':
+		return true
+	default:
+		return isFastScalarDisallowedByte(b)
+	}
+}
+
+// isFastScalarDisallowedByte reports whether b triggers fallback to yaml.v3
+// anywhere inside a fast-path plain scalar.
+func isFastScalarDisallowedByte(b byte) bool {
+	switch b {
+	case '"', '\'', '\\', '#', '[', ']', '{', '}', '&', '*', '!', '|', '>':
+		return true
+	default:
+		return false
+	}
+}
+
+// isYAMLNullLiteral reports whether val is a YAML 1.2 Core Schema null literal.
+func isYAMLNullLiteral(val []byte) bool {
+	if len(val) == 1 && val[0] == '~' {
+		return true
+	}
+
+	return len(val) == 4 && (bytes.Equal(val, []byte("null")) ||
+		bytes.Equal(val, []byte("Null")) ||
+		bytes.Equal(val, []byte("NULL")))
+}
+
+// internKnownKey returns the constant string for known frontmatter keys to
+// avoid allocating a string per key on the fast path.
+func internKnownKey(keyBytes []byte) string {
+	switch {
+	case bytes.Equal(keyBytes, []byte("name")):
+		return "name"
+	case bytes.Equal(keyBytes, []byte("description")):
+		return "description"
+	default:
+		return string(keyBytes)
+	}
+}
+
+// hasSeenFastKey reports whether key has already been seen in the current
+// frontmatter mapping.
+func hasSeenFastKey(seen []string, seenMap map[string]bool, key string) bool {
+	if seenMap != nil {
+		return seenMap[key]
+	}
+
+	return slices.Contains(seen, key)
+}
+
+// recordFastKey records key in the stack slice, spilling to a map only when
+// frontmatter has more than cap(seen) top-level keys.
+func recordFastKey(seen []string, seenMap map[string]bool, key string) ([]string, map[string]bool) {
+	if seenMap != nil {
+		seenMap[key] = true
+
+		return seen, seenMap
+	}
+
+	if len(seen) < cap(seen) {
+		return append(seen, key), nil
+	}
+
+	seenMap = make(map[string]bool, len(seen)+4)
+	for _, existing := range seen {
+		seenMap[existing] = true
+	}
+
+	seenMap[key] = true
+
+	return seen, seenMap
+}
+
+// recordFastKnownField populates name or description on parsed without
+// allocating strings for unrecognized keys.
+func recordFastKnownField(parsed *ParsedSkill, key string, valBytes []byte, lineNum int) {
+	switch key {
+	case "name":
+		parsed.NameLine = lineNum
+		parsed.HasName = true
+		parsed.Name = string(valBytes)
+	case "description":
+		parsed.DescriptionLine = lineNum
+		parsed.HasDescription = true
+		parsed.Description = string(valBytes)
+	}
 }
 
 // parseFrontmatterYAML decodes the YAML bytes between the opening and closing

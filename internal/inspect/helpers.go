@@ -248,11 +248,32 @@ func isDanglingLinked(storePath string, entry schema.LockEntry) (bool, string, e
 // and malformed frontmatter return zero metadata without failing; unexpected
 // containment or I/O errors are returned.
 func readSkillMeta(storePath string, dangling bool) (string, int, int, error) {
+	return readSkillMetaWithReader(nil, storePath, "", dangling)
+}
+
+// readSkillMetaWithReader extracts description and token estimates using a
+// shared StoreReader when available, falling back to per-skill containment
+// reads otherwise.
+func readSkillMetaWithReader(
+	storeReader *fsx.StoreReader,
+	storePath, skillName string,
+	dangling bool,
+) (string, int, int, error) {
 	if dangling {
 		return "", 0, 0, nil
 	}
 
-	data, err := fsx.ReadFileContained(storePath, skillMDName)
+	var (
+		data []byte
+		err  error
+	)
+
+	if storeReader != nil {
+		data, err = storeReader.ReadSkillFile(skillName, skillMDName)
+	} else {
+		data, err = fsx.ReadFileContained(storePath, skillMDName)
+	}
+
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", 0, 0, nil
@@ -261,15 +282,15 @@ func readSkillMeta(storePath string, dangling bool) (string, int, int, error) {
 		return "", 0, 0, fmt.Errorf("read %s in %s: %w", skillMDName, storePath, err)
 	}
 
-	parsed, err := skill.ParseSkillMD(data)
+	meta, err := skill.ParseSkillMDMeta(data)
 	if err != nil {
 		return "", 0, skill.EstimateBodyTokens(data), nil //nolint:nilerr // malformed frontmatter falls back to zero metadata and body tokens
 	}
 
-	metaTokens := skill.EstimateMetadataTokens(parsed.Name, parsed.Description)
-	bodyTokens := skill.EstimateBodyTokens(parsed.Body)
+	metaTokens := skill.EstimateMetadataTokens(meta.Name, meta.Description)
+	bodyTokens := skill.EstimateTokens(meta.BodyBytes)
 
-	return parsed.Description, metaTokens, bodyTokens, nil
+	return meta.Description, metaTokens, bodyTokens, nil
 }
 
 // skillProfiles returns the sorted list of global profile names in cfg that

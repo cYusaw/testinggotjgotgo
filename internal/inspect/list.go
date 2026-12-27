@@ -6,13 +6,16 @@ package inspect
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/naming"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
@@ -141,6 +144,17 @@ func collectListRows(
 	profileUnion map[string]struct{},
 	referencedSet map[string]struct{},
 ) ([]listRow, error) {
+	storeReader, err := fsx.OpenStoreReader(storeDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("open store directory: %w", err)
+	}
+
+	defer func() {
+		if storeReader != nil {
+			_ = storeReader.Close()
+		}
+	}()
+
 	queryLower := strings.ToLower(strings.TrimSpace(opts.Query))
 	rows := make([]listRow, 0, len(allSkills))
 
@@ -149,7 +163,7 @@ func collectListRows(
 			return nil, err
 		}
 
-		row, ok, err := buildListRow(name, storeDir, lockFile, cfg, projCtx, opts, queryLower, profileUnion, referencedSet)
+		row, ok, err := buildListRow(storeReader, name, storeDir, lockFile, cfg, projCtx, opts, queryLower, profileUnion, referencedSet)
 		if err != nil {
 			return nil, err
 		}
@@ -326,6 +340,7 @@ func collectReferencedSkills(homeDir string, cfg *schema.Config) (map[string]str
 
 // buildListRow constructs and filters a single skill row.
 func buildListRow(
+	storeReader *fsx.StoreReader,
 	name, storeDir string,
 	lockFile *schema.LockFile,
 	cfg *schema.Config,
@@ -371,7 +386,7 @@ func buildListRow(
 		return listRow{}, false, err
 	}
 
-	desc, metaTokens, _, err := readSkillMeta(storePath, dangling)
+	desc, metaTokens, _, err := readSkillMetaWithReader(storeReader, storePath, name, dangling)
 	if err != nil {
 		return listRow{}, false, err
 	}

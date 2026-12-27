@@ -1,0 +1,23 @@
+{
+  "disabled": [],
+  "enabled": [
+    "golang-cli",
+    "golang-code-style",
+    "golang-error-handling",
+    "golang-lint",
+    "golang-project-layout",
+    "golang-safety",
+    "golang-security",
+    "golang-testing",
+    "nix-language",
+    "nix-workflow",
+    "use-modern-go"
+  ],
+  "profileSnapshots": {},
+  "profiles": [],
+  "schemaVersion": 1,
+  "sources": {},
+  "targets": [
+    ".agents/skills"
+  ]
+}

@@ -12,7 +12,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/not-lucky/ars/internal/fsx"
@@ -351,43 +350,149 @@ func repairManagedSymlink(
 	return nil
 }
 
-// InspectTarget counts managed symlinks and unmanaged entries inside a single
-// target directory. A missing directory yields (0, 0, nil).
-func InspectTarget(projectRoot, homeDir, target string) (int, int, error) {
-	_, targetDir, err := resolveContainedTargetDir(projectRoot, target)
+// TargetEntrySnapshot holds the pre-classified metadata for a single entry
+// discovered during a target directory scan.
+type TargetEntrySnapshot struct {
+	Name     string
+	Path     string
+	Kind     fsx.EntryKind
+	Resolved string
+}
+
+// TargetSnapshot holds the result of a single-pass scan of a configured
+// target directory.
+type TargetSnapshot struct {
+	Target    string
+	Dir       string
+	Exists    bool
+	Managed   int
+	Unmanaged int
+	Entries   []TargetEntrySnapshot
+	ByName    map[string]TargetEntrySnapshot
+}
+
+// ScanTarget validates target containment once, reads directory entries once,
+// and classifies each entry once with a fresh fsx.TargetClassifier. A missing
+// target directory yields a snapshot with Exists=false and zero counts.
+func ScanTarget(projectRoot, homeDir, target string) (TargetSnapshot, error) {
+	storeDir := filepath.Join(homeDir, StoreDirName)
+
+	classifier, err := fsx.NewTargetClassifier(storeDir)
 	if err != nil {
-		return 0, 0, err
+		return TargetSnapshot{}, err
 	}
 
-	entries, err := os.ReadDir(targetDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return 0, 0, nil
-		}
+	return scanTargetWithClassifier(projectRoot, target, classifier, os.ReadDir)
+}
 
-		return 0, 0, fmt.Errorf("read target directory %s: %w", targetDir, err)
+// ScanTargets scans every target in sorted unique order using a single shared
+// fsx.TargetClassifier so store canonicalization and parent path resolution
+// are reused across all targets and entries.
+func ScanTargets(projectRoot, homeDir string, targets []string) ([]TargetSnapshot, error) {
+	if len(targets) == 0 {
+		return []TargetSnapshot{}, nil
 	}
 
 	storeDir := filepath.Join(homeDir, StoreDirName)
 
-	var managed, unmanaged int
+	classifier, err := fsx.NewTargetClassifier(storeDir)
+	if err != nil {
+		return nil, err
+	}
 
-	for _, entry := range entries {
-		entryPath := filepath.Join(targetDir, entry.Name())
+	sortedTargets := sortedUniqueStrings(targets)
+	snapshots := make([]TargetSnapshot, 0, len(sortedTargets))
 
-		kind, _, err := fsx.ClassifyTargetEntry(entryPath, storeDir)
+	for _, target := range sortedTargets {
+		snap, err := scanTargetWithClassifier(projectRoot, target, classifier, os.ReadDir)
 		if err != nil {
-			return 0, 0, fmt.Errorf("classify %s: %w", entryPath, err)
+			return nil, err
 		}
 
-		if isManagedKind(kind) {
-			managed++
-		} else if kind != fsx.EntryMissing {
-			unmanaged++
+		snapshots = append(snapshots, snap)
+	}
+
+	return snapshots, nil
+}
+
+// scanTargetWithClassifier validates target containment once, reads directory
+// entries once, and classifies every entry once with classifier.
+func scanTargetWithClassifier(
+	projectRoot, target string,
+	classifier *fsx.TargetClassifier,
+	readDir func(string) ([]os.DirEntry, error),
+) (TargetSnapshot, error) {
+	norm, targetDir, err := resolveContainedTargetDir(projectRoot, target)
+	if err != nil {
+		return TargetSnapshot{}, err
+	}
+
+	if readDir == nil {
+		readDir = os.ReadDir
+	}
+
+	entries, err := readDir(targetDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return TargetSnapshot{
+				Target: norm,
+				Dir:    targetDir,
+				Exists: false,
+			}, nil
+		}
+
+		return TargetSnapshot{}, fmt.Errorf("read target directory %s: %w", targetDir, err)
+	}
+
+	snap := TargetSnapshot{
+		Target:  norm,
+		Dir:     targetDir,
+		Exists:  true,
+		Entries: make([]TargetEntrySnapshot, 0, len(entries)),
+		ByName:  make(map[string]TargetEntrySnapshot, len(entries)),
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		entryPath := filepath.Join(targetDir, name)
+
+		kind, resolved, err := classifier.ClassifyDirEntry(targetDir, entry)
+		if err != nil {
+			return TargetSnapshot{}, fmt.Errorf("classify %s: %w", entryPath, err)
+		}
+
+		if kind == fsx.EntryMissing {
+			continue
+		}
+
+		item := TargetEntrySnapshot{
+			Name:     name,
+			Path:     entryPath,
+			Kind:     kind,
+			Resolved: resolved,
+		}
+		snap.Entries = append(snap.Entries, item)
+		snap.ByName[name] = item
+
+		if IsManagedKind(kind) {
+			snap.Managed++
+		} else {
+			snap.Unmanaged++
 		}
 	}
 
-	return managed, unmanaged, nil
+	return snap, nil
+}
+
+// InspectTarget counts managed symlinks and unmanaged entries inside a single
+// target directory. A missing directory yields (0, 0, nil).
+func InspectTarget(projectRoot, homeDir, target string) (int, int, error) {
+	snap, err := ScanTarget(projectRoot, homeDir, target)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	return snap.Managed, snap.Unmanaged, nil
 }
 
 // UnmanagedSkill describes an unmanaged skill directory or symlink discovered
@@ -488,76 +593,49 @@ func ListStaleManagedSymlinks(
 	projectRoot, homeDir string,
 	targets, activeSkills []string,
 ) ([]StaleManagedSymlink, error) {
+	snapshots, err := ScanTargets(projectRoot, homeDir, targets)
+	if err != nil {
+		return nil, err
+	}
+
 	storeDir := filepath.Join(homeDir, StoreDirName)
 	activeSet := toStringSet(activeSkills)
 	stale := make([]StaleManagedSymlink, 0)
 
-	for _, target := range sortedUniqueStrings(targets) {
-		target, targetDir, err := resolveContainedTargetDir(projectRoot, target)
-		if err != nil {
-			return nil, err
-		}
-
-		entries, err := os.ReadDir(targetDir)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
+	for _, snap := range snapshots {
+		for _, entry := range snap.Entries {
+			if !IsManagedKind(entry.Kind) {
 				continue
 			}
 
-			return nil, fmt.Errorf("read target directory %s: %w", targetDir, err)
-		}
+			if _, ok := activeSet[entry.Name]; !ok {
+				stale = append(stale, StaleManagedSymlink{
+					Target:   snap.Target,
+					Skill:    entry.Name,
+					LinkPath: entry.Path,
+				})
 
-		for _, entry := range entries {
-			name := entry.Name()
-			entryPath := filepath.Join(targetDir, name)
-
-			isStale, err := isStaleManagedEntry(entryPath, storeDir, name, activeSet)
-			if err != nil {
-				return nil, err
+				continue
 			}
 
-			if isStale {
+			if entry.Kind != fsx.EntryManagedDangling {
+				continue
+			}
+
+			// Preserve a linked skill whose external directory is missing, since
+			// its store symlink still exists. Prune only when the store entry
+			// itself is gone.
+			if _, statErr := os.Lstat(filepath.Join(storeDir, entry.Name)); errors.Is(statErr, fs.ErrNotExist) {
 				stale = append(stale, StaleManagedSymlink{
-					Target:   target,
-					Skill:    name,
-					LinkPath: entryPath,
+					Target:   snap.Target,
+					Skill:    entry.Name,
+					LinkPath: entry.Path,
 				})
 			}
 		}
 	}
 
 	return stale, nil
-}
-
-// isStaleManagedEntry reports whether entryPath is an ars-managed symlink that
-// should be pruned (outside activeSet, or dangling because its store entry was
-// removed).
-func isStaleManagedEntry(
-	entryPath, storeDir, name string,
-	activeSet map[string]struct{},
-) (bool, error) {
-	kind, _, err := fsx.ClassifyTargetEntry(entryPath, storeDir)
-	if err != nil {
-		return false, fmt.Errorf("classify %s: %w", entryPath, err)
-	}
-
-	if !isManagedKind(kind) {
-		return false, nil
-	}
-
-	if _, ok := activeSet[name]; !ok {
-		return true, nil
-	}
-
-	if kind != fsx.EntryManagedDangling {
-		return false, nil
-	}
-
-	// Preserve a linked skill whose external directory is missing, since its
-	// store symlink still exists. Prune only when the store entry itself is gone.
-	_, statErr := os.Lstat(filepath.Join(storeDir, name))
-
-	return errors.Is(statErr, fs.ErrNotExist), nil
 }
 
 // PruneStaleManagedSymlinks removes all stale ars-managed symlinks across
@@ -701,16 +779,21 @@ func removeEmptyTargetDir(targetDir string, dryRun bool) (bool, error) {
 	return true, nil
 }
 
+// IsManagedKind reports whether kind represents an ars-managed symlink.
+func IsManagedKind(kind fsx.EntryKind) bool {
+	switch kind {
+	case fsx.EntryManaged, fsx.EntryManagedWrongDest, fsx.EntryManagedDangling:
+		return true
+	case fsx.EntryMissing, fsx.EntryUnmanagedSymlink, fsx.EntryUnmanagedDir, fsx.EntryUnmanagedFile:
+		return false
+	default:
+		return false
+	}
+}
+
 // isManagedKind reports whether kind represents an ars-managed symlink.
 func isManagedKind(kind fsx.EntryKind) bool {
-	return slices.Contains(
-		[]fsx.EntryKind{
-			fsx.EntryManaged,
-			fsx.EntryManagedWrongDest,
-			fsx.EntryManagedDangling,
-		},
-		kind,
-	)
+	return IsManagedKind(kind)
 }
 
 // hasSkillMD reports whether dir contains a non-directory SKILL.md entry.

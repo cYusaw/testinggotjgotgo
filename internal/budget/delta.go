@@ -4,12 +4,15 @@
 package budget
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 
+	"github.com/not-lucky/ars/internal/fsx"
 	"github.com/not-lucky/ars/internal/schema"
 )
 
@@ -46,7 +49,28 @@ func CalculateDelta(
 	tb *schema.TokenBudgetConfig,
 	sources map[string]schema.SourceEntry,
 ) (DeltaResult, error) {
-	return calculateDeltaWithMeasure(homeDir, beforeActive, afterActive, tb, sources, measureSkill)
+	storeDir := filepath.Join(homeDir, "store")
+
+	storeReader, err := fsx.OpenStoreReader(storeDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return DeltaResult{}, fmt.Errorf("open store directory: %w", err)
+	}
+
+	defer func() {
+		if storeReader != nil {
+			_ = storeReader.Close()
+		}
+	}()
+
+	measure := func(
+		sd, name string,
+		includeRefs bool,
+		srcs map[string]schema.SourceEntry,
+	) (SkillUsage, bool, []string, error) {
+		return measureSkillWithReader(storeReader, sd, name, includeRefs, srcs)
+	}
+
+	return calculateDeltaWithMeasure(homeDir, beforeActive, afterActive, tb, sources, measure)
 }
 
 // calculateDeltaWithMeasure evaluates the deduplicated union of beforeActive

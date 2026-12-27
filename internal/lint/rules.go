@@ -25,11 +25,12 @@ const skillMDFile = "SKILL.md"
 
 // skillLintInput carries resolved context for linting a single skill.
 type skillLintInput struct {
-	skillName  string
-	storeDir   string
-	lockFile   *schema.LockFile
-	sources    map[string]schema.SourceEntry
-	thresholds resolvedThresholds
+	skillName   string
+	storeDir    string
+	storeReader *fsx.StoreReader
+	lockFile    *schema.LockFile
+	sources     map[string]schema.SourceEntry
+	thresholds  resolvedThresholds
 }
 
 // skillLintOutcome collects findings, parsed description metadata for overlap
@@ -73,7 +74,7 @@ func lintSingleSkill(in skillLintInput) (skillLintOutcome, error) {
 
 	var out skillLintOutcome
 
-	skillData, exists, err := readSkillMD(skillDir)
+	skillData, exists, err := readSkillMD(in.storeReader, skillDir, in.skillName)
 	if err != nil {
 		return skillLintOutcome{}, fmt.Errorf("read %s for %q: %w", skillMDFile, in.skillName, err)
 	}
@@ -135,11 +136,21 @@ func missingFromStoreOutcome(in skillLintInput) skillLintOutcome {
 	}
 }
 
-// readSkillMD reads SKILL.md inside skillDir using root containment. Returns
-// (nil, false, nil) when SKILL.md is absent, not a regular file, or escapes the
-// skill directory via symlink.
-func readSkillMD(skillDir string) ([]byte, bool, error) {
-	data, err := fsx.ReadFileContained(skillDir, skillMDFile)
+// readSkillMD reads SKILL.md inside skillDir using root containment (reusing
+// storeReader when available). Returns (nil, false, nil) when SKILL.md is
+// absent, not a regular file, or escapes the skill directory via symlink.
+func readSkillMD(storeReader *fsx.StoreReader, skillDir, skillName string) ([]byte, bool, error) {
+	var (
+		data []byte
+		err  error
+	)
+
+	if storeReader != nil {
+		data, err = storeReader.ReadSkillFile(skillName, skillMDFile)
+	} else {
+		data, err = fsx.ReadFileContained(skillDir, skillMDFile)
+	}
+
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, fsx.ErrNotRegularFile) || errors.Is(err, fsx.ErrPathEscape) {
 			return nil, false, nil

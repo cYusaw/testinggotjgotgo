@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/not-lucky/ars/internal/fsx"
@@ -538,9 +539,17 @@ type fetchedRepo struct {
 	commit      string
 }
 
-// fetchAndStageSkills fetches each unique (repoURL, ref) pair once, validates
-// each skill tree for containment, stages copies, and builds combined remote
-// review summaries.
+// uniqueRepoFetch identifies a single deduplicated remote fetch job.
+type uniqueRepoFetch struct {
+	key         repoFetchKey
+	repoURL     string
+	checkoutDir string
+}
+
+// fetchAndStageSkills deduplicates unique (canonicalURL, ref) pairs up front,
+// fetches them concurrently with a bounded worker pool, validates each skill
+// tree for containment, stages copies, and builds combined remote review
+// summaries in deterministic original desired order.
 func fetchAndStageSkills(
 	ctx context.Context,
 	opts SyncOptions,
@@ -553,30 +562,20 @@ func fetchAndStageSkills(
 		return nil, nil, nil, err
 	}
 
-	repos := make(map[repoFetchKey]fetchedRepo)
+	uniqueRepos := deduplicateRepoFetches(desired, workRoot)
+
+	repos, err := fetchUniqueRepos(ctx, uniqueRepos, fetchFn)
+	if err != nil {
+		return nil, nil, cleanup, err
+	}
+
 	staged := make([]stagedFetch, 0, len(desired))
-	reviewByKey := make(map[repoFetchKey]*library.RemoteReviewSummary)
-	reviewOrder := make([]repoFetchKey, 0)
+	reviewByKey := make(map[repoFetchKey]*library.RemoteReviewSummary, len(uniqueRepos))
+	reviewOrder := make([]repoFetchKey, 0, len(uniqueRepos))
 
 	for i, d := range desired {
 		key := repoFetchKey{canonicalURL: d.canonicalURL, ref: d.ref}
-
-		fr, ok := repos[key]
-		if !ok {
-			checkoutDir := filepath.Join(workRoot, fmt.Sprintf("repo-%d", len(repos)))
-
-			resolvedRef, commit, fetchErr := fetchFn(ctx, d.repoURL, d.ref, checkoutDir)
-			if fetchErr != nil {
-				return nil, nil, cleanup, fmt.Errorf("fetch %s: %w", d.repoURL, fetchErr)
-			}
-
-			fr = fetchedRepo{
-				checkoutDir: checkoutDir,
-				resolvedRef: cmp.Or(resolvedRef, d.ref),
-				commit:      commit,
-			}
-			repos[key] = fr
-		}
+		fr := repos[key]
 
 		sf, err := stageFetchedSkill(opts, workRoot, i, d, fr, lf)
 		if err != nil {
@@ -606,6 +605,121 @@ func fetchAndStageSkills(
 	}
 
 	return staged, reviews, cleanup, nil
+}
+
+// deduplicateRepoFetches returns unique (canonicalURL, ref) fetch jobs in
+// deterministic first-seen order with distinct checkout directories under
+// workRoot.
+func deduplicateRepoFetches(desired []desiredFetch, workRoot string) []uniqueRepoFetch {
+	seen := make(map[repoFetchKey]struct{}, len(desired))
+	unique := make([]uniqueRepoFetch, 0, len(desired))
+
+	for _, d := range desired {
+		key := repoFetchKey{canonicalURL: d.canonicalURL, ref: d.ref}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+
+		seen[key] = struct{}{}
+		unique = append(unique, uniqueRepoFetch{
+			key:         key,
+			repoURL:     d.repoURL,
+			checkoutDir: filepath.Join(workRoot, fmt.Sprintf("repo-%d", len(unique))),
+		})
+	}
+
+	return unique
+}
+
+// fetchUniqueRepos executes deduplicated remote fetches concurrently using a
+// bounded worker pool and returns a map keyed by (canonicalURL, ref).
+func fetchUniqueRepos(
+	ctx context.Context,
+	uniqueRepos []uniqueRepoFetch,
+	fetchFn library.FetchFunc,
+) (map[repoFetchKey]fetchedRepo, error) {
+	if len(uniqueRepos) == 0 {
+		return make(map[repoFetchKey]fetchedRepo), nil
+	}
+
+	workerCount := min(len(uniqueRepos), gitx.DefaultFetchConcurrency)
+
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan int, len(uniqueRepos))
+	for i := range len(uniqueRepos) {
+		jobs <- i
+	}
+
+	close(jobs)
+
+	results := make([]fetchedRepo, len(uniqueRepos))
+	fetchErrs := make([]error, len(uniqueRepos))
+
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Go(func() {
+			for idx := range jobs {
+				if err := fetchCtx.Err(); err != nil {
+					fetchErrs[idx] = err
+
+					continue
+				}
+
+				u := uniqueRepos[idx]
+
+				resolvedRef, commit, fetchErr := fetchFn(fetchCtx, u.repoURL, u.key.ref, u.checkoutDir)
+				if fetchErr != nil {
+					fetchErrs[idx] = fmt.Errorf("fetch %s: %w", u.repoURL, fetchErr)
+					cancel()
+
+					continue
+				}
+
+				results[idx] = fetchedRepo{
+					checkoutDir: u.checkoutDir,
+					resolvedRef: cmp.Or(resolvedRef, u.key.ref),
+					commit:      commit,
+				}
+			}
+		})
+	}
+
+	wg.Wait()
+
+	if err := selectSyncFetchError(ctx, fetchErrs); err != nil {
+		return nil, err
+	}
+
+	repos := make(map[repoFetchKey]fetchedRepo, len(uniqueRepos))
+	for i, u := range uniqueRepos {
+		repos[u.key] = results[i]
+	}
+
+	return repos, nil
+}
+
+// selectSyncFetchError returns parent context cancellation first, or the first
+// deterministic non-cancellation fetch error across worker results.
+func selectSyncFetchError(ctx context.Context, errs []error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	for _, err := range errs {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // createSyncWorkDir creates either an OS temp dir (for --dry-run, avoiding any

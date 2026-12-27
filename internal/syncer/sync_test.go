@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -737,6 +738,309 @@ func testCtx(t *testing.T) context.Context {
 	t.Helper()
 
 	return gitx.WithEnvLookup(t.Context(), func(string) string { return "" })
+}
+
+func TestSyncFetch_BoundedParallelAndDeterministicOrder(t *testing.T) {
+	t.Parallel()
+
+	const uniqueRepoCount = 6
+
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	initSyncProject(t, homeDir, projDir)
+
+	m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+
+	wantSkills := make([]string, 0, uniqueRepoCount+1)
+	wantReviewURLs := make([]string, 0, uniqueRepoCount)
+
+	for i := range uniqueRepoCount {
+		skillName := fmt.Sprintf("skill-%02d", i)
+		repoSpec := fmt.Sprintf("acme/repo-%02d", i)
+		canonURL := fmt.Sprintf("https://github.com/acme/repo-%02d.git", i)
+
+		wantSkills = append(wantSkills, skillName)
+		wantReviewURLs = append(wantReviewURLs, canonURL)
+		m.Enabled = append(m.Enabled, skillName)
+		m.Sources[skillName] = schema.SourceEntry{
+			Source:  repoSpec,
+			Subpath: skillName,
+			Ref:     "main",
+		}
+	}
+
+	// Add a second skill from repo-00 to confirm deduplication before parallel fetch.
+	wantSkills = append(wantSkills, "skill-00-extra")
+	slices.Sort(wantSkills)
+	m.Enabled = append(m.Enabled, "skill-00-extra")
+	m.Sources["skill-00-extra"] = schema.SourceEntry{
+		Source:  "acme/repo-00",
+		Subpath: "skill-00-extra",
+		Ref:     "main",
+	}
+
+	if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+		t.Fatalf("save manifest: %v", err)
+	}
+
+	var (
+		fetchCalls  atomic.Int32
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		arrived     atomic.Int32
+		barrierOnce sync.Once
+		releaseCh   = make(chan struct{})
+		gotReviews  []library.RemoteReviewSummary
+	)
+
+	res, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Fetch:       true,
+		ReviewRemote: func(reviews []library.RemoteReviewSummary) error {
+			gotReviews = slices.Clone(reviews)
+
+			return nil
+		},
+		FetchFunc: func(_ context.Context, repoURL, ref, destDir string) (string, string, error) {
+			fetchCalls.Add(1)
+
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+
+			defer inFlight.Add(-1)
+
+			if arrived.Add(1) >= 2 {
+				barrierOnce.Do(func() { close(releaseCh) })
+			} else {
+				<-releaseCh
+			}
+
+			// Extract repo index from canonical URL https://github.com/acme/repo-XX.git.
+			base := strings.TrimSuffix(filepath.Base(repoURL), ".git")
+			idxSuffix := strings.TrimPrefix(base, "repo-")
+			skillName := "skill-" + idxSuffix
+
+			writeSkill(t, filepath.Join(destDir, skillName), skillName, "Skill "+idxSuffix)
+
+			if idxSuffix == "00" {
+				writeSkill(t, filepath.Join(destDir, "skill-00-extra"), "skill-00-extra", "Extra skill")
+			}
+
+			return ref, "1234567890abcdef1234567890abcdef12345678", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Sync --fetch failed: %v", err)
+	}
+
+	if res.HasFindings {
+		t.Fatalf("unexpected findings: %+v", res)
+	}
+
+	if got := int(fetchCalls.Load()); got != uniqueRepoCount {
+		t.Fatalf("fetchCalls = %d, want %d (deduplicated unique repos)", got, uniqueRepoCount)
+	}
+
+	if gotMax := int(maxInFlight.Load()); gotMax < 2 || gotMax > gitx.DefaultFetchConcurrency {
+		t.Fatalf("maxInFlight = %d, want between 2 and %d", gotMax, gitx.DefaultFetchConcurrency)
+	}
+
+	if len(gotReviews) != uniqueRepoCount {
+		t.Fatalf("len(reviews) = %d, want %d", len(gotReviews), uniqueRepoCount)
+	}
+
+	for i, wantURL := range wantReviewURLs {
+		if gotReviews[i].SourceURL != wantURL {
+			t.Fatalf("reviews[%d].SourceURL = %q, want %q", i, gotReviews[i].SourceURL, wantURL)
+		}
+	}
+
+	if len(gotReviews[0].Skills) != 2 || gotReviews[0].Skills[0].StoreName != "skill-00" || gotReviews[0].Skills[1].StoreName != "skill-00-extra" {
+		t.Fatalf("unexpected repo-00 review skills order: %+v", gotReviews[0].Skills)
+	}
+
+	gotFetched := make([]string, 0, len(wantSkills))
+	for _, act := range res.Actions {
+		if act.Kind == "fetch" {
+			gotFetched = append(gotFetched, act.Target)
+		}
+	}
+
+	if !slices.Equal(gotFetched, wantSkills) {
+		t.Fatalf("fetched actions = %v, want %v", gotFetched, wantSkills)
+	}
+}
+
+func TestSyncFetch_ParallelErrorAndContextCancellation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fetch error is returned instead of sibling cancellation", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		initSyncProject(t, homeDir, projDir)
+
+		m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+
+		for _, name := range []string{"s0", "s1", "s2"} {
+			m.Enabled = append(m.Enabled, name)
+			m.Sources[name] = schema.SourceEntry{Source: "acme/" + name, Ref: "main"}
+		}
+
+		if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+			t.Fatalf("save manifest: %v", err)
+		}
+
+		sentinelErr := errors.New("upstream 500")
+
+		_, syncErr := syncer.Sync(testCtx(t), syncer.SyncOptions{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			Fetch:       true,
+			Yes:         true,
+			FetchFunc: func(ctx context.Context, repoURL, ref, destDir string) (string, string, error) {
+				if strings.Contains(repoURL, "/s1.git") {
+					return "", "", sentinelErr
+				}
+
+				<-ctx.Done()
+
+				return "", "", ctx.Err()
+			},
+		})
+		if !errors.Is(syncErr, sentinelErr) {
+			t.Fatalf("expected sentinelErr, got %v", syncErr)
+		}
+	})
+
+	t.Run("parent context cancellation propagates", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+		initSyncProject(t, homeDir, projDir)
+
+		m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+
+		m.Enabled = []string{"s0"}
+		m.Sources["s0"] = schema.SourceEntry{Source: "acme/s0", Ref: "main"}
+
+		if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+			t.Fatalf("save manifest: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(testCtx(t))
+
+		_, syncErr := syncer.Sync(ctx, syncer.SyncOptions{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			Fetch:       true,
+			Yes:         true,
+			FetchFunc: func(fetchCtx context.Context, _, _, _ string) (string, string, error) {
+				cancel()
+
+				return "", "", fetchCtx.Err()
+			},
+		})
+		if !errors.Is(syncErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", syncErr)
+		}
+	})
+}
+
+func BenchmarkSyncFetch_MultiRepoSequentialVsParallel(b *testing.B) {
+	const (
+		repoCount    = 6
+		fetchLatency = 25 * time.Millisecond
+	)
+
+	b.Run("sequential_baseline_6_repos", func(b *testing.B) {
+		for b.Loop() {
+			for range repoCount {
+				time.Sleep(fetchLatency)
+			}
+		}
+	})
+
+	b.Run("bounded_parallel_6_repos", func(b *testing.B) {
+		homeDir := b.TempDir()
+		projDir := b.TempDir()
+		ctx := gitx.WithEnvLookup(b.Context(), func(string) string { return "" })
+
+		if _, err := project.Init(ctx, project.InitOptions{
+			HomeDir: homeDir,
+			WorkDir: projDir,
+			DirFlag: projDir,
+		}); err != nil {
+			b.Fatalf("init project: %v", err)
+		}
+
+		m, err := schema.LoadManifest(filepath.Join(projDir, project.ManifestFilename))
+		if err != nil {
+			b.Fatalf("load manifest: %v", err)
+		}
+
+		for i := range repoCount {
+			name := fmt.Sprintf("bench-sync-%02d", i)
+			m.Enabled = append(m.Enabled, name)
+			m.Sources[name] = schema.SourceEntry{
+				Source:  fmt.Sprintf("acme/bench-sync-%02d", i),
+				Subpath: name,
+				Ref:     "main",
+			}
+		}
+
+		if err := schema.SaveManifest(filepath.Join(projDir, project.ManifestFilename), homeDir, m); err != nil {
+			b.Fatalf("save manifest: %v", err)
+		}
+
+		b.ResetTimer()
+
+		for b.Loop() {
+			_, err := syncer.Sync(ctx, syncer.SyncOptions{
+				HomeDir:     homeDir,
+				ProjectRoot: projDir,
+				Fetch:       true,
+				DryRun:      true,
+				Yes:         true,
+				FetchFunc: func(_ context.Context, repoURL, ref, destDir string) (string, string, error) {
+					time.Sleep(fetchLatency)
+
+					name := strings.TrimSuffix(filepath.Base(repoURL), ".git")
+					skillDir := filepath.Join(destDir, name)
+					if err := os.MkdirAll(skillDir, 0o750); err != nil {
+						return "", "", err
+					}
+
+					content := fmt.Sprintf("---\nname: %s\ndescription: Bench skill.\n---\n", name)
+					if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o600); err != nil {
+						return "", "", err
+					}
+
+					return ref, "1234567890abcdef1234567890abcdef12345678", nil
+				},
+			})
+			if err != nil {
+				b.Fatalf("Sync --fetch: %v", err)
+			}
+		}
+	})
 }
 
 func TestSync_AllProjectsReleasesLockDuringReconciliationAndBatchesRegistry(t *testing.T) {

@@ -26,6 +26,10 @@ const (
 	// DefaultGitTimeout is used when ARS_GIT_TIMEOUT is unset or empty.
 	DefaultGitTimeout = 60 * time.Second
 
+	// DefaultFetchConcurrency bounds concurrent remote Git subprocesses across
+	// multi-repository update and sync operations.
+	DefaultFetchConcurrency = 4
+
 	gitDirPrefix    = "gitdir:"
 	gitInfoDir      = "info"
 	gitExcludeFile  = "exclude"
@@ -132,6 +136,141 @@ func parseDefaultBranchOutput(stdout string) (string, bool) {
 	}
 
 	return "", false
+}
+
+// ProbeRemoteRef queries repoURL with "git ls-remote" to resolve ref (or the
+// remote default branch when ref is empty) to its ref name and full commit SHA
+// without cloning. It returns ("", "", false) when arguments are invalid, the
+// remote probe fails, or a definitive commit SHA cannot be determined (such as
+// for full commit SHAs, annotated tags, or ambiguous branch/tag names) so
+// callers can fall back to Fetch.
+func ProbeRemoteRef(ctx context.Context, repoURL, ref string) (string, string, bool) {
+	if err := validateGitRemoteArg(repoURL); err != nil {
+		return "", "", false
+	}
+
+	if err := validateRef(ref); err != nil {
+		return "", "", false
+	}
+
+	if ref == "" {
+		stdout, _, err := runGit(
+			ctx,
+			"",
+			"ls-remote",
+			"--symref",
+			"--",
+			repoURL,
+			"HEAD",
+		)
+		if err != nil {
+			return "", "", false
+		}
+
+		return parseRemoteHeadOutput(stdout)
+	}
+
+	if isFullCommitSHA(ref) {
+		return "", "", false
+	}
+
+	headRef := "refs/heads/" + ref
+	tagRef := "refs/tags/" + ref
+	peeledTagRef := tagRef + "^{}"
+
+	stdout, _, err := runGit(
+		ctx,
+		"",
+		"ls-remote",
+		"--",
+		repoURL,
+		headRef,
+		tagRef,
+		peeledTagRef,
+	)
+	if err != nil {
+		return "", "", false
+	}
+
+	return parseRemoteRefOutput(stdout, ref, headRef, tagRef, peeledTagRef)
+}
+
+// parseRemoteHeadOutput extracts both the default branch name and HEAD commit
+// SHA from "git ls-remote --symref -- <repoURL> HEAD" output.
+func parseRemoteHeadOutput(stdout string) (string, string, bool) {
+	var (
+		branch string
+		commit string
+	)
+
+	for line := range strings.SplitSeq(stdout, "\n") {
+		line = strings.TrimRight(line, "\r")
+
+		left, target, ok := strings.Cut(line, "\t")
+		if !ok || target != "HEAD" {
+			continue
+		}
+
+		if b, isSymref := strings.CutPrefix(left, "ref: refs/heads/"); isSymref && b != "" {
+			branch = b
+
+			continue
+		}
+
+		if isFullCommitSHA(left) {
+			commit = left
+		}
+	}
+
+	if branch == "" || commit == "" {
+		return "", "", false
+	}
+
+	return branch, commit, true
+}
+
+// parseRemoteRefOutput extracts a definitive commit SHA for ref from
+// "git ls-remote" output querying refs/heads/<ref>, refs/tags/<ref>, and
+// refs/tags/<ref>^{}. Annotated tags (which emit a ^{} peeled line) and
+// ambiguous branch+tag matches return ("", "", false) to force a full fetch.
+func parseRemoteRefOutput(stdout, ref, headRef, tagRef, peeledTagRef string) (string, string, bool) {
+	var (
+		headCommit string
+		tagCommit  string
+		hasPeeled  bool
+	)
+
+	for line := range strings.SplitSeq(stdout, "\n") {
+		line = strings.TrimRight(line, "\r")
+
+		oid, name, ok := strings.Cut(line, "\t")
+		if !ok || !isFullCommitSHA(oid) {
+			continue
+		}
+
+		switch name {
+		case headRef:
+			headCommit = oid
+		case tagRef:
+			tagCommit = oid
+		case peeledTagRef:
+			hasPeeled = true
+		}
+	}
+
+	if hasPeeled || (headCommit != "" && tagCommit != "") {
+		return "", "", false
+	}
+
+	if headCommit != "" {
+		return ref, headCommit, true
+	}
+
+	if tagCommit != "" {
+		return ref, tagCommit, true
+	}
+
+	return "", "", false
 }
 
 // Fetch retrieves repoURL at ref (or the remote default branch when ref is

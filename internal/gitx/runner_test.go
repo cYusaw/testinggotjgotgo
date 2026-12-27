@@ -1410,6 +1410,130 @@ func TestWithEnvLookup_NilContextAndNilGetenv(t *testing.T) {
 	}
 }
 
+func TestProbeRemoteRef(t *testing.T) {
+	t.Parallel()
+
+	bareDir, commits := createTestBareRepo(t, testMainBranch)
+
+	// Add an annotated tag and an ambiguous branch+tag pair in a temporary clone.
+	workDir := filepath.Join(t.TempDir(), "annot-work")
+	runTestGit(t, "", "clone", bareDir, workDir)
+	runTestGit(t, workDir, "config", "user.email", "test@example.com")
+	runTestGit(t, workDir, "config", "user.name", "Test User")
+	runTestGit(t, workDir, "tag", "-a", "v2.0.0-annot", "-m", "annotated release")
+	runTestGit(t, workDir, "checkout", "-b", "ambig")
+	runTestGit(t, workDir, "tag", "ambig")
+	runTestGit(t, workDir, "push", "origin", "v2.0.0-annot", "refs/heads/ambig", "refs/tags/ambig")
+
+	tests := []struct {
+		name       string
+		repoURL    string
+		ref        string
+		wantRef    string
+		wantCommit string
+		wantOK     bool
+	}{
+		{
+			name:       "default branch via HEAD symref",
+			repoURL:    bareDir,
+			ref:        "",
+			wantRef:    testMainBranch,
+			wantCommit: commits.mainTip,
+			wantOK:     true,
+		},
+		{
+			name:       "named branch",
+			repoURL:    bareDir,
+			ref:        "feature",
+			wantRef:    "feature",
+			wantCommit: commits.featureTip,
+			wantOK:     true,
+		},
+		{
+			name:       "lightweight tag",
+			repoURL:    bareDir,
+			ref:        testTagV100,
+			wantRef:    testTagV100,
+			wantCommit: commits.firstCommit,
+			wantOK:     true,
+		},
+		{
+			name:    "annotated tag falls back",
+			repoURL: bareDir,
+			ref:     "v2.0.0-annot",
+			wantOK:  false,
+		},
+		{
+			name:    "full commit SHA falls back",
+			repoURL: bareDir,
+			ref:     commits.mainTip,
+			wantOK:  false,
+		},
+		{
+			name:    "ambiguous branch and tag falls back",
+			repoURL: bareDir,
+			ref:     "ambig",
+			wantOK:  false,
+		},
+		{
+			name:    "missing ref falls back",
+			repoURL: bareDir,
+			ref:     "does-not-exist",
+			wantOK:  false,
+		},
+		{
+			name:    "missing repo falls back",
+			repoURL: filepath.Join(t.TempDir(), "missing.git"),
+			ref:     testMainBranch,
+			wantOK:  false,
+		},
+		{
+			name:    "invalid repo argument rejected",
+			repoURL: "--upload-pack=evil",
+			ref:     testMainBranch,
+			wantOK:  false,
+		},
+		{
+			name:    "invalid ref rejected",
+			repoURL: bareDir,
+			ref:     "--evil",
+			wantOK:  false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			gotRef, gotCommit, gotOK := gitx.ProbeRemoteRef(testCtx(t), tt.repoURL, tt.ref)
+			if gotOK != tt.wantOK || gotRef != tt.wantRef || gotCommit != tt.wantCommit {
+				t.Fatalf(
+					"ProbeRemoteRef(%q, %q) = (%q, %q, %v), want (%q, %q, %v)",
+					tt.repoURL,
+					tt.ref,
+					gotRef,
+					gotCommit,
+					gotOK,
+					tt.wantRef,
+					tt.wantCommit,
+					tt.wantOK,
+				)
+			}
+		})
+	}
+
+	t.Run("canceled context returns false", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(testCtx(t))
+		cancel()
+
+		if ref, sha, ok := gitx.ProbeRemoteRef(ctx, bareDir, testMainBranch); ok || ref != "" || sha != "" {
+			t.Fatalf("ProbeRemoteRef(canceled) = (%q, %q, %v), want (\"\", \"\", false)", ref, sha, ok)
+		}
+	})
+}
+
 func TestExcludeInfo_RejectsSymlinkEscapes(t *testing.T) {
 	t.Parallel()
 

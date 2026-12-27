@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -390,8 +389,12 @@ func executeRemovals(
 		return err
 	}
 
+	unlocked := false
+
 	defer func() {
-		_ = lock.Unlock()
+		if !unlocked {
+			_ = lock.Unlock()
+		}
 	}()
 
 	lf, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
@@ -403,40 +406,58 @@ func executeRemovals(
 		return err
 	}
 
-	return CommitRemoveLocked(opts.HomeDir, lf, toRemove, opts.Now, res)
+	deferred, err := CommitRemoveLocked(opts.HomeDir, lf, toRemove, opts.Now, res)
+	unlockErr := lock.Unlock()
+	unlocked = true
+
+	res.Warnings = append(res.Warnings, CleanupDeferred(deferred)...)
+
+	if err != nil {
+		return errors.Join(err, unlockErr)
+	}
+
+	if unlockErr != nil {
+		return fmt.Errorf("unlock library: %w", unlockErr)
+	}
+
+	return nil
 }
 
 // CommitRemoveLocked verifies every planned snapshot under the caller-held
 // library lock and removes each skill without rolling back earlier succeeded
-// removals if a later skill fails.
+// removals if a later skill fails. Callers must run CleanupDeferred on the
+// returned slice after releasing ~/.ars/.lock.
 func CommitRemoveLocked(
 	homeDir string,
 	lf *schema.LockFile,
 	toRemove []PlannedRemoveItem,
 	nowFn func() time.Time,
 	res *RemoveResult,
-) error {
+) ([]DeferredCleanup, error) {
 	for _, p := range toRemove {
 		if err := VerifyStoreSnapshot(homeDir, lf, p.PreSnap); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	now := resolveNow(nowFn)
+	deferred := make([]DeferredCleanup, 0, len(toRemove))
+
 	for _, p := range toRemove {
-		item, actions, warnings, rmErr := removeOneLocked(homeDir, p, now, lf)
+		item, actions, warnings, dc, rmErr := removeOneLocked(homeDir, p, now, lf)
 		if rmErr != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", p.Skill, rmErr))
 
 			continue
 		}
 
+		deferred = append(deferred, dc)
 		res.Removed = append(res.Removed, item)
 		res.Actions = append(res.Actions, actions...)
 		res.Warnings = append(res.Warnings, warnings...)
 	}
 
-	return nil
+	return deferred, nil
 }
 
 // removeOneLocked removes a single skill from store and lock.json while
@@ -447,7 +468,7 @@ func removeOneLocked(
 	p PlannedRemoveItem,
 	now time.Time,
 	lf *schema.LockFile,
-) (RemovedSkillItem, []Action, []string, error) {
+) (RemovedSkillItem, []Action, []string, DeferredCleanup, error) {
 	storePath := SkillStorePath(homeDir, p.Skill)
 
 	req := SwapRequest{
@@ -463,7 +484,7 @@ func removeOneLocked(
 
 	vacated, err := vacateExistingStore(req, storePath, now)
 	if err != nil {
-		return RemovedSkillItem{}, nil, nil, err
+		return RemovedSkillItem{}, nil, nil, DeferredCleanup{}, err
 	}
 
 	prevEntry, hadPrev := lf.Skills[p.Skill]
@@ -474,19 +495,30 @@ func removeOneLocked(
 			lf.Skills[p.Skill] = prevEntry
 			rbErr := rollbackVacated(storePath, vacated)
 
-			return RemovedSkillItem{}, nil, nil, errors.Join(fmt.Errorf("commit lock.json: %w", saveErr), rbErr)
+			return RemovedSkillItem{}, nil, nil, DeferredCleanup{}, errors.Join(fmt.Errorf("commit lock.json: %w", saveErr), rbErr)
 		}
 	}
 
+	var (
+		deferred DeferredCleanup
+		warnings []string
+	)
+
 	if vacated.tempAside && vacated.movedTo != "" {
-		_ = os.RemoveAll(vacated.movedTo)
+		deferred.tempAsidePath = vacated.movedTo
 	}
 
-	var warnings []string
-
 	if vacated.backupDir != "" {
-		if _, _, pruneErr := pruneSkillBackupsLocked(homeDir, p.Skill, DefaultBackupRetention, vacated.backupDir); pruneErr != nil {
+		victims, pruneErr := planSkillBackupPrune(homeDir, p.Skill, DefaultBackupRetention, vacated.backupDir)
+		if pruneErr != nil {
 			warnings = append(warnings, fmt.Sprintf("auto-prune backups for %q failed: %v", p.Skill, pruneErr))
+		} else if len(victims) > 0 {
+			deferred.pruneSkill = p.Skill
+			deferred.prunePaths = make([]string, 0, len(victims))
+
+			for _, v := range victims {
+				deferred.prunePaths = append(deferred.prunePaths, v.DirPath)
+			}
 		}
 	}
 
@@ -501,7 +533,7 @@ func removeOneLocked(
 		AffectedProfiles: slices.Clone(p.AffectedProfiles),
 	}
 
-	return item, buildRemoveItemActions(homeDir, p, vacated.backupTS, false), warnings, nil
+	return item, buildRemoveItemActions(homeDir, p, vacated.backupTS, false), warnings, deferred, nil
 }
 
 // buildRemoveItemActions builds planned or applied Action entries for one

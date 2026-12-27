@@ -7,6 +7,7 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -132,8 +133,12 @@ func executeCoordinatedRemovals(
 		return err
 	}
 
+	unlocked := false
+
 	defer func() {
-		_ = lock.Unlock()
+		if !unlocked {
+			_ = lock.Unlock()
+		}
 	}()
 
 	lf, err := schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
@@ -145,7 +150,21 @@ func executeCoordinatedRemovals(
 		return err
 	}
 
-	return library.CommitRemoveLocked(opts.HomeDir, lf, toRemove, opts.Now, res)
+	deferred, err := library.CommitRemoveLocked(opts.HomeDir, lf, toRemove, opts.Now, res)
+	unlockErr := lock.Unlock()
+	unlocked = true
+
+	res.Warnings = append(res.Warnings, library.CleanupDeferred(deferred)...)
+
+	if err != nil {
+		return errors.Join(err, unlockErr)
+	}
+
+	if unlockErr != nil {
+		return fmt.Errorf("unlock library: %w", unlockErr)
+	}
+
+	return nil
 }
 
 // recheckRemoveReferencesLocked reloads config.json under the held library

@@ -51,7 +51,9 @@ type HygieneResult struct {
 // for a single Git hygiene evaluation.
 type hygienePlan struct {
 	relRoot          string
+	excludeBaseDir   string
 	excludePath      string
+	gitignoreBaseDir string
 	gitignorePath    string
 	inGit            bool
 	isLinkedWorktree bool
@@ -95,6 +97,7 @@ func RefreshGitHygiene(
 
 	if plan.inGit && plan.excludePath != "" {
 		action, err := applyIgnoreBlock(
+			plan.excludeBaseDir,
 			plan.excludePath,
 			plan.relRoot,
 			plan.excludeEntries,
@@ -111,6 +114,7 @@ func RefreshGitHygiene(
 	}
 
 	action, err := applyIgnoreBlock(
+		plan.gitignoreBaseDir,
 		plan.gitignorePath,
 		plan.relRoot,
 		plan.gitignoreEntries,
@@ -156,6 +160,7 @@ func IsGitHygieneStale(
 
 	if plan.inGit && plan.excludePath != "" {
 		stale, reason, err := checkIgnoreFileStale(
+			plan.excludeBaseDir,
 			plan.excludePath,
 			plan.relRoot,
 			plan.excludeEntries,
@@ -167,6 +172,7 @@ func IsGitHygieneStale(
 	}
 
 	return checkIgnoreFileStale(
+		plan.gitignoreBaseDir,
 		plan.gitignorePath,
 		plan.relRoot,
 		plan.gitignoreEntries,
@@ -188,16 +194,22 @@ func buildHygienePlan(
 	}
 
 	relRoot := "."
+	repoRoot := ""
 
 	if inGit {
-		if repoRoot, ok := gitx.RepoRoot(ctx, projectRoot); ok {
+		if root, ok := gitx.RepoRoot(ctx, projectRoot); ok {
+			repoRoot = root
 			relRoot = computeRelRoot(projectRoot, repoRoot)
 		}
 	}
 
+	excludeBaseDir := resolveExcludeBaseDir(repoRoot, excludePath)
+
 	plan := hygienePlan{
 		relRoot:          relRoot,
+		excludeBaseDir:   excludeBaseDir,
 		excludePath:      excludePath,
+		gitignoreBaseDir: filepath.Clean(projectRoot),
 		gitignorePath:    filepath.Join(projectRoot, gitignoreFilename),
 		inGit:            inGit,
 		isLinkedWorktree: isLinkedWorktree,
@@ -219,6 +231,35 @@ func buildHygienePlan(
 	}
 
 	return plan, nil
+}
+
+// resolveExcludeBaseDir returns the trusted directory anchor for validating
+// every component leading to excludePath (<commonDir>/info/exclude). For normal
+// repositories it anchors at repoRoot so .git, info, and exclude are all
+// checked; for linked worktrees whose commonDir lies outside the worktree, it
+// anchors at commonDir (gitx.ExcludeInfo already validated .git, gitDir, and
+// commonDir).
+func resolveExcludeBaseDir(repoRoot, excludePath string) string {
+	if excludePath == "" {
+		return ""
+	}
+
+	commonDir := filepath.Dir(filepath.Dir(filepath.Clean(excludePath)))
+	if repoRoot == "" {
+		return commonDir
+	}
+
+	canonRepo, err := CanonicalRoot(repoRoot)
+	if err != nil {
+		canonRepo = filepath.Clean(repoRoot)
+	}
+
+	rel, relErr := filepath.Rel(canonRepo, commonDir)
+	if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return canonRepo
+	}
+
+	return commonDir
 }
 
 // computeRelRoot returns the POSIX path of projectRoot relative to repoRoot, or
@@ -278,12 +319,12 @@ func buildIgnoreEntries(targets, activeSkills []string, relPrefix string) []stri
 // applyIgnoreBlock upserts or removes the ars managed block in path and
 // returns an action describing the change when the file content differs.
 func applyIgnoreBlock(
-	path, relRoot string,
+	baseDir, path, relRoot string,
 	entries []string,
 	active bool,
 	dryRun bool,
 ) (*SymlinkAction, error) {
-	existing, exists, err := readIgnoreFileNoFollow(path)
+	existing, exists, err := readIgnoreFileNoFollow(baseDir, path)
 	if err != nil {
 		return nil, err
 	}
@@ -314,8 +355,12 @@ func applyIgnoreBlock(
 	}
 
 	if !dryRun {
-		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		if err := mkdirAllNoFollow(baseDir, filepath.Dir(path), 0o750); err != nil {
 			return nil, fmt.Errorf("create parent directory for %s: %w", path, err)
+		}
+
+		if err := validateIgnorePathNoFollow(baseDir, path); err != nil {
+			return nil, err
 		}
 
 		if err := fsx.WriteFileAtomic(
@@ -346,8 +391,8 @@ func applyIgnoreBlock(
 
 // checkIgnoreFileStale checks whether path differs from its desired managed
 // block state without mutating disk.
-func checkIgnoreFileStale(path, relRoot string, entries []string, active bool) (bool, string, error) {
-	existing, exists, err := readIgnoreFileNoFollow(path)
+func checkIgnoreFileStale(baseDir, path, relRoot string, entries []string, active bool) (bool, string, error) {
+	existing, exists, err := readIgnoreFileNoFollow(baseDir, path)
 	if err != nil {
 		return false, "", err
 	}
@@ -385,10 +430,15 @@ func checkIgnoreFileStale(path, relRoot string, entries []string, active bool) (
 	return false, "", nil
 }
 
-// readIgnoreFileNoFollow reads path only if it is a regular file (never
-// following symlinks, so a committed symlinked .gitignore cannot exfiltrate
-// external files into the repository). A missing file returns ("", false, nil).
-func readIgnoreFileNoFollow(path string) (string, bool, error) {
+// readIgnoreFileNoFollow validates every component from baseDir to path with
+// os.Lstat and reads path only if it is a regular file (never following
+// symlinked parent directories or files). A missing directory or file returns
+// ("", false, nil).
+func readIgnoreFileNoFollow(baseDir, path string) (string, bool, error) {
+	if err := validateIgnorePathNoFollow(baseDir, path); err != nil {
+		return "", false, err
+	}
+
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -406,12 +456,125 @@ func readIgnoreFileNoFollow(path string) (string, bool, error) {
 		return "", false, fmt.Errorf("%w: ignore file %s", fsx.ErrNotRegularFile, path)
 	}
 
-	data, err := os.ReadFile(path) //nolint:gosec // path verified regular non-symlink .gitignore or git info/exclude
+	data, err := os.ReadFile(path) //nolint:gosec // path and parent components verified non-symlink .gitignore or git info/exclude
 	if err != nil {
 		return "", false, fmt.Errorf("read %s: %w", path, err)
 	}
 
 	return string(data), true, nil
+}
+
+// validateIgnorePathNoFollow walks every path component from baseDir to path
+// via os.Lstat, rejecting any symlinked component with fsx.ErrPathEscape, any
+// non-directory parent component, and any non-regular existing leaf file.
+// Missing trailing components (such as an absent info/ directory or ignore
+// file) are permitted.
+func validateIgnorePathNoFollow(baseDir, path string) error {
+	cleanBase := filepath.Clean(baseDir)
+	cleanPath := filepath.Clean(path)
+
+	rel, err := filepath.Rel(cleanBase, cleanPath)
+	if err != nil || rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%w: ignore path %s escapes %s", fsx.ErrPathEscape, cleanPath, cleanBase)
+	}
+
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	cur := cleanBase
+
+	for i, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+
+		cur = filepath.Join(cur, seg)
+
+		info, lstatErr := os.Lstat(cur)
+		if lstatErr != nil {
+			if errors.Is(lstatErr, fs.ErrNotExist) {
+				return nil
+			}
+
+			return fmt.Errorf("lstat %s: %w", cur, lstatErr)
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing to follow symlinked ignore path component %s", fsx.ErrPathEscape, cur)
+		}
+
+		isLeaf := i == len(parts)-1
+		if !isLeaf && !info.IsDir() {
+			return fmt.Errorf("ignore path component %s is not a directory", cur)
+		}
+
+		if isLeaf && !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: ignore file %s", fsx.ErrNotRegularFile, cur)
+		}
+	}
+
+	return nil
+}
+
+// mkdirAllNoFollow creates targetDir beneath baseDir one component at a time,
+// verifying via os.Lstat that no existing or newly created component is a
+// symbolic link.
+func mkdirAllNoFollow(baseDir, targetDir string, perm fs.FileMode) error {
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(targetDir)
+
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%w: directory %s escapes %s", fsx.ErrPathEscape, cleanTarget, cleanBase)
+	}
+
+	if rel == "." || rel == "" {
+		return nil
+	}
+
+	cur := cleanBase
+
+	for seg := range strings.SplitSeq(filepath.ToSlash(rel), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+
+		cur = filepath.Join(cur, seg)
+
+		info, lstatErr := os.Lstat(cur)
+		if lstatErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: refusing to traverse symlinked directory %s", fsx.ErrPathEscape, cur)
+			}
+
+			if !info.IsDir() {
+				return fmt.Errorf("path component %s is not a directory", cur)
+			}
+
+			continue
+		}
+
+		if !errors.Is(lstatErr, fs.ErrNotExist) {
+			return fmt.Errorf("lstat %s: %w", cur, lstatErr)
+		}
+
+		if mkErr := os.Mkdir(cur, perm); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+			return fmt.Errorf("mkdir %s: %w", cur, mkErr)
+		}
+
+		info, lstatErr = os.Lstat(cur)
+		if lstatErr != nil {
+			return fmt.Errorf("lstat %s: %w", cur, lstatErr)
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing to traverse symlinked directory %s", fsx.ErrPathEscape, cur)
+		}
+
+		if !info.IsDir() {
+			return fmt.Errorf("path component %s is not a directory", cur)
+		}
+	}
+
+	return nil
 }
 
 // blockStartMarker returns the exact opening delimiter for relRoot.

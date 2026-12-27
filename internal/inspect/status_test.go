@@ -356,6 +356,104 @@ func TestStatusNextAction_CorruptIgnoreBlock(t *testing.T) {
 	}
 }
 
+func TestStatusEdgeCasesSymlinkedAncestorsMissingTargetAndDanglingLinked(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	realHome := filepath.Join(root, "real-home")
+	aliasHome := filepath.Join(root, "alias-home")
+	projRoot := filepath.Join(root, "project")
+
+	if err := os.MkdirAll(realHome, 0o750); err != nil {
+		t.Fatalf("mkdir realHome: %v", err)
+	}
+
+	if err := os.MkdirAll(projRoot, 0o750); err != nil {
+		t.Fatalf("mkdir projRoot: %v", err)
+	}
+
+	if err := os.Symlink(realHome, aliasHome); err != nil {
+		t.Fatalf("symlink aliasHome: %v", err)
+	}
+
+	writeTestSkill(t, realHome, testSkillAlpha, "Alpha skill", "Body")
+
+	// Create a dangling linked skill whose store symlink still exists.
+	storeDir := filepath.Join(realHome, project.StoreDirName)
+	brokenLinkStore := filepath.Join(storeDir, "broken-linked")
+	if err := os.Symlink(filepath.Join(root, "deleted-external"), brokenLinkStore); err != nil {
+		t.Fatalf("symlink broken-linked in store: %v", err)
+	}
+
+	saveTestLock(t, realHome, schema.NewLockFile())
+	saveTestConfig(t, realHome, schema.NewConfig())
+
+	ignoreNone := schema.IgnoreModeNone
+	m := schema.NewManifest()
+	m.IgnoreMode = &ignoreNone
+	m.Targets = []string{".agents/skills", ".claude/skills"}
+	m.Enabled = []string{testSkillAlpha, "broken-linked", "gone-store", "missing-conflict"}
+	saveTestManifest(t, aliasHome, projRoot, m)
+
+	// Populate only .agents/skills, leaving .claude/skills missing.
+	if _, err := project.LinkSkillsToTargets(projRoot, aliasHome, []string{".agents/skills"}, []string{testSkillAlpha, "broken-linked"}, false); err != nil {
+		t.Fatalf("LinkSkillsToTargets: %v", err)
+	}
+
+	canonStore, err := schema.CanonicalStoreDir(aliasHome)
+	if err != nil {
+		t.Fatalf("CanonicalStoreDir: %v", err)
+	}
+
+	// Active dangling symlink whose store entry is missing (must be marked stale).
+	if err := os.Symlink(filepath.Join(canonStore, "gone-store"), filepath.Join(projRoot, ".agents", "skills", "gone-store")); err != nil {
+		t.Fatalf("symlink gone-store: %v", err)
+	}
+
+	// Unmanaged conflict on a skill missing from the store.
+	if err := os.MkdirAll(filepath.Join(projRoot, ".agents", "skills", "missing-conflict"), 0o750); err != nil {
+		t.Fatalf("mkdir missing-conflict: %v", err)
+	}
+
+	res, err := inspect.Status(testCtx(t), inspect.StatusOptions{HomeDir: aliasHome, ProjectRoot: projRoot})
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+
+	if len(res.Targets) != 2 {
+		t.Fatalf("Targets len = %d, want 2: %+v", len(res.Targets), res.Targets)
+	}
+
+	if res.Targets[0] != (inspect.StatusTarget{Path: ".agents/skills", Managed: 3, Unmanaged: 1}) {
+		t.Fatalf("Targets[0] = %+v, want managed=3 unmanaged=1", res.Targets[0])
+	}
+
+	if res.Targets[1] != (inspect.StatusTarget{Path: ".claude/skills", Managed: 0, Unmanaged: 0}) {
+		t.Fatalf("Targets[1] = %+v, want managed=0 unmanaged=0", res.Targets[1])
+	}
+
+	// broken-linked is NOT stale because its store symlink still exists; gone-store IS stale.
+	if !slices.Equal(res.Drift.StaleSymlinks, []string{".agents/skills/gone-store"}) {
+		t.Fatalf("StaleSymlinks = %v, want [.agents/skills/gone-store]", res.Drift.StaleSymlinks)
+	}
+
+	if !slices.Equal(res.Drift.Conflicts, []string{".agents/skills/missing-conflict"}) {
+		t.Fatalf("Conflicts = %v, want [.agents/skills/missing-conflict]", res.Drift.Conflicts)
+	}
+
+	if !slices.Equal(res.Drift.MissingSymlinks, []string{".claude/skills/alpha", ".claude/skills/broken-linked"}) {
+		t.Fatalf("MissingSymlinks = %v, want [.claude/skills/alpha .claude/skills/broken-linked]", res.Drift.MissingSymlinks)
+	}
+
+	if !slices.Equal(res.Drift.MissingStore, []string{"gone-store", "missing-conflict"}) {
+		t.Fatalf("MissingStore = %v, want [gone-store missing-conflict]", res.Drift.MissingStore)
+	}
+
+	if res.NextAction != "ars import .agents/skills/missing-conflict --move --on-conflict replace" {
+		t.Fatalf("NextAction = %q, want tier-1 conflict action", res.NextAction)
+	}
+}
+
 func testCtx(t *testing.T) context.Context {
 	t.Helper()
 

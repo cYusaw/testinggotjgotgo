@@ -257,17 +257,37 @@ type PreparedImport struct {
 	plan     []importPlanItem
 	res      ImportResult
 	stageDir *StageDir
+	deferred []DeferredCleanup
 	done     bool
 }
 
-// Cleanup removes any temporary staging directory created by PrepareImport.
+// Cleanup removes any temporary staging directory created by PrepareImport and
+// executes any unrun deferred swap cleanups.
 func (p *PreparedImport) Cleanup() {
-	if p == nil || p.stageDir == nil {
+	if p == nil {
 		return
 	}
 
-	_ = p.stageDir.Cleanup()
-	p.stageDir = nil
+	if p.stageDir != nil {
+		_ = p.stageDir.Cleanup()
+		p.stageDir = nil
+	}
+
+	_ = p.RunDeferredCleanups()
+}
+
+// RunDeferredCleanups executes any deferred swap cleanups collected during
+// CommitImportLocked and clears the pending list. Callers should invoke this
+// after releasing ~/.ars/.lock.
+func (p *PreparedImport) RunDeferredCleanups() []string {
+	if p == nil || len(p.deferred) == 0 {
+		return nil
+	}
+
+	cleanups := p.deferred
+	p.deferred = nil
+
+	return CleanupDeferred(cleanups)
 }
 
 // Done reports whether the import already completed during preparation (for
@@ -413,9 +433,13 @@ func cleanupStageDir(stageDir *StageDir) {
 }
 
 // CommitImportLocked verifies pre-lock snapshots and swaps staged skills into
-// the store. The caller must hold ~/.ars/.lock.
+// the store. The caller must hold ~/.ars/.lock and call prep.RunDeferredCleanups
+// after releasing the lock.
 func CommitImportLocked(prep *PreparedImport, now time.Time) (ImportResult, []string, error) {
-	return commitImportUnderLock(prep.opts, prep.plan, prep.res, now)
+	res, importedNames, deferred, err := commitImportUnderLock(prep.opts, prep.plan, prep.res, now)
+	prep.deferred = append(prep.deferred, deferred...)
+
+	return res, importedNames, err
 }
 
 // Import discovers and imports local skills from opts.Path into the ars store.
@@ -459,6 +483,8 @@ func Import(ctx context.Context, opts ImportOptions) (ImportResult, error) {
 	}
 
 	unlocked = true
+
+	res.Warnings = append(res.Warnings, prep.RunDeferredCleanups()...)
 
 	return res, nil
 }
@@ -1438,10 +1464,10 @@ func commitImportUnderLock(
 	plan []importPlanItem,
 	res ImportResult,
 	now time.Time,
-) (ImportResult, []string, error) {
+) (ImportResult, []string, []DeferredCleanup, error) {
 	lf, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
 	if err != nil {
-		return ImportResult{}, nil, fmt.Errorf("reload lockfile: %w", err)
+		return ImportResult{}, nil, nil, fmt.Errorf("reload lockfile: %w", err)
 	}
 
 	for _, item := range plan {
@@ -1450,12 +1476,13 @@ func commitImportUnderLock(
 		}
 
 		if err := VerifyStoreSnapshot(opts.HomeDir, lf, item.snapshot); err != nil {
-			return ImportResult{}, nil, err
+			return ImportResult{}, nil, nil, err
 		}
 	}
 
 	nowStr := now.UTC().Format(time.RFC3339)
 	importedNames := make([]string, 0, len(plan))
+	deferred := make([]DeferredCleanup, 0, len(plan))
 
 	for _, item := range plan {
 		if item.status == ImportStatusSkipped {
@@ -1490,18 +1517,19 @@ func commitImportUnderLock(
 			continue
 		}
 
-		skillRes, swapWarnings, err := swapImportedSkill(opts.HomeDir, item, lf, now, nowStr)
+		skillRes, swapWarnings, dc, err := swapImportedSkill(opts.HomeDir, item, lf, now, nowStr)
 		if err != nil {
-			return ImportResult{}, nil, err
+			return ImportResult{}, nil, deferred, err
 		}
 
+		deferred = append(deferred, dc)
 		importedNames = append(importedNames, item.finalName)
 		res.Skills = append(res.Skills, skillRes)
 		res.Warnings = append(res.Warnings, swapWarnings...)
 		res.Actions = append(res.Actions, buildImportAction(item))
 	}
 
-	return res, importedNames, nil
+	return res, importedNames, deferred, nil
 }
 
 // swapImportedSkill executes SwapStoreEntry for one imported or replaced skill.
@@ -1511,7 +1539,7 @@ func swapImportedSkill(
 	lf *schema.LockFile,
 	now time.Time,
 	nowStr string,
-) (ImportSkillResult, []string, error) {
+) (ImportSkillResult, []string, DeferredCleanup, error) {
 	newEntry := schema.LockEntry{
 		Kind:         schema.KindLocal,
 		SourcePath:   item.sourcePath,
@@ -1542,7 +1570,7 @@ func swapImportedSkill(
 		Now:           now,
 	}, lf)
 	if err != nil {
-		return ImportSkillResult{}, nil, err
+		return ImportSkillResult{}, nil, DeferredCleanup{}, err
 	}
 
 	return ImportSkillResult{
@@ -1555,5 +1583,5 @@ func swapImportedSkill(
 		BackupTimestamp: swapRes.BackupTimestamp,
 		ContentHash:     item.contentHash,
 		SourcePath:      item.sourcePath,
-	}, swapRes.Warnings, nil
+	}, swapRes.Warnings, swapRes.Deferred, nil
 }

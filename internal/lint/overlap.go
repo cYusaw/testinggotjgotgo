@@ -6,9 +6,12 @@ package lint
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"unicode"
 )
+
+const overlapEpsilon = 1e-12
 
 // overlapDoc holds a skill's description and frontmatter line for pairwise
 // TF-IDF overlap analysis.
@@ -16,6 +19,27 @@ type overlapDoc struct {
 	skill           string
 	description     string
 	descriptionLine int
+}
+
+// docTerm stores an integer term ID and its weight (raw count during
+// tokenization, then L2-normalized TF-IDF weight after indexing).
+type docTerm struct {
+	termID int
+	weight float64
+}
+
+// posting represents a single document occurrence in an inverted posting list.
+type posting struct {
+	docIndex int
+	weight   float64
+}
+
+// overlapIndex stores pre-normalized shared-term representations and sorted
+// posting lists for sparse cosine similarity accumulation.
+type overlapIndex struct {
+	docTerms [][]docTerm
+	postings [][]posting
+	nonZero  []bool
 }
 
 // findOverlappingTriggers computes pairwise TF-IDF cosine similarity using
@@ -27,108 +51,226 @@ func findOverlappingTriggers(docs []overlapDoc, threshold float64) []Finding {
 		return nil
 	}
 
-	termFreqs := make([]map[string]float64, n)
-	docFreq := make(map[string]int)
-
-	for i, doc := range docs {
-		tf := tokenizeTermFreq(doc.description)
-		termFreqs[i] = tf
-
-		for term := range tf {
-			docFreq[term]++
-		}
-	}
-
-	idf := make(map[string]float64, len(docFreq))
-	for term, df := range docFreq {
-		idf[term] = math.Log(float64(n+1)/float64(df+1)) + 1.0
-	}
-
-	vecs := make([]map[string]float64, n)
-	norms := make([]float64, n)
-
-	for i, tf := range termFreqs {
-		vec := make(map[string]float64, len(tf))
-
-		var sumSq float64
-
-		for term, count := range tf {
-			w := count * idf[term]
-			vec[term] = w
-			sumSq += w * w
-		}
-
-		vecs[i] = vec
-		norms[i] = math.Sqrt(sumSq)
-	}
+	idx := buildOverlapIndex(docs)
+	cursors := make([]int, len(idx.postings))
+	dots := make([]float64, n)
+	touched := make([]int, 0, n)
 
 	var findings []Finding
 
 	for i, docA := range docs {
-		if norms[i] == 0 {
+		if !idx.nonZero[i] {
 			continue
 		}
 
-		for j := i + 1; j < len(docs); j++ {
-			if norms[j] == 0 {
+		touched = accumulateDocDots(i, idx.docTerms[i], idx.postings, cursors, dots, touched)
+		findings = appendDocOverlapFindings(findings, docs, idx.nonZero, i, docA, dots, touched, threshold)
+
+		for _, j := range touched {
+			dots[j] = 0
+		}
+
+		touched = touched[:0]
+	}
+
+	return findings
+}
+
+func tokenizeOverlapDocs(docs []overlapDoc) ([][]docTerm, []int) {
+	docTerms := make([][]docTerm, len(docs))
+	termIDs := make(map[string]int)
+	docFreq := make([]int, 0)
+	termCounts := make(map[int]float64)
+
+	for i, doc := range docs {
+		fields := strings.FieldsFunc(strings.ToLower(doc.description), isNonTokenRune)
+		if len(fields) == 0 {
+			continue
+		}
+
+		clear(termCounts)
+
+		for _, tok := range fields {
+			id, ok := termIDs[tok]
+			if !ok {
+				id = len(docFreq)
+				termIDs[tok] = id
+				docFreq = append(docFreq, 0)
+			}
+
+			termCounts[id]++
+		}
+
+		terms := make([]docTerm, 0, len(termCounts))
+		for id, count := range termCounts {
+			docFreq[id]++
+			terms = append(terms, docTerm{termID: id, weight: count})
+		}
+
+		docTerms[i] = terms
+	}
+
+	return docTerms, docFreq
+}
+
+func isNonTokenRune(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+}
+
+func buildOverlapIndex(docs []overlapDoc) overlapIndex {
+	n := len(docs)
+	docTerms, docFreq := tokenizeOverlapDocs(docs)
+
+	idf := make([]float64, len(docFreq))
+	totalPostings := 0
+
+	for id, df := range docFreq {
+		idf[id] = math.Log(float64(n+1)/float64(df+1)) + 1.0
+		if df >= 2 {
+			totalPostings += df
+		}
+	}
+
+	postings := allocatePostingLists(docFreq, totalPostings)
+	nonZero := make([]bool, n)
+
+	for i, terms := range docTerms {
+		if len(terms) == 0 {
+			continue
+		}
+
+		var sumSq float64
+
+		for k := range terms {
+			w := terms[k].weight * idf[terms[k].termID]
+			terms[k].weight = w
+			sumSq += w * w
+		}
+
+		norm := math.Sqrt(sumSq)
+		if norm == 0 {
+			continue
+		}
+
+		nonZero[i] = true
+		shared := terms[:0]
+
+		for _, dt := range terms {
+			if docFreq[dt.termID] < 2 {
 				continue
 			}
 
-			sim := cosineSimilarity(vecs[i], norms[i], vecs[j], norms[j])
-			if sim+1e-12 >= threshold {
-				findings = append(findings, Finding{
-					Skill:    docA.skill,
-					Rule:     RuleOverlappingTrigger,
-					Severity: SeverityWarning,
-					File:     skillMDFile,
-					Line:     docA.descriptionLine,
-					Message:  fmt.Sprintf("description overlaps with %q (similarity %.2f >= %.2f)", docs[j].skill, sim, threshold),
-					Hint:     fmt.Sprintf("Differentiate the descriptions of %q and %q so agents trigger the right skill.", docA.skill, docs[j].skill),
-				})
+			nw := dt.weight / norm
+			shared = append(shared, docTerm{termID: dt.termID, weight: nw})
+			postings[dt.termID] = append(postings[dt.termID], posting{
+				docIndex: i,
+				weight:   nw,
+			})
+		}
+
+		docTerms[i] = shared
+	}
+
+	return overlapIndex{
+		docTerms: docTerms,
+		postings: postings,
+		nonZero:  nonZero,
+	}
+}
+
+func allocatePostingLists(docFreq []int, totalPostings int) [][]posting {
+	postings := make([][]posting, len(docFreq))
+	if totalPostings == 0 {
+		return postings
+	}
+
+	buf := make([]posting, totalPostings)
+	offset := 0
+
+	for id, df := range docFreq {
+		if df < 2 {
+			continue
+		}
+
+		postings[id] = buf[offset : offset : offset+df]
+		offset += df
+	}
+
+	return postings
+}
+
+func accumulateDocDots(
+	docIdx int,
+	terms []docTerm,
+	postings [][]posting,
+	cursors []int,
+	dots []float64,
+	touched []int,
+) []int {
+	for _, dt := range terms {
+		list := postings[dt.termID]
+		c := cursors[dt.termID]
+
+		for c < len(list) && list[c].docIndex <= docIdx {
+			c++
+		}
+
+		cursors[dt.termID] = c
+
+		for _, p := range list[c:] {
+			if dots[p.docIndex] == 0 {
+				touched = append(touched, p.docIndex)
 			}
+
+			dots[p.docIndex] += dt.weight * p.weight
+		}
+	}
+
+	return touched
+}
+
+func appendDocOverlapFindings(
+	findings []Finding,
+	docs []overlapDoc,
+	nonZero []bool,
+	docIdx int,
+	docA overlapDoc,
+	dots []float64,
+	touched []int,
+	threshold float64,
+) []Finding {
+	if threshold <= overlapEpsilon {
+		for j := docIdx + 1; j < len(docs); j++ {
+			if !nonZero[j] {
+				continue
+			}
+
+			findings = append(findings, newOverlapFinding(docA, docs[j], dots[j], threshold))
+		}
+
+		return findings
+	}
+
+	slices.Sort(touched)
+
+	for _, j := range touched {
+		sim := dots[j]
+		if sim+overlapEpsilon >= threshold {
+			findings = append(findings, newOverlapFinding(docA, docs[j], sim, threshold))
 		}
 	}
 
 	return findings
 }
 
-// tokenizeTermFreq lowercases text, splits on non-alphanumeric punctuation,
-// and returns raw per-token term frequencies.
-func tokenizeTermFreq(text string) map[string]float64 {
-	tf := make(map[string]float64)
-
-	fields := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
-
-	for _, tok := range fields {
-		if tok != "" {
-			tf[tok]++
-		}
+func newOverlapFinding(docA, docB overlapDoc, sim, threshold float64) Finding {
+	return Finding{
+		Skill:    docA.skill,
+		Rule:     RuleOverlappingTrigger,
+		Severity: SeverityWarning,
+		File:     skillMDFile,
+		Line:     docA.descriptionLine,
+		Message:  fmt.Sprintf("description overlaps with %q (similarity %.2f >= %.2f)", docB.skill, sim, threshold),
+		Hint:     fmt.Sprintf("Differentiate the descriptions of %q and %q so agents trigger the right skill.", docA.skill, docB.skill),
 	}
-
-	return tf
-}
-
-// cosineSimilarity computes the dot product of a and b divided by normA*normB.
-func cosineSimilarity(a map[string]float64, normA float64, b map[string]float64, normB float64) float64 {
-	if normA == 0 || normB == 0 {
-		return 0
-	}
-
-	// Iterate over the smaller map for efficiency.
-	small, large := a, b
-	if len(b) < len(a) {
-		small, large = b, a
-	}
-
-	var dot float64
-
-	for term, w := range small {
-		if other, ok := large[term]; ok {
-			dot += w * other
-		}
-	}
-
-	return dot / (normA * normB)
 }

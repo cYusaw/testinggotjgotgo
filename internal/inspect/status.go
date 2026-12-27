@@ -225,16 +225,18 @@ func buildStatusProfiles(
 	return out, hasDrifted
 }
 
-// evaluateProjectDrift inspects target symlinks, missing store skills, git
-// hygiene, and locally edited git skills for a project.
-func evaluateProjectDrift(
+// evaluateProjectSync inspects store presence, active target symlinks, and
+// stale managed symlinks, computing InSync from those four collections only.
+func evaluateProjectSync(
 	ctx context.Context,
 	homeDir, projectRoot string,
 	manifest *schema.Manifest,
 	activeSkills []string,
-	cfg *schema.Config,
-	lockFile *schema.LockFile,
 ) (driftDetails, error) {
+	if err := ctx.Err(); err != nil {
+		return driftDetails{}, err
+	}
+
 	storeDir := storeDirPath(homeDir)
 
 	installable, missingStore, err := partitionActiveStoreSkills(storeDir, activeSkills)
@@ -274,6 +276,46 @@ func evaluateProjectDrift(
 		staleSet[sm.Target+"/"+sm.Skill] = struct{}{}
 	}
 
+	missingSymlinks := sortedKeysOrEmpty(missingSet)
+	staleSymlinks := sortedKeysOrEmpty(staleSet)
+	conflicts := sortedKeysOrEmpty(conflictSet)
+
+	inSync := len(missingSymlinks) == 0 &&
+		len(staleSymlinks) == 0 &&
+		len(conflicts) == 0 &&
+		len(missingStore) == 0
+
+	return driftDetails{
+		drift: StatusDrift{
+			InSync:          inSync,
+			MissingSymlinks: missingSymlinks,
+			StaleSymlinks:   staleSymlinks,
+			Conflicts:       conflicts,
+			MissingStore:    missingStore,
+			LocallyEdited:   []string{},
+		},
+		hasStaleOrDangling: hasStaleOrDangling,
+		hasMispointed:      hasMispointed,
+		fetchableMissing:   fetchableMissing,
+		unfetchableMissing: unfetchableMissing,
+	}, nil
+}
+
+// evaluateProjectDrift inspects target symlinks, missing store skills, git
+// hygiene, and locally edited git skills for a project.
+func evaluateProjectDrift(
+	ctx context.Context,
+	homeDir, projectRoot string,
+	manifest *schema.Manifest,
+	activeSkills []string,
+	cfg *schema.Config,
+	lockFile *schema.LockFile,
+) (driftDetails, error) {
+	details, err := evaluateProjectSync(ctx, homeDir, projectRoot, manifest, activeSkills)
+	if err != nil {
+		return driftDetails{}, err
+	}
+
 	effectiveMode, _ := project.ResolveIgnoreMode(manifest, cfg)
 
 	gitHygieneCorrupt := false
@@ -288,36 +330,16 @@ func evaluateProjectDrift(
 		gitHygieneCorrupt = true
 	}
 
-	locallyEdited, err := collectLocallyEditedActive(ctx, storeDir, activeSkills, lockFile)
+	locallyEdited, err := collectLocallyEditedActive(ctx, storeDirPath(homeDir), activeSkills, lockFile)
 	if err != nil {
 		return driftDetails{}, err
 	}
 
-	missingSymlinks := sortedKeysOrEmpty(missingSet)
-	staleSymlinks := sortedKeysOrEmpty(staleSet)
-	conflicts := sortedKeysOrEmpty(conflictSet)
+	details.drift.GitHygieneStale = gitHygieneStale
+	details.drift.LocallyEdited = locallyEdited
+	details.gitHygieneCorrupt = gitHygieneCorrupt
 
-	inSync := len(missingSymlinks) == 0 &&
-		len(staleSymlinks) == 0 &&
-		len(conflicts) == 0 &&
-		len(missingStore) == 0
-
-	return driftDetails{
-		drift: StatusDrift{
-			InSync:          inSync,
-			GitHygieneStale: gitHygieneStale,
-			MissingSymlinks: missingSymlinks,
-			StaleSymlinks:   staleSymlinks,
-			Conflicts:       conflicts,
-			MissingStore:    missingStore,
-			LocallyEdited:   locallyEdited,
-		},
-		hasStaleOrDangling: hasStaleOrDangling,
-		hasMispointed:      hasMispointed,
-		gitHygieneCorrupt:  gitHygieneCorrupt,
-		fetchableMissing:   fetchableMissing,
-		unfetchableMissing: unfetchableMissing,
-	}, nil
+	return details, nil
 }
 
 // partitionActiveStoreSkills separates active skills into those present in the

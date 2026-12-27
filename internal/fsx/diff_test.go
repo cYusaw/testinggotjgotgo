@@ -4,8 +4,12 @@
 package fsx_test
 
 import (
+	"fmt"
+	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -193,6 +197,447 @@ func TestDiffDirsModeOnlyBinaryAndMultiHunk(t *testing.T) {
 	} {
 		if !strings.Contains(diffText, want) {
 			t.Fatalf("diff missing %q:\n%s", want, diffText)
+		}
+	}
+}
+
+func makeNumberedLines(prefix string, count int) string {
+	var b strings.Builder
+
+	for i := range count {
+		fmt.Fprintf(&b, "%s-%04d\n", prefix, i)
+	}
+
+	return b.String()
+}
+
+// applySingleFileUnifiedDiff applies a single-file unified diff produced by
+// DiffDirs to oldText and returns the reconstructed text.
+func applySingleFileUnifiedDiff(t *testing.T, oldText, diffText string) string {
+	t.Helper()
+
+	if diffText == "" {
+		return oldText
+	}
+
+	oldLines := splitLinesPreserveNL(oldText)
+	rawLines := strings.Split(strings.TrimSuffix(diffText, "\n"), "\n")
+
+	var (
+		out      []string
+		oldIdx   int
+		inHunks  bool
+		lastKind byte
+	)
+
+	for _, line := range rawLines {
+		if strings.HasPrefix(line, "@@ ") {
+			inHunks = true
+			oldStart := parseHunkOldStart(t, line)
+			targetIdx := max(oldStart-1, 0)
+
+			for oldIdx < targetIdx && oldIdx < len(oldLines) {
+				out = append(out, oldLines[oldIdx])
+				oldIdx++
+			}
+
+			continue
+		}
+
+		if !inHunks {
+			continue
+		}
+
+		if line == `\ No newline at end of file` {
+			if lastKind != '-' && len(out) > 0 {
+				out[len(out)-1] = strings.TrimSuffix(out[len(out)-1], "\n")
+			}
+
+			continue
+		}
+
+		if line == "" {
+			t.Fatalf("unexpected empty diff line in hunk:\n%s", diffText)
+		}
+
+		op := line[0]
+		body := line[1:] + "\n"
+		lastKind = op
+
+		switch op {
+		case ' ':
+			if oldIdx >= len(oldLines) {
+				t.Fatalf("context line past end of old file at idx=%d", oldIdx)
+			}
+
+			if strings.TrimSuffix(oldLines[oldIdx], "\n") != strings.TrimSuffix(body, "\n") {
+				t.Fatalf("context mismatch at old line %d: got %q, want %q", oldIdx+1, body, oldLines[oldIdx])
+			}
+
+			out = append(out, body)
+			oldIdx++
+		case '-':
+			if oldIdx >= len(oldLines) {
+				t.Fatalf("delete line past end of old file at idx=%d", oldIdx)
+			}
+
+			if strings.TrimSuffix(oldLines[oldIdx], "\n") != strings.TrimSuffix(body, "\n") {
+				t.Fatalf("delete mismatch at old line %d: got %q, want %q", oldIdx+1, body, oldLines[oldIdx])
+			}
+
+			oldIdx++
+		case '+':
+			out = append(out, body)
+		default:
+			t.Fatalf("unexpected diff op %q in line %q", op, line)
+		}
+	}
+
+	for oldIdx < len(oldLines) {
+		out = append(out, oldLines[oldIdx])
+		oldIdx++
+	}
+
+	return strings.Join(out, "")
+}
+
+func splitLinesPreserveNL(s string) []string {
+	if s == "" {
+		return nil
+	}
+
+	parts := strings.SplitAfter(s, "\n")
+	if len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+
+	return parts
+}
+
+func parseHunkOldStart(t *testing.T, header string) int {
+	t.Helper()
+
+	fields := strings.Fields(header)
+	if len(fields) < 3 || !strings.HasPrefix(fields[1], "-") {
+		t.Fatalf("malformed hunk header %q", header)
+	}
+
+	oldRange := strings.TrimPrefix(fields[1], "-")
+	startStr, _, _ := strings.Cut(oldRange, ",")
+
+	start, err := strconv.Atoi(startStr)
+	if err != nil {
+		t.Fatalf("parse hunk old start from %q: %v", header, err)
+	}
+
+	return start
+}
+
+func TestDiffDirsOneSidedAndEmpty(t *testing.T) {
+	t.Parallel()
+
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+
+	largeRemoved := makeNumberedLines("old", 4096)
+	largeAdded := makeNumberedLines("new", 4096)
+
+	mustWriteFile(t, filepath.Join(oldDir, "empty-removed.txt"), "", 0o644)
+	mustWriteFile(t, filepath.Join(oldDir, "removed-large.txt"), largeRemoved, 0o644)
+	mustWriteFile(t, filepath.Join(oldDir, "removed-nonl.txt"), "line1\nline2", 0o644)
+
+	mustWriteFile(t, filepath.Join(newDir, "empty-added.txt"), "", 0o644)
+	mustWriteFile(t, filepath.Join(newDir, "added-large.txt"), largeAdded, 0o644)
+	mustWriteFile(t, filepath.Join(newDir, "added-nonl.txt"), "alpha\nbeta", 0o644)
+
+	summary, diffText, err := fsx.DiffDirs(oldDir, newDir)
+	if err != nil {
+		t.Fatalf("DiffDirs() error = %v", err)
+	}
+
+	wantAdded := []string{"added-large.txt", "added-nonl.txt", "empty-added.txt"}
+	if !slices.Equal(summary.Added, wantAdded) {
+		t.Fatalf("Added = %v, want %v", summary.Added, wantAdded)
+	}
+
+	wantRemoved := []string{"empty-removed.txt", "removed-large.txt", "removed-nonl.txt"}
+	if !slices.Equal(summary.Removed, wantRemoved) {
+		t.Fatalf("Removed = %v, want %v", summary.Removed, wantRemoved)
+	}
+
+	for _, want := range []string{
+		"@@ -0,0 +1,4096 @@",
+		"+new-0000\n",
+		"+new-4095\n",
+		"@@ -1,4096 +0,0 @@",
+		"-old-0000\n",
+		"-old-4095\n",
+		"+beta\n\\ No newline at end of file\n",
+		"-line2\n\\ No newline at end of file\n",
+	} {
+		if !strings.Contains(diffText, want) {
+			t.Fatalf("one-sided diff missing %q", want)
+		}
+	}
+}
+
+func TestDiffDirsPrefixSuffixAndMiddleEdits(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		oldText string
+		newText string
+	}{
+		{
+			name:    "common_prefix_and_suffix_single_edit",
+			oldText: makeNumberedLines("keep", 50) + "before\n" + makeNumberedLines("tail", 50),
+			newText: makeNumberedLines("keep", 50) + "after\n" + makeNumberedLines("tail", 50),
+		},
+		{
+			name:    "pure_middle_insert",
+			oldText: makeNumberedLines("head", 20) + makeNumberedLines("tail", 20),
+			newText: makeNumberedLines("head", 20) + "ins1\nins2\nins3\n" + makeNumberedLines("tail", 20),
+		},
+		{
+			name:    "pure_middle_delete",
+			oldText: makeNumberedLines("head", 20) + "del1\ndel2\ndel3\n" + makeNumberedLines("tail", 20),
+			newText: makeNumberedLines("head", 20) + makeNumberedLines("tail", 20),
+		},
+		{
+			name:    "no_trailing_newline_edit",
+			oldText: "a\nb\nc",
+			newText: "a\nB\nc",
+		},
+		{
+			name:    "asymmetric_shorter_to_longer",
+			oldText: "x\n",
+			newText: "a\nb\nx\nc\nd\ne\n",
+		},
+		{
+			name:    "asymmetric_longer_to_shorter",
+			oldText: "a\nb\nx\nc\nd\ne\n",
+			newText: "x\n",
+		},
+		{
+			name:    "interleaved_multi_edit_odd_delta",
+			oldText: "a\nb\nc\nd\ne\nf\ng\nh\n",
+			newText: "a\nX\nc\ne\nY\nZ\ng\nh\nW\n",
+		},
+		{
+			name:    "interleaved_multi_edit_even_delta",
+			oldText: "1\n2\n3\n4\n5\n6\n7\n8\n",
+			newText: "1\nA\n3\n4\nB\n6\nC\n8\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			oldDir := t.TempDir()
+			newDir := t.TempDir()
+
+			mustWriteFile(t, filepath.Join(oldDir, "f.txt"), tc.oldText, 0o644)
+			mustWriteFile(t, filepath.Join(newDir, "f.txt"), tc.newText, 0o644)
+
+			summary, diffText, err := fsx.DiffDirs(oldDir, newDir)
+			if err != nil {
+				t.Fatalf("DiffDirs() error = %v", err)
+			}
+
+			if !slices.Equal(summary.Modified, []string{"f.txt"}) {
+				t.Fatalf("Modified = %v, want [f.txt]", summary.Modified)
+			}
+
+			got := applySingleFileUnifiedDiff(t, tc.oldText, diffText)
+			if got != tc.newText {
+				t.Fatalf("reconstructed text mismatch:\ngot:\n%q\nwant:\n%q\ndiff:\n%s", got, tc.newText, diffText)
+			}
+		})
+	}
+}
+
+func TestDiffDirsExceedsMaxMyersEditDist(t *testing.T) {
+	t.Parallel()
+
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+
+	// 2,500 old lines + 2,500 distinct new lines => edit distance 5,000 > 4,096.
+	prefix := makeNumberedLines("shared-head", 10)
+	suffix := makeNumberedLines("shared-tail", 10)
+	oldText := prefix + makeNumberedLines("old-mid", 2500) + suffix
+	newText := prefix + makeNumberedLines("new-mid", 2500) + suffix
+
+	mustWriteFile(t, filepath.Join(oldDir, "big.txt"), oldText, 0o644)
+	mustWriteFile(t, filepath.Join(newDir, "big.txt"), newText, 0o644)
+
+	summary, diffText, err := fsx.DiffDirs(oldDir, newDir)
+	if err != nil {
+		t.Fatalf("DiffDirs() error = %v", err)
+	}
+
+	if !slices.Equal(summary.Modified, []string{"big.txt"}) {
+		t.Fatalf("Modified = %v, want [big.txt]", summary.Modified)
+	}
+
+	got := applySingleFileUnifiedDiff(t, oldText, diffText)
+	if got != newText {
+		t.Fatal("applying fallback unified diff did not reconstruct newText")
+	}
+}
+
+func TestDiffDirsSummaryParity(t *testing.T) {
+	t.Parallel()
+
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+
+	mustWriteFile(t, filepath.Join(oldDir, skillMarkdownName), "same\n", 0o644)
+	mustWriteFile(t, filepath.Join(oldDir, "removed.txt"), "bye\n", 0o644)
+	mustWriteFile(t, filepath.Join(oldDir, "mod.txt"), "v1\n", 0o644)
+	mustWriteFile(t, filepath.Join(oldDir, "exec-mod.sh"), "#!/bin/sh\necho 1\n", 0o644)
+	mustWriteFile(t, filepath.Join(oldDir, "demote.sh"), "#!/bin/sh\necho x\n", 0o755)
+	mustWriteFile(t, filepath.Join(oldDir, "bin.dat"), "\x00\x01", 0o644)
+	mustSymlink(t, "a.txt", filepath.Join(oldDir, "link"))
+
+	mustWriteFile(t, filepath.Join(newDir, skillMarkdownName), "same\n", 0o644)
+	mustWriteFile(t, filepath.Join(newDir, ".DS_Store"), "ignored", 0o600)
+	mustWriteFile(t, filepath.Join(newDir, "added.txt"), "hi\n", 0o644)
+	mustWriteFile(t, filepath.Join(newDir, "exec-add.sh"), "#!/bin/sh\necho new\n", 0o755)
+	mustWriteFile(t, filepath.Join(newDir, "mod.txt"), "v2\n", 0o644)
+	mustWriteFile(t, filepath.Join(newDir, "exec-mod.sh"), "#!/bin/sh\necho 2\n", 0o755)
+	mustWriteFile(t, filepath.Join(newDir, "demote.sh"), "#!/bin/sh\necho x\n", 0o644)
+	mustSymlink(t, "mod.txt", filepath.Join(newDir, "bin.dat"))
+	mustSymlink(t, "b.txt", filepath.Join(newDir, "link"))
+
+	wantSummary, _, err := fsx.DiffDirs(oldDir, newDir)
+	if err != nil {
+		t.Fatalf("DiffDirs() error = %v", err)
+	}
+
+	gotSummary, err := fsx.DiffDirsSummary(oldDir, newDir)
+	if err != nil {
+		t.Fatalf("DiffDirsSummary() error = %v", err)
+	}
+
+	if !slices.Equal(gotSummary.Added, wantSummary.Added) ||
+		!slices.Equal(gotSummary.Removed, wantSummary.Removed) ||
+		!slices.Equal(gotSummary.Modified, wantSummary.Modified) ||
+		!slices.Equal(gotSummary.ExecAdded, wantSummary.ExecAdded) ||
+		!slices.Equal(gotSummary.ExecModified, wantSummary.ExecModified) {
+		t.Fatalf("DiffDirsSummary() = %+v, want %+v", gotSummary, wantSummary)
+	}
+}
+
+func TestDiffDirsRandomizedRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rng := rand.New(rand.NewPCG(42, 99)) //nolint:gosec // deterministic PRNG for reproducible diff property test
+	alphabet := []string{"a\n", "b\n", "c\n", "d\n", "e\n"}
+
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+
+	for trial := range 100 {
+		n := rng.IntN(40)
+		m := rng.IntN(40)
+
+		var oldBuf, newBuf strings.Builder
+		for range n {
+			oldBuf.WriteString(alphabet[rng.IntN(len(alphabet))])
+		}
+
+		for range m {
+			newBuf.WriteString(alphabet[rng.IntN(len(alphabet))])
+		}
+
+		oldText := oldBuf.String()
+		newText := newBuf.String()
+
+		mustWriteFile(t, filepath.Join(oldDir, "f.txt"), oldText, 0o644)
+		mustWriteFile(t, filepath.Join(newDir, "f.txt"), newText, 0o644)
+
+		_, diffText, err := fsx.DiffDirs(oldDir, newDir)
+		if err != nil {
+			t.Fatalf("trial %d: DiffDirs() error = %v", trial, err)
+		}
+
+		got := applySingleFileUnifiedDiff(t, oldText, diffText)
+		if got != newText {
+			t.Fatalf("trial %d: reconstructed mismatch\nold=%q\nnew=%q\ngot=%q\ndiff:\n%s", trial, oldText, newText, got, diffText)
+		}
+	}
+}
+
+func mustWriteBenchFile(b *testing.B, path, content string) {
+	b.Helper()
+
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		b.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func BenchmarkDiffDirsOneSided4096(b *testing.B) {
+	oldDir := b.TempDir()
+	newDir := b.TempDir()
+
+	content := makeNumberedLines("line", 4096)
+	mustWriteBenchFile(b, filepath.Join(newDir, "added.txt"), content)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for range b.N {
+		if _, _, err := fsx.DiffDirs(oldDir, newDir); err != nil {
+			b.Fatalf("DiffDirs() error = %v", err)
+		}
+	}
+}
+
+func BenchmarkDiffDirsModified4096(b *testing.B) {
+	oldDir := b.TempDir()
+	newDir := b.TempDir()
+
+	var oldBuf, newBuf strings.Builder
+
+	for i := range 4096 {
+		if i%64 == 0 {
+			fmt.Fprintf(&oldBuf, "old-changed-%04d\n", i)
+			fmt.Fprintf(&newBuf, "new-changed-%04d\n", i)
+		} else {
+			fmt.Fprintf(&oldBuf, "shared-line-%04d\n", i)
+			fmt.Fprintf(&newBuf, "shared-line-%04d\n", i)
+		}
+	}
+
+	mustWriteBenchFile(b, filepath.Join(oldDir, "mod.txt"), oldBuf.String())
+	mustWriteBenchFile(b, filepath.Join(newDir, "mod.txt"), newBuf.String())
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for range b.N {
+		if _, _, err := fsx.DiffDirs(oldDir, newDir); err != nil {
+			b.Fatalf("DiffDirs() error = %v", err)
+		}
+	}
+}
+
+func BenchmarkDiffDirsSummary4096(b *testing.B) {
+	oldDir := b.TempDir()
+	newDir := b.TempDir()
+
+	mustWriteBenchFile(b, filepath.Join(oldDir, "removed.txt"), makeNumberedLines("old", 4096))
+	mustWriteBenchFile(b, filepath.Join(newDir, "added.txt"), makeNumberedLines("new", 4096))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for range b.N {
+		if _, err := fsx.DiffDirsSummary(oldDir, newDir); err != nil {
+			b.Fatalf("DiffDirsSummary() error = %v", err)
 		}
 	}
 }

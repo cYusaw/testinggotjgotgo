@@ -350,6 +350,18 @@ func TestSwapStoreEntry_AutoPrunesBeyondRetention5(t *testing.T) {
 			t.Fatalf("SwapStoreEntry %d: %v", i, err)
 		}
 
+		// Excess backups must remain on disk until Deferred.Cleanup() runs outside the lock.
+		if len(res.PrunedBackups) > 0 {
+			victimDir := filepath.Join(SkillBackupsDir(homeDir), res.PrunedBackups[0])
+			if _, statErr := os.Stat(victimDir); statErr != nil {
+				t.Fatalf("expected excess backup %s to remain until Deferred.Cleanup(), stat err: %v", victimDir, statErr)
+			}
+		}
+
+		if warns := res.Deferred.Cleanup(); len(warns) != 0 {
+			t.Fatalf("Deferred.Cleanup %d warnings: %v", i, warns)
+		}
+
 		allPruned = append(allPruned, res.PrunedBackups...)
 	}
 
@@ -424,6 +436,10 @@ func TestSwapStoreEntry_ClockSkewPreservesNewBackup(t *testing.T) {
 	}, lf)
 	if err != nil {
 		t.Fatalf("SwapStoreEntry: %v", err)
+	}
+
+	if warns := res.Deferred.Cleanup(); len(warns) != 0 {
+		t.Fatalf("Deferred.Cleanup warnings: %v", warns)
 	}
 
 	if _, err := os.Stat(res.BackupDir); err != nil {
@@ -641,6 +657,20 @@ func TestSwapStoreEntry_NoBackupCleansTempAside(t *testing.T) {
 
 	if res.BackupDir != "" || res.BackupTimestamp != "" {
 		t.Fatalf("expected empty backup fields, got %+v", res)
+	}
+
+	// Temp-aside directory must remain until Deferred.Cleanup() runs outside the lock.
+	preEntries, err := os.ReadDir(StoreDir(homeDir))
+	if err != nil {
+		t.Fatalf("readdir store before cleanup: %v", err)
+	}
+
+	if len(preEntries) != 2 {
+		t.Fatalf("expected store skill + deferred swap-aside before Cleanup(), got %d entries", len(preEntries))
+	}
+
+	if warns := res.Deferred.Cleanup(); len(warns) != 0 {
+		t.Fatalf("Deferred.Cleanup warnings: %v", warns)
 	}
 
 	entries, err := os.ReadDir(StoreDir(homeDir))

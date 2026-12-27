@@ -1012,9 +1012,10 @@ func hasRuntimePlanError(plans []updatePlan) bool {
 	return false
 }
 
-// commitUpdatePlans acquires the library lock, re-verifies each ready skill's
-// pre-lock snapshot, backs up the prior store copy, swaps in the staged copy,
-// and persists lock.json.
+// commitUpdatePlans acquires and releases the library lock per ready skill,
+// re-verifies each skill's pre-lock snapshot, backs up the prior store copy,
+// swaps in the staged copy, persists lock.json, and runs deferred directory
+// cleanup outside the lock.
 func commitUpdatePlans(
 	ctx context.Context,
 	opts UpdateOptions,
@@ -1040,20 +1041,6 @@ func commitUpdatePlans(
 		}
 	}
 
-	lock, err := storelock.Acquire(ctx, opts.HomeDir, "update")
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() {
-		_ = lock.Unlock()
-	}()
-
-	lockedLF, err := schema.LoadLockFile(LockFilePath(opts.HomeDir))
-	if err != nil {
-		return nil, fmt.Errorf("reload lock.json under lock: %w", err)
-	}
-
 	now := resolveNow(opts.Now)
 	committed := make([]int, 0)
 
@@ -1062,7 +1049,11 @@ func commitUpdatePlans(
 			continue
 		}
 
-		ok, swapErr := commitSingleUpdatePlan(opts.HomeDir, &plans[i], lockedLF, now, opts.Force)
+		ok, swapErr, fatalErr := commitUpdatePlanWithLock(ctx, opts.HomeDir, &plans[i], now, opts.Force)
+		if fatalErr != nil {
+			return committed, fatalErr
+		}
+
 		if swapErr != nil {
 			markPlanError(&plans[i], UpdateOutcomeRuntime, swapErr.Error())
 
@@ -1077,6 +1068,40 @@ func commitUpdatePlans(
 	return committed, nil
 }
 
+// commitUpdatePlanWithLock acquires ~/.ars/.lock for a single skill commit,
+// verifies its snapshot, swaps the store entry, releases the lock, and then
+// performs any deferred recursive cleanup outside the lock.
+func commitUpdatePlanWithLock(
+	ctx context.Context,
+	homeDir string,
+	plan *updatePlan,
+	now time.Time,
+	force bool,
+) (bool, error, error) {
+	lock, err := storelock.Acquire(ctx, homeDir, "update")
+	if err != nil {
+		return false, nil, err
+	}
+
+	lockedLF, err := schema.LoadLockFile(LockFilePath(homeDir))
+	if err != nil {
+		unlockErr := lock.Unlock()
+
+		return false, nil, errors.Join(fmt.Errorf("reload lock.json under lock: %w", err), unlockErr)
+	}
+
+	ok, deferred, swapErr := commitSingleUpdatePlan(homeDir, plan, lockedLF, now, force)
+	unlockErr := lock.Unlock()
+
+	_ = deferred.Cleanup()
+
+	if unlockErr != nil {
+		return ok, swapErr, fmt.Errorf("unlock library: %w", unlockErr)
+	}
+
+	return ok, swapErr, nil
+}
+
 // commitSingleUpdatePlan verifies concurrent drift for one skill and executes
 // the two-step store swap with automatic backup.
 func commitSingleUpdatePlan(
@@ -1085,17 +1110,17 @@ func commitSingleUpdatePlan(
 	lockedLF *schema.LockFile,
 	now time.Time,
 	force bool,
-) (bool, error) {
+) (bool, DeferredCleanup, error) {
 	if err := VerifyStoreSnapshot(homeDir, lockedLF, plan.snapshot); err != nil {
 		if _, isDrift := errors.AsType[*LockDriftError](err); isDrift {
 			plan.item.Status = UpdateStatusSkippedDrift
 			plan.item.Outcome = UpdateOutcomeFindings
 			plan.item.Reason = err.Error()
 
-			return false, nil
+			return false, DeferredCleanup{}, nil
 		}
 
-		return false, err
+		return false, DeferredCleanup{}, err
 	}
 
 	reason := schema.ReasonUpdate
@@ -1117,13 +1142,13 @@ func commitSingleUpdatePlan(
 		Now:           now,
 	}, lockedLF)
 	if err != nil {
-		return false, fmt.Errorf("swap updated skill %q: %w", plan.skill, err)
+		return false, DeferredCleanup{}, fmt.Errorf("swap updated skill %q: %w", plan.skill, err)
 	}
 
 	plan.item.BackupTimestamp = swapRes.BackupTimestamp
 	plan.item.Status = UpdateStatusUpdated
 
-	return true, nil
+	return true, swapRes.Deferred, nil
 }
 
 // buildUpdatedLockEntry produces the updated LockEntry preserving installedAt

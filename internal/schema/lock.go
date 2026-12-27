@@ -180,7 +180,7 @@ func LoadLockFile(path string) (*LockFile, error) {
 
 			lf.Skills = skills
 		default:
-			lf.extra[key] = raw
+			lf.extra[key] = bytes.Clone(raw)
 		}
 	}
 
@@ -194,10 +194,12 @@ func SaveLockFile(path string, lf *LockFile) error {
 		lf = NewLockFile()
 	}
 
-	obj := cloneExtraMap(lf.extra)
-	if err := setRawField(obj, schemaVersionKey, CurrentSchemaVersion); err != nil {
+	obj, err := copyCanonicalExtra(lf.extra)
+	if err != nil {
 		return err
 	}
+
+	obj[schemaVersionKey] = CurrentSchemaVersion
 
 	for name := range lf.Skills {
 		if err := naming.ValidateSkillName(name); err != nil {
@@ -210,9 +212,7 @@ func SaveLockFile(path string, lf *LockFile) error {
 		return err
 	}
 
-	if err := setRawField(obj, "skills", skillsMap); err != nil {
-		return err
-	}
+	obj["skills"] = skillsMap
 
 	return saveLibraryJSONDocument(
 		path,
@@ -338,7 +338,7 @@ func decodeBackupEntryField(path, key string, raw jsontext.Value, be *BackupEntr
 
 		be.Entry = entry
 	default:
-		be.extra[key] = raw
+		be.extra[key] = bytes.Clone(raw)
 	}
 
 	return nil
@@ -397,31 +397,22 @@ func SaveBackupEntry(path, homeDir string, be *BackupEntry) error {
 // encodeBackupEntryBytes encodes be into deterministic JSON bytes while
 // preserving unknown top-level and nested LockEntry keys.
 func encodeBackupEntryBytes(be *BackupEntry) ([]byte, error) {
-	obj := cloneExtraMap(be.extra)
-	if err := setRawField(obj, schemaVersionKey, CurrentSchemaVersion); err != nil {
+	obj, err := copyCanonicalExtra(be.extra)
+	if err != nil {
 		return nil, err
 	}
 
-	if err := setRawField(obj, "skill", be.Skill); err != nil {
-		return nil, err
-	}
-
-	if err := setRawField(obj, "reason", be.Reason); err != nil {
-		return nil, err
-	}
-
-	if err := setRawField(obj, "backedUpAt", be.BackedUpAt); err != nil {
-		return nil, err
-	}
+	obj[schemaVersionKey] = CurrentSchemaVersion
+	obj["skill"] = be.Skill
+	obj["reason"] = be.Reason
+	obj["backedUpAt"] = be.BackedUpAt
 
 	entryObj, err := encodeLockEntry(be.Entry)
 	if err != nil {
 		return nil, fmt.Errorf("encode backup entry: %w", err)
 	}
 
-	if err := setRawField(obj, "entry", entryObj); err != nil {
-		return nil, err
-	}
+	obj["entry"] = entryObj
 
 	return encodeJSONObject(obj)
 }
@@ -500,7 +491,7 @@ func decodeLockEntryField(path, key string, val jsontext.Value, entry *LockEntry
 	case "updatedAt":
 		return unmarshalRawValue(path, key, val, &entry.UpdatedAt)
 	default:
-		entry.extra[key] = val
+		entry.extra[key] = bytes.Clone(val)
 
 		return nil
 	}
@@ -508,12 +499,15 @@ func decodeLockEntryField(path, key string, val jsontext.Value, entry *LockEntry
 
 // encodeLockEntry validates entry.Kind and serializes non-empty fields alongside
 // preserved unknown keys.
-func encodeLockEntry(entry LockEntry) (map[string]jsontext.Value, error) {
+func encodeLockEntry(entry LockEntry) (map[string]any, error) {
 	if !IsValidSkillKind(entry.Kind) {
 		return nil, fmt.Errorf("%w: invalid skill kind %q", ErrCorruptJSON, entry.Kind)
 	}
 
-	obj := cloneExtraMap(entry.extra)
+	obj, err := copyCanonicalExtra(entry.extra)
+	if err != nil {
+		return nil, err
+	}
 
 	strFields := []struct {
 		key string
@@ -535,17 +529,13 @@ func encodeLockEntry(entry LockEntry) (map[string]jsontext.Value, error) {
 
 	for _, f := range strFields {
 		if f.req || f.val != "" {
-			if err := setRawField(obj, f.key, f.val); err != nil {
-				return nil, err
-			}
+			obj[f.key] = f.val
 		}
 	}
 
 	// Omit pinned when false so non-git and unpinned entries stay minimal.
 	if entry.Pinned {
-		if err := setRawField(obj, "pinned", true); err != nil {
-			return nil, err
-		}
+		obj["pinned"] = true
 	}
 
 	return obj, nil

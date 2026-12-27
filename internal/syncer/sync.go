@@ -848,9 +848,9 @@ func buildSyncRerunHint(opts SyncOptions) string {
 	return strings.Join(parts, " ")
 }
 
-// commitSync acquires ~/.ars/.lock (unless DryRun), commits staged fetches,
-// reconciles every target project, refreshes Git hygiene, and updates
-// projects.json.
+// commitSync commits staged fetches under a brief library lock, reconciles
+// every target project and refreshes Git hygiene unlocked, and finally updates
+// projects.json in one short locked atomic write (unless DryRun).
 func commitSync(
 	ctx context.Context,
 	opts SyncOptions,
@@ -862,43 +862,20 @@ func commitSync(
 	res SyncResult,
 	now time.Time,
 ) (SyncResult, error) {
-	var lock *fsx.Lock
+	lf, fetchedSet, err := commitSyncFetches(ctx, opts, staged, &res, now)
+	if err != nil {
+		return SyncResult{}, err
+	}
 
-	if !opts.DryRun {
-		var err error
+	syncedRoots, err := reconcileAllSyncProjects(ctx, opts, doPrune, targets, cfg, lf, fetchedSet, conflictProjects, &res)
+	if err != nil {
+		return SyncResult{}, err
+	}
 
-		lock, err = storelock.Acquire(ctx, opts.HomeDir, "sync")
-		if err != nil {
+	if !opts.DryRun && len(syncedRoots) > 0 {
+		if err := registerSyncedProjects(ctx, opts.HomeDir, syncedRoots, now); err != nil {
 			return SyncResult{}, err
 		}
-
-		defer func() {
-			if lock != nil {
-				_ = lock.Unlock()
-			}
-		}()
-	}
-
-	lf, err := schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
-	if err != nil {
-		return SyncResult{}, fmt.Errorf("reload lockfile: %w", err)
-	}
-
-	fetchedSet, err := commitStagedFetches(ctx, opts, staged, lf, &res, now)
-	if err != nil {
-		return SyncResult{}, err
-	}
-
-	if err := reconcileAllSyncProjects(ctx, opts, doPrune, targets, cfg, lf, fetchedSet, conflictProjects, now, &res); err != nil {
-		return SyncResult{}, err
-	}
-
-	if lock != nil {
-		if err := lock.Unlock(); err != nil {
-			return SyncResult{}, fmt.Errorf("unlock library: %w", err)
-		}
-
-		lock = nil
 	}
 
 	slices.SortFunc(res.Projects, func(a, b ProjectSyncResult) int {
@@ -908,8 +885,83 @@ func commitSync(
 	return res, nil
 }
 
-// reconcileAllSyncProjects reconciles each target project in order, isolating
-// per-project runtime errors under --all-projects.
+// commitSyncFetches reloads lock.json and installs any staged fetches into the
+// store. It holds ~/.ars/.lock only when mutating the store (non-dry-run with
+// staged fetches) and runs deferred swap cleanup after releasing the lock.
+func commitSyncFetches(
+	ctx context.Context,
+	opts SyncOptions,
+	staged []stagedFetch,
+	res *SyncResult,
+	now time.Time,
+) (*schema.LockFile, map[string]bool, error) {
+	if opts.DryRun || len(staged) == 0 {
+		lf, err := schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
+		if err != nil {
+			return nil, nil, fmt.Errorf("reload lockfile: %w", err)
+		}
+
+		fetchedSet, _, err := commitStagedFetches(ctx, opts, staged, lf, res, now)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return lf, fetchedSet, nil
+	}
+
+	lock, err := storelock.Acquire(ctx, opts.HomeDir, "sync")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	lf, err := schema.LoadLockFile(library.LockFilePath(opts.HomeDir))
+	if err != nil {
+		unlockErr := lock.Unlock()
+
+		return nil, nil, errors.Join(fmt.Errorf("reload lockfile: %w", err), unlockErr)
+	}
+
+	fetchedSet, deferred, commitErr := commitStagedFetches(ctx, opts, staged, lf, res, now)
+	unlockErr := lock.Unlock()
+
+	_ = library.CleanupDeferred(deferred)
+
+	if commitErr != nil {
+		return nil, nil, errors.Join(commitErr, unlockErr)
+	}
+
+	if unlockErr != nil {
+		return nil, nil, fmt.Errorf("unlock library: %w", unlockErr)
+	}
+
+	return lf, fetchedSet, nil
+}
+
+// registerSyncedProjects acquires ~/.ars/.lock briefly to batch-update
+// projects.json for all successfully reconciled projects in one atomic write.
+func registerSyncedProjects(ctx context.Context, homeDir string, roots []string, now time.Time) error {
+	lock, err := storelock.Acquire(ctx, homeDir, "sync")
+	if err != nil {
+		return err
+	}
+
+	regErr := project.RegisterProjects(homeDir, roots, now)
+	unlockErr := lock.Unlock()
+
+	if regErr != nil {
+		return errors.Join(regErr, unlockErr)
+	}
+
+	if unlockErr != nil {
+		return fmt.Errorf("unlock library: %w", unlockErr)
+	}
+
+	return nil
+}
+
+// reconcileAllSyncProjects reconciles each target project in order without
+// holding ~/.ars/.lock, isolating per-project runtime errors under
+// --all-projects, and returns the roots of projects that reconciled cleanly.
 func reconcileAllSyncProjects(
 	ctx context.Context,
 	opts SyncOptions,
@@ -919,12 +971,13 @@ func reconcileAllSyncProjects(
 	lf *schema.LockFile,
 	fetchedSet map[string]bool,
 	conflictProjects map[string]bool,
-	now time.Time,
 	res *SyncResult,
-) error {
+) ([]string, error) {
+	syncedRoots := make([]string, 0, len(targets))
+
 	for _, t := range targets {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 
 		projRes, err := reconcileSyncProject(
@@ -936,11 +989,10 @@ func reconcileAllSyncProjects(
 			lf,
 			fetchedSet,
 			conflictProjects[t.root],
-			now,
 		)
 		if err != nil {
 			if !opts.AllProjects {
-				return err
+				return nil, err
 			}
 
 			errMsg := fmt.Sprintf("%s: %v", t.root, err)
@@ -958,6 +1010,7 @@ func reconcileAllSyncProjects(
 			continue
 		}
 
+		syncedRoots = append(syncedRoots, t.root)
 		res.Projects = append(res.Projects, projRes)
 		res.Actions = append(res.Actions, projRes.Actions...)
 		res.Warnings = append(res.Warnings, projRes.Warnings...)
@@ -968,11 +1021,12 @@ func reconcileAllSyncProjects(
 		}
 	}
 
-	return nil
+	return syncedRoots, nil
 }
 
 // commitStagedFetches verifies snapshots and installs all staged fetched skills
-// into the store while holding ~/.ars/.lock.
+// into the store while holding ~/.ars/.lock, returning any deferred cleanups to
+// run after the lock is released.
 func commitStagedFetches(
 	ctx context.Context,
 	opts SyncOptions,
@@ -980,17 +1034,18 @@ func commitStagedFetches(
 	lf *schema.LockFile,
 	res *SyncResult,
 	now time.Time,
-) (map[string]bool, error) {
+) (map[string]bool, []library.DeferredCleanup, error) {
 	fetchedSet := make(map[string]bool, len(staged))
 	if len(staged) == 0 {
-		return fetchedSet, nil
+		return fetchedSet, nil, nil
 	}
 
 	nowStr := now.UTC().Format(time.RFC3339)
+	deferred := make([]library.DeferredCleanup, 0, len(staged))
 
 	for _, sf := range staged {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, deferred, err
 		}
 
 		if opts.DryRun {
@@ -1005,7 +1060,7 @@ func commitStagedFetches(
 		}
 
 		if err := library.VerifyStoreSnapshot(opts.HomeDir, lf, sf.snapshot); err != nil {
-			return nil, err
+			return nil, deferred, err
 		}
 
 		newEntry := schema.LockEntry{
@@ -1021,17 +1076,19 @@ func commitStagedFetches(
 			UpdatedAt:    nowStr,
 		}
 
-		if _, err := library.SwapStoreEntry(library.SwapRequest{
+		swapRes, err := library.SwapStoreEntry(library.SwapRequest{
 			HomeDir:    opts.HomeDir,
 			Skill:      sf.desired.skill,
 			StagedDir:  sf.stagedDir,
 			TargetKind: schema.KindGit,
 			NewEntry:   newEntry,
 			Now:        now,
-		}, lf); err != nil {
-			return nil, err
+		}, lf)
+		if err != nil {
+			return nil, deferred, err
 		}
 
+		deferred = append(deferred, swapRes.Deferred)
 		fetchedSet[sf.desired.skill] = true
 		res.Actions = append(res.Actions, SyncAction{
 			Kind:   "fetch",
@@ -1040,11 +1097,11 @@ func commitStagedFetches(
 		})
 	}
 
-	return fetchedSet, nil
+	return fetchedSet, deferred, nil
 }
 
 // reconcileSyncProject reconciles a single project's manifest snapshots,
-// target symlinks, stale pruning, Git hygiene, and projects.json entry.
+// target symlinks, stale pruning, and Git hygiene without holding ~/.ars/.lock.
 func reconcileSyncProject(
 	ctx context.Context,
 	opts SyncOptions,
@@ -1054,7 +1111,6 @@ func reconcileSyncProject(
 	lf *schema.LockFile,
 	fetchedSet map[string]bool,
 	hasCrossProjectConflict bool,
-	now time.Time,
 ) (ProjectSyncResult, error) {
 	projTag := ""
 	if opts.AllProjects {
@@ -1143,12 +1199,6 @@ func reconcileSyncProject(
 
 	pr.WorktreeWarning = hygieneRes.WorktreeWarning
 	pr.ExcludeSkippedNoGit = hygieneRes.ExcludeSkippedNoGit
-
-	if !opts.DryRun {
-		if err := project.RegisterProject(opts.HomeDir, t.root, now); err != nil {
-			return ProjectSyncResult{}, err
-		}
-	}
 
 	finalizeProjectSyncStatus(&pr, hasCrossProjectConflict)
 

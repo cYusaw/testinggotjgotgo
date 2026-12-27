@@ -3,10 +3,12 @@ package library
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1050,6 +1052,113 @@ func TestUpdate_SummaryParityWithoutDiff(t *testing.T) {
 	for _, want := range []string{"-description: v1.", "+description: v2.", "+added note", "new file mode 100755"} {
 		if !strings.Contains(itemWithDiff.Diff, want) {
 			t.Fatalf("expected unified diff to contain %q:\n%s", want, itemWithDiff.Diff)
+		}
+	}
+}
+
+func TestUpdate_PerSkillLockAllowsConcurrentInterleaving(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	const skillCount = 5
+
+	skillNames := make([]string, 0, skillCount)
+	v1Files := make(map[string]string, skillCount)
+	v2Files := make(map[string]string, skillCount)
+
+	for i := range skillCount {
+		name := fmt.Sprintf("skill-%d", i)
+		skillNames = append(skillNames, name)
+		v1Files[name+"/"+skillMDFilename] = fmt.Sprintf("---\nname: %s\ndescription: %s v1.\n---\n", name, name)
+		v2Files[name+"/"+skillMDFilename] = fmt.Sprintf("---\nname: %s\ndescription: %s v2.\n---\n", name, name)
+	}
+
+	mono := newUpdateTestRepo(t, v1Files, nil)
+	c1 := strings.TrimSpace(runGitTest(t, mono.workDir, "rev-parse", "HEAD"))
+
+	baseBackupTime := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for _, name := range skillNames {
+		installGitSkillFixture(t, homeDir, name, mono.bareDir, name, "main", false, c1, filepath.Join(mono.workDir, name))
+
+		// Seed DefaultBackupRetention existing backups per skill so each swap triggers
+		// deferred auto-pruning outside ~/.ars/.lock.
+		entry := schema.LockEntry{
+			Kind:        schema.KindGit,
+			ContentHash: testLibHashABC,
+			InstalledAt: testLibTimeStr,
+			UpdatedAt:   testLibTimeStr,
+		}
+		for b := range DefaultBackupRetention {
+			seedBackup(t, homeDir, name, baseBackupTime.Add(time.Duration(b)*time.Minute), schema.ReasonUpdate, entry, "old-backup")
+		}
+	}
+
+	mono.commitFiles(t, "v2", v2Files, nil)
+
+	done := make(chan struct{})
+	var (
+		wg           sync.WaitGroup
+		lockErr      error
+		acquisitions int
+	)
+
+	wg.Go(func() {
+		lockPath := schema.LibraryLockPath(homeDir)
+
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+
+			lk, err := fsx.AcquireLock(t.Context(), lockPath, "concurrent-update-probe", 500*time.Millisecond)
+			if err != nil {
+				lockErr = err
+
+				return
+			}
+
+			acquisitions++
+			_ = lk.Unlock()
+		}
+	})
+
+	updateNow := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	res, err := Update(testCtx(t), UpdateOptions{
+		HomeDir: homeDir,
+		Skills:  skillNames,
+		Now:     func() time.Time { return updateNow },
+	})
+
+	close(done)
+	wg.Wait()
+
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	if lockErr != nil {
+		t.Fatalf("concurrent lock acquisition failed during bulk Update: %v", lockErr)
+	}
+
+	if acquisitions == 0 {
+		t.Fatalf("expected concurrent lock probe to acquire ~/.ars/.lock during bulk Update")
+	}
+
+	if res.Outcome != UpdateOutcomeOK {
+		t.Fatalf("Outcome = %q, want %q (errors=%v)", res.Outcome, UpdateOutcomeOK, res.Errors)
+	}
+
+	for _, name := range skillNames {
+		backups, _, err := ListBackups(homeDir, name)
+		if err != nil {
+			t.Fatalf("ListBackups(%s): %v", name, err)
+		}
+
+		if len(backups) != DefaultBackupRetention {
+			t.Fatalf("skill %s retained %d backups, want %d after deferred auto-prune", name, len(backups), DefaultBackupRetention)
 		}
 	}
 }

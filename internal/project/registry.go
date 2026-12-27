@@ -56,9 +56,25 @@ func PreflightRegistry(homeDir string) error {
 // RegisterProject canonicalizes projectRoot and updates its lastSynced entry
 // in <homeDir>/projects.json. Callers must hold the library lock.
 func RegisterProject(homeDir, projectRoot string, now time.Time) error {
-	canonRoot, err := CanonicalRoot(projectRoot)
-	if err != nil {
-		return fmt.Errorf("canonicalize project root %q: %w", projectRoot, err)
+	return RegisterProjects(homeDir, []string{projectRoot}, now)
+}
+
+// RegisterProjects canonicalizes every root in projectRoots and updates their
+// lastSynced entries in <homeDir>/projects.json in a single load/save cycle.
+// Callers must hold the library lock.
+func RegisterProjects(homeDir string, projectRoots []string, now time.Time) error {
+	if len(projectRoots) == 0 {
+		return nil
+	}
+
+	canonRoots := make([]string, 0, len(projectRoots))
+	for _, projectRoot := range projectRoots {
+		canonRoot, err := CanonicalRoot(projectRoot)
+		if err != nil {
+			return fmt.Errorf("canonicalize project root %q: %w", projectRoot, err)
+		}
+
+		canonRoots = append(canonRoots, canonRoot)
 	}
 
 	projectsPath := filepath.Join(homeDir, ProjectsFilename)
@@ -72,9 +88,12 @@ func RegisterProject(homeDir, projectRoot string, now time.Time) error {
 		now = time.Now().UTC()
 	}
 
-	entry := pf.Projects[canonRoot]
-	entry.LastSynced = now.UTC().Format(time.RFC3339)
-	pf.Projects[canonRoot] = entry
+	ts := now.UTC().Format(time.RFC3339)
+	for _, canonRoot := range canonRoots {
+		entry := pf.Projects[canonRoot]
+		entry.LastSynced = ts
+		pf.Projects[canonRoot] = entry
+	}
 
 	if err := schema.SaveProjectsFile(projectsPath, pf); err != nil {
 		return fmt.Errorf("save projects registry: %w", err)

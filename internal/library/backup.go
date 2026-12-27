@@ -134,6 +134,14 @@ func AllocateBackupDir(homeDir, skill string, now time.Time) (string, string, er
 // sorted newest-first by (backedUpAt, numericSuffix) descending. It never
 // inspects <homeDir>/backups/migrations/.
 func ListBackups(homeDir, skillFilter string) ([]BackupRecord, int64, error) {
+	return listBackups(homeDir, skillFilter, true)
+}
+
+// listBackups enumerates saved skill backups under <homeDir>/backups/skills/
+// sorted newest-first. When measureSizes is false, recursive measureDir walks
+// over backup content directories are skipped so callers that ignore byte
+// totals (such as auto-pruning) avoid heavy I/O under the library lock.
+func listBackups(homeDir, skillFilter string, measureSizes bool) ([]BackupRecord, int64, error) {
 	if skillFilter != "" {
 		if err := naming.ValidateSkillName(skillFilter); err != nil {
 			return nil, 0, &InvalidSkillNameError{Name: skillFilter, Err: err}
@@ -175,7 +183,7 @@ func ListBackups(homeDir, skillFilter string) ([]BackupRecord, int64, error) {
 
 		dirPath := filepath.Join(backupsDir, entry.Name())
 
-		rec, err := loadBackupRecord(dirPath, entry.Name(), skill, ts)
+		rec, err := loadBackupRecord(dirPath, entry.Name(), skill, ts, measureSizes)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -348,22 +356,21 @@ func PruneBackups(ctx context.Context, opts PruneOptions) (PruneResult, error) {
 	return res, nil
 }
 
-// pruneSkillBackupsLocked removes excess backups for a single skill beyond keep
-// while the caller holds the library advisory lock. When preserveDir is
-// non-empty, that backup directory is never pruned even under backward clock skew.
-func pruneSkillBackupsLocked(homeDir, skill string, keep int, preserveDir string) ([]string, int64, error) {
-	records, _, err := ListBackups(homeDir, skill)
+// planSkillBackupPrune lists backups for a single skill without walking backup
+// content directories and returns the excess backups beyond keep for deferred
+// deletion outside the library lock. When preserveDir is non-empty, that backup
+// directory is never selected even under backward clock skew.
+func planSkillBackupPrune(homeDir, skill string, keep int, preserveDir string) ([]BackupRecord, error) {
+	records, _, err := listBackups(homeDir, skill, false)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	if keep >= len(records) {
-		return []string{}, 0, nil
+		return nil, nil
 	}
 
-	pruned := make([]string, 0, len(records)-keep)
-
-	var freed int64
+	victims := make([]BackupRecord, 0, len(records)-keep)
 
 	maxOthers := keep
 	if preserveDir != "" && keep > 0 && slices.ContainsFunc(records, func(r BackupRecord) bool {
@@ -385,15 +392,10 @@ func pruneSkillBackupsLocked(homeDir, skill string, keep int, preserveDir string
 			continue
 		}
 
-		if err := os.RemoveAll(rec.DirPath); err != nil {
-			return pruned, freed, fmt.Errorf("remove backup %q: %w", rec.DirPath, err)
-		}
-
-		pruned = append(pruned, rec.DirName)
-		freed += rec.SizeBytes
+		victims = append(victims, rec)
 	}
 
-	return pruned, freed, nil
+	return victims, nil
 }
 
 // resolveKeepCount validates --keep and --all and returns the effective
@@ -536,9 +538,9 @@ func validateBackupSelector(skill, selector string) error {
 	return nil
 }
 
-// loadBackupRecord reads lock-entry.json and computes file count and disk size
-// for a single backup directory.
-func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) {
+// loadBackupRecord reads lock-entry.json and, when measureSizes is true,
+// computes file count and disk size for a single backup directory.
+func loadBackupRecord(dirPath, dirName, skill, ts string, measureSizes bool) (BackupRecord, error) {
 	if err := verifyBackupDirContained(dirPath, "backup directory"); err != nil {
 		return BackupRecord{}, err
 	}
@@ -570,12 +572,21 @@ func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) 
 		}
 	}
 
-	fileCount, contentBytes, err := measureDir(contentDir)
-	if err != nil {
-		return BackupRecord{}, err
-	}
+	var (
+		fileCount int
+		sizeBytes int64
+	)
 
-	metaSize := metaInfo.Size()
+	if measureSizes {
+		var contentBytes int64
+
+		fileCount, contentBytes, err = measureDir(contentDir)
+		if err != nil {
+			return BackupRecord{}, err
+		}
+
+		sizeBytes = contentBytes + metaInfo.Size()
+	}
 
 	return BackupRecord{
 		Skill:      skill,
@@ -587,7 +598,7 @@ func loadBackupRecord(dirPath, dirName, skill, ts string) (BackupRecord, error) 
 		Ref:        be.Entry.Ref,
 		BackedUpAt: be.BackedUpAt,
 		FileCount:  fileCount,
-		SizeBytes:  contentBytes + metaSize,
+		SizeBytes:  sizeBytes,
 		Entry:      be.Entry,
 	}, nil
 }

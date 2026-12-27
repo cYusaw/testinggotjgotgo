@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -446,6 +447,160 @@ func TestSelectBackup_RejectsMalformedHyphenSelectors(t *testing.T) {
 		var selErr *InvalidBackupSelectorError
 		if !errors.As(err, &selErr) || selErr.Reason == "" {
 			t.Fatalf("selector %q: expected syntax InvalidBackupSelectorError with Reason, got %v", bad, err)
+		}
+	}
+}
+
+func TestPlanSkillBackupPrune_SkipsMeasureDir(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	baseTime := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	entry := schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: testLibTimeStr,
+	}
+
+	var newestDir string
+
+	for i := range DefaultBackupRetention + 2 {
+		dirPath, _ := seedBackup(
+			t,
+			homeDir,
+			testLibSkillAlpha,
+			baseTime.Add(time.Duration(i)*time.Minute),
+			schema.ReasonUpdate,
+			entry,
+			strings.Repeat("payload-", 128),
+		)
+		newestDir = dirPath
+	}
+
+	victims, err := planSkillBackupPrune(homeDir, testLibSkillAlpha, DefaultBackupRetention, newestDir)
+	if err != nil {
+		t.Fatalf("planSkillBackupPrune: %v", err)
+	}
+
+	if len(victims) != 2 {
+		t.Fatalf("len(victims) = %d, want 2", len(victims))
+	}
+
+	// planSkillBackupPrune skips measureDir, so FileCount and SizeBytes remain zero.
+	for _, v := range victims {
+		if v.FileCount != 0 || v.SizeBytes != 0 {
+			t.Fatalf("expected measureDir to be skipped (FileCount=0, SizeBytes=0), got %+v", v)
+		}
+	}
+
+	// User-invoked PruneBackups must still compute accurate FreedBytes.
+	pruneRes, err := PruneBackups(testCtx(t), PruneOptions{
+		HomeDir: homeDir,
+		Skill:   testLibSkillAlpha,
+		DryRun:  true,
+	})
+	if err != nil {
+		t.Fatalf("PruneBackups(DryRun): %v", err)
+	}
+
+	if pruneRes.DeletedCount != 2 || pruneRes.FreedBytes <= 0 {
+		t.Fatalf("expected accurate FreedBytes > 0 for 2 victims, got DeletedCount=%d FreedBytes=%d", pruneRes.DeletedCount, pruneRes.FreedBytes)
+	}
+}
+
+func BenchmarkSwapStoreEntry_AutoPruneDeferred(b *testing.B) {
+	homeDir := b.TempDir()
+	skill := testLibSkillAlpha
+	storePath := SkillStorePath(homeDir, skill)
+	writeBenchSkillDir(b, storePath, skill, 10)
+
+	lf := schema.NewLockFile()
+	lf.Skills[skill] = schema.LockEntry{
+		Kind:        schema.KindAuthored,
+		ContentHash: testLibHashABC,
+		InstalledAt: testLibTimeStr,
+		UpdatedAt:   testLibTimeStr,
+	}
+
+	baseTime := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+
+	// Pre-seed DefaultBackupRetention backups with nested files so each swap
+	// triggers auto-prune planning while SwapStoreEntry is timed.
+	for i := range DefaultBackupRetention {
+		dirPath, _, err := AllocateBackupDir(homeDir, skill, baseTime.Add(time.Duration(i)*time.Minute))
+		if err != nil {
+			b.Fatalf("AllocateBackupDir: %v", err)
+		}
+
+		be := &schema.BackupEntry{
+			SchemaVersion: schema.CurrentSchemaVersion,
+			Skill:         skill,
+			Reason:        schema.ReasonUpdate,
+			BackedUpAt:    baseTime.Add(time.Duration(i) * time.Minute).Format(time.RFC3339),
+			Entry:         lf.Skills[skill],
+		}
+		if err := schema.SaveBackupEntry(filepath.Join(dirPath, lockEntryName), homeDir, be); err != nil {
+			b.Fatalf("SaveBackupEntry: %v", err)
+		}
+
+		writeBenchSkillDir(b, filepath.Join(dirPath, backupContent), skill, 50)
+	}
+
+	b.ResetTimer()
+
+	for i := range b.N {
+		b.StopTimer()
+
+		stage, err := NewStageDir(homeDir)
+		if err != nil {
+			b.Fatalf("NewStageDir: %v", err)
+		}
+
+		stagedSkill := filepath.Join(stage.Path, "skill")
+		writeBenchSkillDir(b, stagedSkill, skill, 10)
+		existing := lf.Skills[skill]
+		swapNow := baseTime.Add(time.Duration(DefaultBackupRetention+i+1) * time.Minute)
+
+		b.StartTimer()
+
+		res, err := SwapStoreEntry(SwapRequest{
+			HomeDir:       homeDir,
+			Skill:         skill,
+			StagedDir:     stagedSkill,
+			TargetKind:    schema.KindAuthored,
+			BackupReason:  schema.ReasonUpdate,
+			ExistingEntry: &existing,
+			NewEntry:      existing,
+			Now:           swapNow,
+		}, lf)
+
+		b.StopTimer()
+
+		if err != nil {
+			b.Fatalf("SwapStoreEntry: %v", err)
+		}
+
+		_ = res.Deferred.Cleanup()
+		_ = stage.Cleanup()
+	}
+}
+
+func writeBenchSkillDir(b *testing.B, dir, name string, extraFiles int) {
+	b.Helper()
+
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		b.Fatalf("mkdir %s: %v", dir, err)
+	}
+
+	content := "---\nname: " + name + "\ndescription: bench\n---\n"
+	if err := os.WriteFile(filepath.Join(dir, skillMDFilename), []byte(content), 0o600); err != nil {
+		b.Fatalf("write SKILL.md: %v", err)
+	}
+
+	for i := range extraFiles {
+		p := filepath.Join(dir, fmt.Sprintf("file-%03d.txt", i))
+		if err := os.WriteFile(p, []byte("benchmark payload"), 0o600); err != nil {
+			b.Fatalf("write %s: %v", p, err)
 		}
 	}
 }

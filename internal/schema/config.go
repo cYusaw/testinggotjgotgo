@@ -7,6 +7,7 @@
 package schema
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 	"fmt"
 	"math"
@@ -144,7 +145,7 @@ func decodeConfigField(path, key string, raw jsontext.Value, cfg *Config) error 
 
 		cfg.Profiles = profiles
 	default:
-		cfg.extra[key] = raw
+		cfg.extra[key] = bytes.Clone(raw)
 	}
 
 	return nil
@@ -221,7 +222,7 @@ func decodeTokenBudgetConfig(path string, raw jsontext.Value) (*TokenBudgetConfi
 			continue
 		}
 
-		tb.extra[key] = val
+		tb.extra[key] = bytes.Clone(val)
 	}
 
 	return tb, nil
@@ -283,7 +284,7 @@ func decodeLintField(path, key string, val jsontext.Value, lc *LintConfig) error
 
 		lc.IgnoreRules = &normalized
 	default:
-		lc.extra[key] = val
+		lc.extra[key] = bytes.Clone(val)
 	}
 
 	return nil
@@ -337,14 +338,15 @@ func SaveConfig(path string, cfg *Config) error {
 	)
 }
 
-// encodeConfigMap builds the raw JSON map for cfg, starting from preserved
+// encodeConfigMap builds the JSON map for cfg, starting from preserved
 // unknown keys and overlaying only explicitly configured fields.
-func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
-	obj := cloneExtraMap(cfg.extra)
-
-	if err := setRawField(obj, schemaVersionKey, CurrentSchemaVersion); err != nil {
+func encodeConfigMap(cfg *Config) (map[string]any, error) {
+	obj, err := copyCanonicalExtra(cfg.extra)
+	if err != nil {
 		return nil, err
 	}
+
+	obj[schemaVersionKey] = CurrentSchemaVersion
 
 	if err := encodeConfigScalars(obj, cfg); err != nil {
 		return nil, err
@@ -358,9 +360,7 @@ func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
 			return nil, err
 		}
 
-		if err := setRawField(obj, "tokenBudget", tbObj); err != nil {
-			return nil, err
-		}
+		obj["tokenBudget"] = tbObj
 	}
 
 	if !cfg.Lint.IsEmpty() {
@@ -369,9 +369,7 @@ func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
 			return nil, err
 		}
 
-		if err := setRawField(obj, "lint", lintObj); err != nil {
-			return nil, err
-		}
+		obj["lint"] = lintObj
 	}
 
 	if cfg.Profiles != nil {
@@ -380,9 +378,7 @@ func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
 			return nil, err
 		}
 
-		if err := setRawField(obj, profilesFieldKey, profiles); err != nil {
-			return nil, err
-		}
+		obj[profilesFieldKey] = profiles
 	}
 
 	return obj, nil
@@ -390,16 +386,14 @@ func encodeConfigMap(cfg *Config) (map[string]jsontext.Value, error) {
 
 // encodeConfigScalars validates and encodes non-nil top-level scalar/array
 // overrides into obj.
-func encodeConfigScalars(obj map[string]jsontext.Value, cfg *Config) error {
+func encodeConfigScalars(obj map[string]any, cfg *Config) error {
 	if cfg.DefaultTargets != nil {
 		normTargets, err := validateConfigTargetPaths(*cfg.DefaultTargets)
 		if err != nil {
 			return err
 		}
 
-		if err := setRawField(obj, KeyDefaultTargets, normTargets); err != nil {
-			return err
-		}
+		obj[KeyDefaultTargets] = normTargets
 	}
 
 	if cfg.IgnoreMode != nil {
@@ -407,15 +401,11 @@ func encodeConfigScalars(obj map[string]jsontext.Value, cfg *Config) error {
 			return fmt.Errorf("%w: invalid %s %q", ErrInvalidConfigVal, KeyIgnoreMode, *cfg.IgnoreMode)
 		}
 
-		if err := setRawField(obj, KeyIgnoreMode, *cfg.IgnoreMode); err != nil {
-			return err
-		}
+		obj[KeyIgnoreMode] = *cfg.IgnoreMode
 	}
 
 	if cfg.Editor != nil {
-		if err := setRawField(obj, KeyEditor, *cfg.Editor); err != nil {
-			return err
-		}
+		obj[KeyEditor] = *cfg.Editor
 	}
 
 	return nil
@@ -455,17 +445,18 @@ func validateProfileMap(src map[string][]string) (map[string][]string, error) {
 
 // encodeTokenBudgetMap validates and serializes tb while preserving its
 // unknown sibling keys.
-func encodeTokenBudgetMap(tb *TokenBudgetConfig) (map[string]jsontext.Value, error) {
-	obj := cloneExtraMap(tb.extra)
+func encodeTokenBudgetMap(tb *TokenBudgetConfig) (map[string]any, error) {
+	obj, err := copyCanonicalExtra(tb.extra)
+	if err != nil {
+		return nil, err
+	}
 
 	if tb.MaxMetadataTokens != nil {
 		if *tb.MaxMetadataTokens <= 0 {
 			return nil, fmt.Errorf("%w: %s must be a positive integer", ErrInvalidConfigVal, KeyMaxMetadataTokens)
 		}
 
-		if err := setRawField(obj, "maxMetadataTokens", *tb.MaxMetadataTokens); err != nil {
-			return nil, err
-		}
+		obj["maxMetadataTokens"] = *tb.MaxMetadataTokens
 	}
 
 	return obj, nil
@@ -473,8 +464,11 @@ func encodeTokenBudgetMap(tb *TokenBudgetConfig) (map[string]jsontext.Value, err
 
 // encodeLintMap validates and serializes lc while preserving its unknown
 // sibling keys and sorting/deduplicating ignoreRules.
-func encodeLintMap(lc *LintConfig) (map[string]jsontext.Value, error) {
-	obj := cloneExtraMap(lc.extra)
+func encodeLintMap(lc *LintConfig) (map[string]any, error) {
+	obj, err := copyCanonicalExtra(lc.extra)
+	if err != nil {
+		return nil, err
+	}
 
 	if err := encodeLintPositiveInt(obj, "maxDescriptionChars", KeyMaxDescriptionChars, lc.MaxDescriptionChars); err != nil {
 		return nil, err
@@ -490,9 +484,7 @@ func encodeLintMap(lc *LintConfig) (map[string]jsontext.Value, error) {
 			return nil, fmt.Errorf("%w: %s must be in (0, 1]", ErrInvalidConfigVal, KeyOverlapThreshold)
 		}
 
-		if err := setRawField(obj, "overlapThreshold", f); err != nil {
-			return nil, err
-		}
+		obj["overlapThreshold"] = f
 	}
 
 	if lc.IgnoreRules != nil {
@@ -502,15 +494,13 @@ func encodeLintMap(lc *LintConfig) (map[string]jsontext.Value, error) {
 			}
 		}
 
-		if err := setRawField(obj, "ignoreRules", normalizeSortedUnique(*lc.IgnoreRules)); err != nil {
-			return nil, err
-		}
+		obj["ignoreRules"] = normalizeSortedUnique(*lc.IgnoreRules)
 	}
 
 	return obj, nil
 }
 
-func encodeLintPositiveInt(obj map[string]jsontext.Value, field, key string, val *int) error {
+func encodeLintPositiveInt(obj map[string]any, field, key string, val *int) error {
 	if val == nil {
 		return nil
 	}
@@ -519,5 +509,7 @@ func encodeLintPositiveInt(obj map[string]jsontext.Value, field, key string, val
 		return fmt.Errorf("%w: %s must be a positive integer", ErrInvalidConfigVal, key)
 	}
 
-	return setRawField(obj, field, *val)
+	obj[field] = *val
+
+	return nil
 }

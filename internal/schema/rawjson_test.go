@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -398,5 +399,190 @@ func TestSaveConfigLoadedV0ToNewPathOrAlreadyMigratedSkipsBogusBackup(t *testing
 	entries, err := os.ReadDir(filepath.Join(home, "backups"))
 	if err == nil && len(entries) > 0 {
 		t.Errorf("expected no pre-migration backup when disk is already v1, got %d entries", len(entries))
+	}
+}
+
+func TestGuardWriteVersionValidationCases(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantErr error
+	}{
+		{name: "empty", raw: "", wantErr: ErrCorruptJSON},
+		{name: "whitespace", raw: "  \n\t ", wantErr: ErrCorruptJSON},
+		{name: "array", raw: `[]`, wantErr: ErrCorruptJSON},
+		{name: "null", raw: `null`, wantErr: ErrCorruptJSON},
+		{name: "truncated", raw: `{"schemaVersion": 1, "skills": {`, wantErr: ErrCorruptJSON},
+		{name: "trailing_object", raw: `{"schemaVersion": 1} {}`, wantErr: ErrCorruptJSON},
+		{name: "trailing_garbage", raw: `{"schemaVersion": 1} junk`, wantErr: ErrCorruptJSON},
+		{name: "duplicate_key", raw: `{"schemaVersion": 1, "schemaVersion": 1}`, wantErr: ErrCorruptJSON},
+		{name: "duplicate_nested_key", raw: `{"schemaVersion": 1, "a": {"x": 1, "x": 2}}`, wantErr: ErrCorruptJSON},
+		{name: "missing_version", raw: `{"skills": {}}`, wantErr: ErrCorruptJSON},
+		{name: "null_version", raw: `{"schemaVersion": null}`, wantErr: ErrCorruptJSON},
+		{name: "negative_version", raw: `{"schemaVersion": -1}`, wantErr: ErrCorruptJSON},
+		{name: "float_version", raw: `{"schemaVersion": 1.5}`, wantErr: ErrCorruptJSON},
+		{name: "string_version", raw: `{"schemaVersion": "1"}`, wantErr: ErrCorruptJSON},
+		{name: "newer_version", raw: `{"schemaVersion": 2, "skills": {}}`, wantErr: ErrUnsupportedSchemaVersion},
+		{name: "newer_version_corrupt_tail", raw: `{"schemaVersion": 2, "broken": `, wantErr: ErrCorruptJSON},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "doc.json")
+			mustWriteFile(t, path, tc.raw, 0o600)
+
+			_, _, err := guardWriteVersion(path, CurrentSchemaVersion)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("guardWriteVersion(%s) err = %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestGuardWriteVersionAcceptsValidDocuments(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantVer int
+	}{
+		{
+			name:    "v0_first_key",
+			raw:     `{"schemaVersion": 0, "skills": {"alpha": {"kind": "git"}}}`,
+			wantVer: 0,
+		},
+		{
+			name:    "v1_last_key_after_nested_payload",
+			raw:     `{"skills": {"alpha": {"kind": "git", "nested": [1, {"b": 2}]}}, "schemaVersion": 1}` + "\n",
+			wantVer: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "doc.json")
+			mustWriteFile(t, path, tc.raw, 0o600)
+
+			gotVer, exists, err := guardWriteVersion(path, CurrentSchemaVersion)
+			if err != nil {
+				t.Fatalf("guardWriteVersion(%s) unexpected err = %v", tc.name, err)
+			}
+
+			if !exists {
+				t.Fatalf("guardWriteVersion(%s) exists = false, want true", tc.name)
+			}
+
+			if gotVer != tc.wantVer {
+				t.Fatalf("guardWriteVersion(%s) version = %d, want %d", tc.name, gotVer, tc.wantVer)
+			}
+		})
+	}
+}
+
+func makeBenchmarkLockFile(entries int) *LockFile {
+	lf := NewLockFile()
+	for i := range entries {
+		name := fmt.Sprintf("skill-%03d", i)
+		lf.Skills[name] = LockEntry{
+			Kind:         KindGit,
+			Source:       fmt.Sprintf("https://github.com/acme/skills-%03d.git", i),
+			Subpath:      "skills/" + name,
+			Ref:          "v1.0.0",
+			Pinned:       i%2 == 0,
+			Commit:       "0123456789abcdef0123456789abcdef01234567",
+			OriginalName: name,
+			ContentHash:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			InstalledAt:  "2026-12-17T10:00:00Z",
+			UpdatedAt:    "2026-12-17T10:15:30Z",
+		}
+	}
+
+	return lf
+}
+
+func makeBenchmarkManifest(entries int) *Manifest {
+	mode := IgnoreModeExclude
+	m := NewManifest()
+	m.IgnoreMode = &mode
+	m.Targets = []string{".agents/skills", testTargetCursor}
+	m.Profiles = []string{"core", "backend"}
+	m.ProfileSnapshots = map[string][]string{
+		"core":    {"skill-000", "skill-001", "skill-002"},
+		"backend": {"skill-003", "skill-004", "skill-005"},
+	}
+
+	for i := range entries {
+		name := fmt.Sprintf("skill-%03d", i)
+		m.Enabled = append(m.Enabled, name)
+		m.Sources[name] = SourceEntry{
+			Source:  fmt.Sprintf("https://github.com/acme/skills-%03d.git", i),
+			Subpath: "skills/" + name,
+			Ref:     "v1.0.0",
+		}
+	}
+
+	return m
+}
+
+func BenchmarkSaveLockFile(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "lock.json")
+	lf := makeBenchmarkLockFile(300)
+
+	if err := SaveLockFile(path, lf); err != nil {
+		b.Fatalf("seed SaveLockFile: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if err := SaveLockFile(path, lf); err != nil {
+			b.Fatalf("SaveLockFile: %v", err)
+		}
+	}
+}
+
+func BenchmarkSaveManifest(b *testing.B) {
+	dir := b.TempDir()
+	homeDir := b.TempDir()
+	path := filepath.Join(dir, "ars.json")
+	m := makeBenchmarkManifest(300)
+
+	if err := SaveManifest(path, homeDir, m); err != nil {
+		b.Fatalf("seed SaveManifest: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if err := SaveManifest(path, homeDir, m); err != nil {
+			b.Fatalf("SaveManifest: %v", err)
+		}
+	}
+}
+
+func BenchmarkGuardWriteVersion(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "lock.json")
+	lf := makeBenchmarkLockFile(300)
+
+	if err := SaveLockFile(path, lf); err != nil {
+		b.Fatalf("seed SaveLockFile: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for b.Loop() {
+		if _, _, err := guardWriteVersion(path, CurrentSchemaVersion); err != nil {
+			b.Fatalf("guardWriteVersion: %v", err)
+		}
 	}
 }

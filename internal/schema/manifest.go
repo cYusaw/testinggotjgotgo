@@ -149,7 +149,7 @@ func decodeManifestField(path, key string, raw jsontext.Value, m *Manifest) erro
 
 		m.ProfileSnapshots = snapshots
 	default:
-		m.extra[key] = raw
+		m.extra[key] = bytes.Clone(raw)
 	}
 
 	return nil
@@ -303,7 +303,7 @@ func decodeSourceObject(path, skill string, raw jsontext.Value) (SourceEntry, er
 				return SourceEntry{}, err
 			}
 		default:
-			entry.extra[key] = val
+			entry.extra[key] = bytes.Clone(val)
 		}
 	}
 
@@ -546,23 +546,22 @@ func SaveManifest(path, homeDir string, m *Manifest) error {
 	return nil
 }
 
-// encodeManifestMap builds the raw JSON map for m, validating ignoreMode,
+// encodeManifestMap builds the JSON map for m, validating ignoreMode,
 // targets, and sources while preserving unknown top-level and per-source keys.
-func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
-	obj := cloneExtraMap(m.extra)
-
-	if err := setRawField(obj, schemaVersionKey, CurrentSchemaVersion); err != nil {
+func encodeManifestMap(m *Manifest) (map[string]any, error) {
+	obj, err := copyCanonicalExtra(m.extra)
+	if err != nil {
 		return nil, err
 	}
+
+	obj[schemaVersionKey] = CurrentSchemaVersion
 
 	if m.IgnoreMode != nil {
 		if !IsValidIgnoreMode(*m.IgnoreMode) {
 			return nil, fmt.Errorf("%w: invalid ignoreMode %q", ErrInvalidConfigVal, *m.IgnoreMode)
 		}
 
-		if err := setRawField(obj, KeyIgnoreMode, *m.IgnoreMode); err != nil {
-			return nil, err
-		}
+		obj[KeyIgnoreMode] = *m.IgnoreMode
 	}
 
 	if err := encodeManifestSlices(obj, m); err != nil {
@@ -574,25 +573,21 @@ func encodeManifestMap(m *Manifest) (map[string]jsontext.Value, error) {
 		return nil, err
 	}
 
-	if err := setRawField(obj, "sources", sourcesMap); err != nil {
-		return nil, err
-	}
+	obj["sources"] = sourcesMap
 
 	snapshots, err := validateProfileMap(m.ProfileSnapshots)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := setRawField(obj, "profileSnapshots", snapshots); err != nil {
-		return nil, err
-	}
+	obj["profileSnapshots"] = snapshots
 
 	return obj, nil
 }
 
 // encodeManifestSlices validates and encodes the targets, profiles, enabled,
 // and disabled slices of m into obj.
-func encodeManifestSlices(obj map[string]jsontext.Value, m *Manifest) error {
+func encodeManifestSlices(obj map[string]any, m *Manifest) error {
 	normTargets, err := validateTargetPaths(m.Targets)
 	if err != nil {
 		return fmt.Errorf("encode targets: %w", err)
@@ -613,21 +608,10 @@ func encodeManifestSlices(obj map[string]jsontext.Value, m *Manifest) error {
 		return err
 	}
 
-	sliceFields := []struct {
-		key string
-		val []string
-	}{
-		{key: "targets", val: normTargets},
-		{key: profilesFieldKey, val: profiles},
-		{key: "enabled", val: enabled},
-		{key: "disabled", val: disabled},
-	}
-
-	for _, f := range sliceFields {
-		if err := setRawField(obj, f.key, f.val); err != nil {
-			return err
-		}
-	}
+	obj["targets"] = normTargets
+	obj[profilesFieldKey] = profiles
+	obj["enabled"] = enabled
+	obj["disabled"] = disabled
 
 	return nil
 }
@@ -646,8 +630,8 @@ func validateIdentifierSlice(field string, items []string, validate func(string)
 
 // encodeManifestSources normalizes and encodes every entry in sources in sorted
 // skill-name order.
-func encodeManifestSources(sources map[string]SourceEntry) (map[string]map[string]jsontext.Value, error) {
-	sourcesMap := make(map[string]map[string]jsontext.Value, len(sources))
+func encodeManifestSources(sources map[string]SourceEntry) (map[string]map[string]any, error) {
+	sourcesMap := make(map[string]map[string]any, len(sources))
 	for _, skill := range sortedMapKeys(sources) {
 		if err := naming.ValidateSkillName(skill); err != nil {
 			return nil, fmt.Errorf("%w: invalid sources key %q: %w", ErrInvalidConfigVal, skill, err)
@@ -671,23 +655,20 @@ func encodeManifestSources(sources map[string]SourceEntry) (map[string]map[strin
 
 // encodeSourceEntry serializes a normalized SourceEntry as a split object,
 // omitting empty subpath/ref fields while retaining preserved unknown keys.
-func encodeSourceEntry(entry SourceEntry) (map[string]jsontext.Value, error) {
-	obj := cloneExtraMap(entry.extra)
-
-	if err := setRawField(obj, "source", entry.Source); err != nil {
+func encodeSourceEntry(entry SourceEntry) (map[string]any, error) {
+	obj, err := copyCanonicalExtra(entry.extra)
+	if err != nil {
 		return nil, err
 	}
 
+	obj["source"] = entry.Source
+
 	if entry.Subpath != "" {
-		if err := setRawField(obj, "subpath", entry.Subpath); err != nil {
-			return nil, err
-		}
+		obj["subpath"] = entry.Subpath
 	}
 
 	if entry.Ref != "" {
-		if err := setRawField(obj, "ref", entry.Ref); err != nil {
-			return nil, err
-		}
+		obj["ref"] = entry.Ref
 	}
 
 	return obj, nil

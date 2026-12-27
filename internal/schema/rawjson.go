@@ -18,6 +18,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -232,7 +233,7 @@ func saveLibraryJSONDocument(
 	path string,
 	label string,
 	schemaVersion int,
-	obj map[string]jsontext.Value,
+	obj map[string]any,
 ) error {
 	onDiskVersion, exists, err := guardWriteVersion(path, schemaVersion)
 	if err != nil {
@@ -261,8 +262,9 @@ func saveLibraryJSONDocument(
 	return nil
 }
 
-// decodeJSONObject parses data as a non-empty top-level JSON object and clones
-// each raw field value so retained unknown keys do not pin the full file buffer.
+// decodeJSONObject parses data as a non-empty top-level JSON object. Callers
+// that retain unknown jsontext.Value entries in extra must clone those values
+// so they do not pin the full file buffer.
 func decodeJSONObject(path string, data []byte) (map[string]jsontext.Value, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
@@ -282,32 +284,14 @@ func decodeJSONObject(path string, data []byte) (map[string]jsontext.Value, erro
 		return nil, fmt.Errorf("%s: %w: expected top-level JSON object", path, ErrCorruptJSON)
 	}
 
-	// Clone each slice so retained unknown jsontext.Value entries do not alias
-	// or retain the entire raw file byte slice.
-	out := make(map[string]jsontext.Value, len(raw))
-	for k, v := range raw {
-		out[k] = bytes.Clone(v)
-	}
-
-	return out, nil
+	return raw, nil
 }
 
-// encodeJSONObject recursively canonicalizes nested unknown JSON values and
-// marshals obj deterministically with 2-space indentation and a trailing newline.
-func encodeJSONObject(obj map[string]jsontext.Value) ([]byte, error) {
-	// json.Deterministic(true) sorts map keys at the top level, but does not
-	// re-sort keys inside opaque jsontext.Value blobs, so normalize recursively.
-	canonical := make(map[string]jsontext.Value, len(obj))
-	for k, v := range obj {
-		norm, err := canonicalizeRawValue(v)
-		if err != nil {
-			return nil, fmt.Errorf("canonicalize field %q: %w", k, err)
-		}
-
-		canonical[k] = norm
-	}
-
-	data, err := json.Marshal(canonical, json.Deterministic(true), jsontext.WithIndent("  "))
+// encodeJSONObject marshals obj deterministically in a single pass with
+// 2-space indentation and a trailing newline. Unknown jsontext.Value entries
+// copied via copyCanonicalExtra are already canonicalized.
+func encodeJSONObject(obj map[string]any) ([]byte, error) {
+	data, err := json.Marshal(obj, json.Deterministic(true), jsontext.WithIndent("  "))
 	if err != nil {
 		return nil, fmt.Errorf("encode JSON object: %w", err)
 	}
@@ -382,16 +366,6 @@ func canonicalizeRawArray(raw jsontext.Value) (jsontext.Value, error) {
 	return jsontext.Value(data), nil
 }
 
-// marshalRawValue marshals v into a deterministic jsontext.Value.
-func marshalRawValue(v any) (jsontext.Value, error) {
-	data, err := json.Marshal(v, json.Deterministic(true))
-	if err != nil {
-		return nil, fmt.Errorf("marshal JSON field: %w", err)
-	}
-
-	return jsontext.Value(data), nil
-}
-
 // isJSONNull reports whether raw holds the JSON literal null.
 func isJSONNull(raw jsontext.Value) bool {
 	return raw.Kind() == 'n'
@@ -453,6 +427,11 @@ func checkSchemaVersion(path string, obj map[string]jsontext.Value) (int, error)
 		return 0, fmt.Errorf("%s: %w: missing %q", path, ErrCorruptJSON, schemaVersionKey)
 	}
 
+	return parseSchemaVersionValue(path, raw)
+}
+
+// parseSchemaVersionValue validates a raw JSON value for schemaVersion.
+func parseSchemaVersionValue(path string, raw jsontext.Value) (int, error) {
 	if isJSONNull(raw) {
 		return 0, fmt.Errorf("%s: %w: %q must not be null", path, ErrCorruptJSON, schemaVersionKey)
 	}
@@ -509,22 +488,111 @@ func guardWriteVersion(path string, version int) (int, bool, error) {
 		return 0, false, fmt.Errorf("%s: %w: refusing to overwrite non-regular file", path, ErrCorruptJSON)
 	}
 
-	existing, err := os.ReadFile(path) //nolint:gosec // path is a validated regular library or project JSON path
+	f, err := os.Open(path) //nolint:gosec // path is a validated regular library or project JSON path
 	if err != nil {
 		return 0, false, fmt.Errorf("read %s before write: %w", path, err)
 	}
 
-	obj, err := decodeJSONObject(path, existing)
-	if err != nil {
-		return 0, false, err
-	}
+	defer func() { _ = f.Close() }()
 
-	onDiskVersion, err := checkSchemaVersion(path, obj)
+	onDiskVersion, err := streamSchemaVersion(path, f)
 	if err != nil {
 		return 0, false, err
 	}
 
 	return onDiskVersion, true, nil
+}
+
+// streamSchemaVersion streams a top-level JSON object from r, validating its
+// syntax (including duplicate keys and trailing data) and extracting
+// schemaVersion without allocating copies of unrelated top-level values.
+func streamSchemaVersion(path string, r io.Reader) (int, error) {
+	dec := jsontext.NewDecoder(r)
+
+	tok, err := dec.ReadToken()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return 0, fmt.Errorf("%s: %w: empty file", path, ErrCorruptJSON)
+		}
+
+		return 0, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+	}
+
+	if tok.Kind() != '{' {
+		return 0, fmt.Errorf("%s: %w: expected top-level JSON object", path, ErrCorruptJSON)
+	}
+
+	version, seenVersion, versionErr, err := scanTopLevelSchemaVersion(path, dec)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := consumeObjectEndAndEOF(path, dec); err != nil {
+		return 0, err
+	}
+
+	if !seenVersion {
+		return 0, fmt.Errorf("%s: %w: missing %q", path, ErrCorruptJSON, schemaVersionKey)
+	}
+
+	if versionErr != nil {
+		return 0, versionErr
+	}
+
+	return version, nil
+}
+
+// scanTopLevelSchemaVersion scans top-level object fields, parsing
+// schemaVersion and skipping all other values without allocating copies.
+func scanTopLevelSchemaVersion(path string, dec *jsontext.Decoder) (int, bool, error, error) {
+	var (
+		version     int
+		seenVersion bool
+		versionErr  error
+	)
+
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return 0, false, nil, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+		}
+
+		if keyTok.String() == schemaVersionKey {
+			rawVal, err := dec.ReadValue()
+			if err != nil {
+				return 0, false, nil, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+			}
+
+			seenVersion = true
+			version, versionErr = parseSchemaVersionValue(path, rawVal)
+
+			continue
+		}
+
+		if err := dec.SkipValue(); err != nil {
+			return 0, false, nil, fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+		}
+	}
+
+	return version, seenVersion, versionErr, nil
+}
+
+// consumeObjectEndAndEOF reads the closing '}' of a top-level object and
+// ensures no trailing tokens follow.
+func consumeObjectEndAndEOF(path string, dec *jsontext.Decoder) error {
+	if _, err := dec.ReadToken(); err != nil {
+		return fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+	}
+
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return fmt.Errorf("%s: %w: unexpected trailing data", path, ErrCorruptJSON)
+		}
+
+		return fmt.Errorf("%s: %w: %w", path, ErrCorruptJSON, err)
+	}
+
+	return nil
 }
 
 // migrationSourceVersion determines whether a pre-migration backup is required
@@ -553,16 +621,25 @@ func cloneExtraMap(src map[string]jsontext.Value) map[string]jsontext.Value {
 	return out
 }
 
-// setRawField marshals v deterministically and stores it under key in obj.
-func setRawField(obj map[string]jsontext.Value, key string, v any) error {
-	raw, err := marshalRawValue(v)
-	if err != nil {
-		return fmt.Errorf("encode field %q: %w", key, err)
+// copyCanonicalExtra copies preserved unknown JSON values from src into a
+// non-nil map[string]any, recursively canonicalizing only those raw values so
+// nested unknown objects keep deterministic key ordering.
+func copyCanonicalExtra(src map[string]jsontext.Value) (map[string]any, error) {
+	if len(src) == 0 {
+		return map[string]any{}, nil
 	}
 
-	obj[key] = raw
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		norm, err := canonicalizeRawValue(v)
+		if err != nil {
+			return nil, fmt.Errorf("canonicalize field %q: %w", k, err)
+		}
 
-	return nil
+		out[k] = norm
+	}
+
+	return out, nil
 }
 
 // normalizeSortedUnique returns a sorted, deduplicated copy of items. Empty
@@ -588,9 +665,9 @@ func sortedMapKeys[V any](m map[string]V) []string {
 func encodeEntryMap[V any](
 	entries map[string]V,
 	label string,
-	encode func(V) (map[string]jsontext.Value, error),
-) (map[string]map[string]jsontext.Value, error) {
-	out := make(map[string]map[string]jsontext.Value, len(entries))
+	encode func(V) (map[string]any, error),
+) (map[string]map[string]any, error) {
+	out := make(map[string]map[string]any, len(entries))
 	for _, key := range sortedMapKeys(entries) {
 		entryObj, err := encode(entries[key])
 		if err != nil {

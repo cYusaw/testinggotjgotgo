@@ -5,6 +5,7 @@
 package schema
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 )
 
@@ -62,7 +63,7 @@ func LoadProjectsFile(path string) (*ProjectsFile, error) {
 			continue
 		}
 
-		pf.extra[key] = raw
+		pf.extra[key] = bytes.Clone(raw)
 	}
 
 	return pf, nil
@@ -75,19 +76,19 @@ func SaveProjectsFile(path string, pf *ProjectsFile) error {
 		pf = NewProjectsFile()
 	}
 
-	obj := cloneExtraMap(pf.extra)
-	if err := setRawField(obj, schemaVersionKey, CurrentSchemaVersion); err != nil {
+	obj, err := copyCanonicalExtra(pf.extra)
+	if err != nil {
 		return err
 	}
+
+	obj[schemaVersionKey] = CurrentSchemaVersion
 
 	projectsMap, err := encodeEntryMap(pf.Projects, "project entry", encodeProjectEntry)
 	if err != nil {
 		return err
 	}
 
-	if err := setRawField(obj, "projects", projectsMap); err != nil {
-		return err
-	}
+	obj["projects"] = projectsMap
 
 	return saveLibraryJSONDocument(
 		path,
@@ -123,7 +124,7 @@ func decodeProjectsMap(path string, raw jsontext.Value) (map[string]ProjectEntry
 				continue
 			}
 
-			entry.extra[key] = val
+			entry.extra[key] = bytes.Clone(val)
 		}
 
 		projects[projPath] = entry
@@ -134,13 +135,14 @@ func decodeProjectsMap(path string, raw jsontext.Value) (map[string]ProjectEntry
 
 // encodeProjectEntry serializes a ProjectEntry, omitting an empty lastSynced
 // field while retaining any preserved unknown keys.
-func encodeProjectEntry(entry ProjectEntry) (map[string]jsontext.Value, error) {
-	obj := cloneExtraMap(entry.extra)
+func encodeProjectEntry(entry ProjectEntry) (map[string]any, error) {
+	obj, err := copyCanonicalExtra(entry.extra)
+	if err != nil {
+		return nil, err
+	}
 
 	if entry.LastSynced != "" {
-		if err := setRawField(obj, "lastSynced", entry.LastSynced); err != nil {
-			return nil, err
-		}
+		obj["lastSynced"] = entry.LastSynced
 	}
 
 	return obj, nil

@@ -938,6 +938,65 @@ func TestTrackedPaths_RejectsUnsafePaths(t *testing.T) {
 	}
 }
 
+func TestRunGit_DisablesCoreFSMonitor(t *testing.T) {
+	t.Parallel()
+
+	workDir := createTestWorkingRepo(t)
+	skillDir := filepath.Join(workDir, ".agents", "skills", "demo")
+
+	if err := os.MkdirAll(skillDir, 0o750); err != nil {
+		t.Fatalf("mkdir skill dir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# demo\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	runTestGit(t, workDir, "add", ".agents/skills/demo/SKILL.md")
+	runTestGit(t, workDir, "commit", "-m", "add demo skill")
+
+	canaryPath := filepath.Join(t.TempDir(), "fsmonitor-canary")
+	fsmonitorCmd := fmt.Sprintf("sh -c 'printf MARKER > \"$1\"' _ %q", canaryPath)
+	runTestGit(t, workDir, "config", "core.fsmonitor", fsmonitorCmd)
+
+	ctx := testCtx(t)
+
+	tracked, err := gitx.TrackedPaths(ctx, workDir, []string{".agents/skills/demo"})
+	if err != nil {
+		t.Fatalf("TrackedPaths error: %v", err)
+	}
+
+	wantTracked := []string{".agents/skills/demo"}
+	if !slices.Equal(tracked, wantTracked) {
+		t.Errorf("TrackedPaths() = %v, want %v", tracked, wantTracked)
+	}
+
+	root, ok := gitx.RepoRoot(ctx, workDir)
+	if !ok || evalClean(t, root) != evalClean(t, workDir) {
+		t.Errorf("RepoRoot() = (%q, %v), want (%q, true)", root, ok, workDir)
+	}
+
+	excludePath, isLinked, inGit, err := gitx.ExcludeInfo(ctx, workDir)
+	if err != nil {
+		t.Fatalf("ExcludeInfo error: %v", err)
+	}
+
+	wantExclude := filepath.Join(evalClean(t, workDir), ".git", "info", "exclude")
+	if !inGit || isLinked || evalClean(t, excludePath) != wantExclude {
+		t.Errorf(
+			"ExcludeInfo() = (path=%q, linked=%v, inGit=%v), want (path=%q, linked=false, inGit=true)",
+			excludePath,
+			isLinked,
+			inGit,
+			wantExclude,
+		)
+	}
+
+	if _, statErr := os.Stat(canaryPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("core.fsmonitor executed: canary %q stat err = %v, want os.ErrNotExist", canaryPath, statErr)
+	}
+}
+
 type testRepoCommits struct {
 	firstCommit   string
 	middleCommit  string

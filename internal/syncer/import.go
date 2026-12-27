@@ -217,22 +217,28 @@ func enrichReplacedImportProjects(homeDir string, res *library.ImportResult) {
 		return
 	}
 
+	refIdx, refErr := project.LoadReferenceIndex(homeDir, cfg)
+	if refErr != nil {
+		for i := range res.Skills {
+			if res.Skills[i].Status != library.ImportStatusReplaced {
+				continue
+			}
+
+			res.Warnings = append(
+				res.Warnings,
+				fmt.Sprintf("Could not check projects referencing %q: %v", res.Skills[i].Skill, refErr),
+			)
+		}
+
+		return
+	}
+
 	for i := range res.Skills {
 		if res.Skills[i].Status != library.ImportStatusReplaced {
 			continue
 		}
 
-		affected, refErr := project.ReferencingProjects(homeDir, res.Skills[i].Skill, cfg)
-		if refErr != nil {
-			res.Warnings = append(
-				res.Warnings,
-				fmt.Sprintf("Could not check projects referencing %q: %v", res.Skills[i].Skill, refErr),
-			)
-
-			continue
-		}
-
-		res.Skills[i].AffectedProjects = affected
+		res.Skills[i].AffectedProjects = refIdx.ReferencingProjects(res.Skills[i].Skill)
 	}
 }
 

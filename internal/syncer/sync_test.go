@@ -1164,3 +1164,95 @@ func TestSync_AllProjectsReleasesLockDuringReconciliationAndBatchesRegistry(t *t
 		}
 	}
 }
+
+func TestSyncReusesLockFileWithoutHookAndReloadsWithHook(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dry-run fetch reuses loaded lockfile without reloading", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+
+		m := schema.NewManifest()
+		m.Targets = []string{schema.DefaultTarget}
+		m.Enabled = []string{testSkillAlpha}
+		m.Sources = map[string]schema.SourceEntry{
+			testSkillAlpha: {
+				Source: testAcmeRepo,
+				Ref:    "main",
+			},
+		}
+
+		manifestPath := filepath.Join(projDir, project.ManifestFilename)
+		if err := schema.SaveManifest(manifestPath, homeDir, m); err != nil {
+			t.Fatalf("save manifest: %v", err)
+		}
+
+		if err := schema.SaveLockFile(library.LockFilePath(homeDir), schema.NewLockFile()); err != nil {
+			t.Fatalf("save lock.json: %v", err)
+		}
+
+		baseFetch := makeStubFetchFunc(t, map[string]map[string]string{
+			"https://github.com/acme/skills.git": {
+				"SKILL.md": "---\nname: alpha\ndescription: Alpha skill\n---\n\n# Alpha\n",
+			},
+		})
+
+		// Corrupt lock.json during preflight fetch after loadSyncDefaults has
+		// already loaded it. Because DryRun with BeforeLockHook == nil reuses
+		// the loaded lockfile, Sync must still succeed without reloading.
+		fetchCalls := 0
+		res, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			Fetch:       true,
+			DryRun:      true,
+			FetchFunc: func(ctx context.Context, repoURL, ref, destDir string) (string, string, error) {
+				fetchCalls++
+
+				if err := os.WriteFile(library.LockFilePath(homeDir), []byte("{corrupt"), 0o600); err != nil {
+					return "", "", err
+				}
+
+				return baseFetch(ctx, repoURL, ref, destDir)
+			},
+		})
+		if err != nil {
+			t.Fatalf("dry-run sync unexpectedly reloaded lockfile: %v", err)
+		}
+
+		if fetchCalls != 1 || !res.DryRun {
+			t.Fatalf("unexpected dry-run result: fetchCalls=%d res=%+v", fetchCalls, res)
+		}
+	})
+
+	t.Run("zero-fetch sync reloads lockfile when BeforeLockHook is set", func(t *testing.T) {
+		t.Parallel()
+
+		homeDir := t.TempDir()
+		projDir := t.TempDir()
+
+		createLocalSkillInStore(t, homeDir, testSkillAlpha, "Alpha skill")
+
+		m := schema.NewManifest()
+		m.Targets = []string{schema.DefaultTarget}
+		m.Enabled = []string{testSkillAlpha}
+
+		manifestPath := filepath.Join(projDir, project.ManifestFilename)
+		if err := schema.SaveManifest(manifestPath, homeDir, m); err != nil {
+			t.Fatalf("save manifest: %v", err)
+		}
+
+		_, err := syncer.Sync(testCtx(t), syncer.SyncOptions{
+			HomeDir:     homeDir,
+			ProjectRoot: projDir,
+			BeforeLockHook: func() error {
+				return os.WriteFile(library.LockFilePath(homeDir), []byte("{corrupt"), 0o600)
+			},
+		})
+		if !errors.Is(err, schema.ErrCorruptJSON) {
+			t.Fatalf("Sync with BeforeLockHook err = %v, want ErrCorruptJSON from reload", err)
+		}
+	})
+}

@@ -30,13 +30,63 @@ type SwapRequest struct {
 	Now           time.Time
 }
 
-// SwapResult reports the backup created and any excess backups pruned during
-// SwapStoreEntry.
+// DeferredCleanup holds temporary swap-aside and excess backup directory paths
+// whose recursive removal is deferred until after the caller releases the
+// library advisory lock.
+type DeferredCleanup struct {
+	tempAsidePath string
+	pruneSkill    string
+	prunePaths    []string
+}
+
+// Cleanup removes any deferred temporary swap-aside directory and excess
+// backup directories. Callers must invoke Cleanup after releasing ~/.ars/.lock.
+// Non-fatal backup removal errors are returned as warning strings.
+func (d DeferredCleanup) Cleanup() []string {
+	if d.tempAsidePath != "" {
+		_ = os.RemoveAll(d.tempAsidePath)
+	}
+
+	if len(d.prunePaths) == 0 {
+		return nil
+	}
+
+	var warnings []string
+
+	for _, dirPath := range d.prunePaths {
+		if err := os.RemoveAll(dirPath); err != nil {
+			warnings = append(
+				warnings,
+				fmt.Sprintf("auto-prune backups for %q failed: remove backup %q: %v", d.pruneSkill, dirPath, err),
+			)
+
+			break
+		}
+	}
+
+	return warnings
+}
+
+// CleanupDeferred runs Cleanup on every entry in cleanups and returns any
+// non-fatal warning strings. Callers must invoke it after releasing ~/.ars/.lock.
+func CleanupDeferred(cleanups []DeferredCleanup) []string {
+	var warnings []string
+
+	for _, d := range cleanups {
+		warnings = append(warnings, d.Cleanup()...)
+	}
+
+	return warnings
+}
+
+// SwapResult reports the backup created, any excess backups scheduled for
+// pruning, and deferred filesystem cleanup to run after releasing the lock.
 type SwapResult struct {
 	BackupDir       string
 	BackupTimestamp string
 	PrunedBackups   []string
 	Warnings        []string
+	Deferred        DeferredCleanup
 }
 
 // vacatedStore records how an existing store entry was moved aside in step 1 so
@@ -100,21 +150,28 @@ func SwapStoreEntry(req SwapRequest, lf *schema.LockFile) (SwapResult, error) {
 		return SwapResult{}, errors.Join(fmt.Errorf("commit lock.json: %w", err), rbErr)
 	}
 
-	if vacated.tempAside && vacated.movedTo != "" {
-		_ = os.RemoveAll(vacated.movedTo)
-	}
-
 	res := SwapResult{
 		BackupDir:       vacated.backupDir,
 		BackupTimestamp: vacated.backupTS,
 	}
 
+	if vacated.tempAside && vacated.movedTo != "" {
+		res.Deferred.tempAsidePath = vacated.movedTo
+	}
+
 	if vacated.backupDir != "" {
-		pruned, _, pruneErr := pruneSkillBackupsLocked(req.HomeDir, req.Skill, DefaultBackupRetention, vacated.backupDir)
+		victims, pruneErr := planSkillBackupPrune(req.HomeDir, req.Skill, DefaultBackupRetention, vacated.backupDir)
 		if pruneErr != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("auto-prune backups for %q failed: %v", req.Skill, pruneErr))
-		} else {
-			res.PrunedBackups = pruned
+		} else if len(victims) > 0 {
+			res.Deferred.pruneSkill = req.Skill
+			res.Deferred.prunePaths = make([]string, 0, len(victims))
+			res.PrunedBackups = make([]string, 0, len(victims))
+
+			for _, v := range victims {
+				res.Deferred.prunePaths = append(res.Deferred.prunePaths, v.DirPath)
+				res.PrunedBackups = append(res.PrunedBackups, v.DirName)
+			}
 		}
 	}
 

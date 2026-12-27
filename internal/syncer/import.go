@@ -118,6 +118,8 @@ func executeImportLocked(
 
 	unlocked = true
 
+	res.Warnings = append(res.Warnings, prep.RunDeferredCleanups()...)
+
 	return res, nil
 }
 

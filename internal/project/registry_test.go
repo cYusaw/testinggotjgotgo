@@ -161,3 +161,57 @@ func TestPreflightRegistry_RejectsSymlink(t *testing.T) {
 		t.Fatalf("PreflightRegistry(symlink) err = %v, want ErrCorruptJSON", err)
 	}
 }
+
+func TestRegisterProjects_BatchUpdates(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projectsPath := filepath.Join(homeDir, ProjectsFilename)
+	now := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+
+	// Empty slice must be a no-op and avoid writing projects.json.
+	if err := RegisterProjects(homeDir, nil, now); err != nil {
+		t.Fatalf("RegisterProjects(nil): %v", err)
+	}
+
+	if _, err := os.Stat(projectsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected projects.json to remain absent for empty batch, got err=%v", err)
+	}
+
+	projA := t.TempDir()
+	projB := t.TempDir()
+	projExisting := t.TempDir()
+	canonA := mustCanonicalRoot(t, projA)
+	canonB := mustCanonicalRoot(t, projB)
+	canonExisting := mustCanonicalRoot(t, projExisting)
+
+	seed := `{"schemaVersion":1,"projects":{"` + canonExisting + `":{"lastSynced":"2026-01-01T00:00:00Z"},"` + canonA + `":{"lastSynced":"2026-01-01T00:00:00Z","futureField":"keep"}}}` + "\n"
+	mustWriteFile(t, projectsPath, seed)
+
+	if err := RegisterProjects(homeDir, []string{projA, projB}, now); err != nil {
+		t.Fatalf("RegisterProjects: %v", err)
+	}
+
+	pf, err := schema.LoadProjectsFile(projectsPath)
+	if err != nil {
+		t.Fatalf("LoadProjectsFile: %v", err)
+	}
+
+	wantTS := now.Format(time.RFC3339)
+	if pf.Projects[canonA].LastSynced != wantTS {
+		t.Fatalf("projA lastSynced = %q, want %q", pf.Projects[canonA].LastSynced, wantTS)
+	}
+
+	if pf.Projects[canonB].LastSynced != wantTS {
+		t.Fatalf("projB lastSynced = %q, want %q", pf.Projects[canonB].LastSynced, wantTS)
+	}
+
+	if pf.Projects[canonExisting].LastSynced != "2026-01-01T00:00:00Z" {
+		t.Fatalf("existing project lastSynced unexpectedly changed: %q", pf.Projects[canonExisting].LastSynced)
+	}
+
+	raw := mustReadFile(t, projectsPath)
+	if !strings.Contains(raw, `"futureField": "keep"`) {
+		t.Fatalf("unknown nested field was lost:\n%s", raw)
+	}
+}

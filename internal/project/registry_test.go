@@ -2,6 +2,7 @@ package project
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -159,5 +160,197 @@ func TestPreflightRegistry_RejectsSymlink(t *testing.T) {
 
 	if err := PreflightRegistry(homeDir); !errors.Is(err, schema.ErrCorruptJSON) {
 		t.Fatalf("PreflightRegistry(symlink) err = %v, want ErrCorruptJSON", err)
+	}
+}
+
+func TestLoadReferenceIndex_MultiSkillParityAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	base := t.TempDir()
+
+	projA := filepath.Join(base, "proj-a")
+	projB := filepath.Join(base, "proj-b")
+	projCorrupt := filepath.Join(base, "proj-corrupt")
+	projDeleted := filepath.Join(base, "proj-deleted")
+
+	for _, dir := range []string{projA, projB, projCorrupt, projDeleted} {
+		mustMkdirAll(t, dir)
+	}
+
+	mA := schema.NewManifest()
+	mA.Profiles = []string{testProfileCore, "snap-only"}
+	mA.ProfileSnapshots = map[string][]string{"snap-only": {"snap-skill"}}
+	mA.Enabled = []string{"shared-enabled", "only-a"}
+	mA.Disabled = []string{"disabled-in-a"}
+	mustSaveManifest(t, projA, homeDir, mA)
+
+	mB := schema.NewManifest()
+	mB.Profiles = []string{testProfileCore}
+	mB.Enabled = []string{"shared-enabled"}
+	mustSaveManifest(t, projB, homeDir, mB)
+
+	mustWriteFile(t, filepath.Join(projCorrupt, ManifestFilename), "{corrupt")
+
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	for _, p := range []string{projA, projB, projCorrupt, projDeleted} {
+		if err := RegisterProject(homeDir, p, now); err != nil {
+			t.Fatalf("RegisterProject(%s): %v", p, err)
+		}
+	}
+
+	canonA := mustCanonicalRoot(t, projA)
+	canonB := mustCanonicalRoot(t, projB)
+	canonDeleted := mustCanonicalRoot(t, projDeleted)
+
+	if err := os.RemoveAll(projDeleted); err != nil {
+		t.Fatalf("remove projDeleted: %v", err)
+	}
+
+	cfg := schema.NewConfig()
+	cfg.Profiles = map[string][]string{
+		testProfileCore: {"profile-skill", "disabled-in-a"},
+	}
+
+	idx, err := LoadReferenceIndex(homeDir, cfg)
+	if err != nil {
+		t.Fatalf("LoadReferenceIndex: %v", err)
+	}
+
+	// Verify exact parity with single-skill helpers across all skills.
+	skills := []string{"profile-skill", "disabled-in-a", "snap-skill", "shared-enabled", "only-a", "unreferenced"}
+	for _, skill := range skills {
+		gotRefs := idx.ReferencingProjects(skill)
+		wantRefs, wantStale, refErr := ReferencingProjectsWithStale(homeDir, skill, cfg)
+		if refErr != nil {
+			t.Fatalf("ReferencingProjectsWithStale(%s): %v", skill, refErr)
+		}
+
+		if gotRefs == nil {
+			t.Fatalf("ReferencingProjects(%s) returned nil, want non-nil slice", skill)
+		}
+
+		if !slices.Equal(gotRefs, wantRefs) {
+			t.Fatalf("ReferencingProjects(%s) = %v, want %v", skill, gotRefs, wantRefs)
+		}
+
+		if !slices.Equal(idx.StaleProjects(), wantStale) {
+			t.Fatalf("StaleProjects() = %v, want %v", idx.StaleProjects(), wantStale)
+		}
+	}
+
+	wantBoth := []string{canonA, canonB}
+	slices.Sort(wantBoth)
+
+	if !slices.Equal(idx.ReferencingProjects("shared-enabled"), wantBoth) {
+		t.Fatalf("shared-enabled = %v, want %v", idx.ReferencingProjects("shared-enabled"), wantBoth)
+	}
+
+	if !slices.Equal(idx.ReferencingProjects("disabled-in-a"), []string{canonB}) {
+		t.Fatalf("disabled-in-a = %v, want [%s]", idx.ReferencingProjects("disabled-in-a"), canonB)
+	}
+
+	if !slices.Equal(idx.StaleProjects(), []string{canonDeleted}) {
+		t.Fatalf("StaleProjects() = %v, want [%s]", idx.StaleProjects(), canonDeleted)
+	}
+
+	// Returned slices must be defensive copies.
+	mutRefs := idx.ReferencingProjects("shared-enabled")
+	mutRefs[0] = "mutated"
+
+	if !slices.Equal(idx.ReferencingProjects("shared-enabled"), wantBoth) {
+		t.Fatalf("mutating returned ReferencingProjects slice affected index")
+	}
+
+	mutStale := idx.StaleProjects()
+	mutStale[0] = "mutated"
+
+	if !slices.Equal(idx.StaleProjects(), []string{canonDeleted}) {
+		t.Fatalf("mutating returned StaleProjects slice affected index")
+	}
+
+	// Nil receiver returns non-nil empty slices.
+	var nilIdx *ReferenceIndex
+	if refs := nilIdx.ReferencingProjects("any"); refs == nil || len(refs) != 0 {
+		t.Fatalf("nil ReferenceIndex.ReferencingProjects = %#v, want []string{}", refs)
+	}
+
+	if stale := nilIdx.StaleProjects(); stale == nil || len(stale) != 0 {
+		t.Fatalf("nil ReferenceIndex.StaleProjects = %#v, want []string{}", stale)
+	}
+
+	// Corrupt projects.json returns the same error as ReferencingProjectsWithStale.
+	mustWriteFile(t, filepath.Join(homeDir, ProjectsFilename), "{corrupt")
+
+	if _, loadErr := LoadReferenceIndex(homeDir, cfg); !errors.Is(loadErr, schema.ErrCorruptJSON) {
+		t.Fatalf("LoadReferenceIndex(corrupt) err = %v, want ErrCorruptJSON", loadErr)
+	}
+}
+
+func BenchmarkReferenceIndexVsRepeatedScan(b *testing.B) {
+	const projectCount = 20
+
+	skillCounts := []int{1, 10, 50}
+
+	homeDir := b.TempDir()
+	base := b.TempDir()
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	allSkills := make([]string, 50)
+	for i := range allSkills {
+		allSkills[i] = fmt.Sprintf("bench-skill-%02d", i)
+	}
+
+	for p := range projectCount {
+		projDir := filepath.Join(base, fmt.Sprintf("proj-%02d", p))
+		if err := os.MkdirAll(projDir, 0o750); err != nil {
+			b.Fatalf("mkdir %s: %v", projDir, err)
+		}
+
+		m := schema.NewManifest()
+		m.Enabled = []string{allSkills[p%len(allSkills)], allSkills[(p+1)%len(allSkills)]}
+
+		if err := schema.SaveManifest(filepath.Join(projDir, ManifestFilename), homeDir, m); err != nil {
+			b.Fatalf("SaveManifest: %v", err)
+		}
+
+		if err := RegisterProject(homeDir, projDir, now); err != nil {
+			b.Fatalf("RegisterProject: %v", err)
+		}
+	}
+
+	cfg := schema.NewConfig()
+
+	for _, n := range skillCounts {
+		skills := allSkills[:n]
+
+		b.Run(fmt.Sprintf("RepeatedScan/N=%d_P=%d", n, projectCount), func(b *testing.B) {
+			b.ReportAllocs()
+
+			for b.Loop() {
+				for _, s := range skills {
+					if _, _, err := ReferencingProjectsWithStale(homeDir, s, cfg); err != nil {
+						b.Fatalf("ReferencingProjectsWithStale: %v", err)
+					}
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("ReferenceIndex/N=%d_P=%d", n, projectCount), func(b *testing.B) {
+			b.ReportAllocs()
+
+			for b.Loop() {
+				idx, err := LoadReferenceIndex(homeDir, cfg)
+				if err != nil {
+					b.Fatalf("LoadReferenceIndex: %v", err)
+				}
+
+				for _, s := range skills {
+					_ = idx.ReferencingProjects(s)
+				}
+
+				_ = idx.StaleProjects()
+			}
+		})
 	}
 }

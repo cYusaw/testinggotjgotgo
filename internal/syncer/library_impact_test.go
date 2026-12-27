@@ -278,3 +278,302 @@ func writeSkillFixture(t *testing.T, dir, name, body string) {
 		t.Fatalf("write SKILL.md: %v", err)
 	}
 }
+
+func TestUpdateMultiSkill_AffectedProjectsStaleDedupAndCorruptRegistry(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projA := t.TempDir()
+	projB := t.TempDir()
+	staleDir := t.TempDir()
+
+	for _, dir := range []string{projA, projB, staleDir} {
+		if _, err := project.Init(testCtx(t), project.InitOptions{
+			HomeDir: homeDir,
+			WorkDir: dir,
+			Targets: []string{schema.DefaultTarget},
+		}); err != nil {
+			t.Fatalf("project.Init(%s): %v", dir, err)
+		}
+	}
+
+	srcRoot := t.TempDir()
+	skillA := filepath.Join(srcRoot, "multi-upd-a")
+	skillB := filepath.Join(srcRoot, "multi-upd-b")
+	writeSkillFixture(t, skillA, "multi-upd-a", "v1")
+	writeSkillFixture(t, skillB, "multi-upd-b", "v1")
+
+	for _, src := range []string{skillA, skillB} {
+		if _, err := syncer.Add(testCtx(t), library.AddOptions{
+			HomeDir:   homeDir,
+			RawSource: src,
+			Yes:       true,
+		}); err != nil {
+			t.Fatalf("syncer.Add(%s): %v", src, err)
+		}
+	}
+
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projA,
+		Skills:      []string{"multi-upd-a", "multi-upd-b"},
+	}); err != nil {
+		t.Fatalf("project.Enable(projA): %v", err)
+	}
+
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projB,
+		Skills:      []string{"multi-upd-b"},
+	}); err != nil {
+		t.Fatalf("project.Enable(projB): %v", err)
+	}
+
+	if err := os.RemoveAll(staleDir); err != nil {
+		t.Fatalf("remove staleDir: %v", err)
+	}
+
+	writeSkillFixture(t, skillA, "multi-upd-a", "v2")
+	writeSkillFixture(t, skillB, "multi-upd-b", "v2")
+
+	updRes, err := syncer.Update(testCtx(t), library.UpdateOptions{
+		HomeDir: homeDir,
+		Skills:  []string{"multi-upd-a", "multi-upd-b"},
+		Yes:     true,
+	})
+	if err != nil {
+		t.Fatalf("syncer.Update: %v", err)
+	}
+
+	wantB := []string{projA, projB}
+	slices.Sort(wantB)
+
+	bySkill := make(map[string]library.UpdatedSkillItem, len(updRes.Items))
+	for _, item := range updRes.Items {
+		bySkill[item.Skill] = item
+	}
+
+	if !slices.Equal(bySkill["multi-upd-a"].AffectedProjects, []string{projA}) {
+		t.Fatalf("multi-upd-a AffectedProjects = %v, want [%s]", bySkill["multi-upd-a"].AffectedProjects, projA)
+	}
+
+	if !slices.Equal(bySkill["multi-upd-b"].AffectedProjects, wantB) {
+		t.Fatalf("multi-upd-b AffectedProjects = %v, want %v", bySkill["multi-upd-b"].AffectedProjects, wantB)
+	}
+
+	if !slices.Equal(updRes.StaleProjects, []string{staleDir}) {
+		t.Fatalf("StaleProjects = %v, want [%s]", updRes.StaleProjects, staleDir)
+	}
+
+	// Corrupt projects.json during multi-skill update emits exactly one warning.
+	writeSkillFixture(t, skillA, "multi-upd-a", "v3")
+	writeSkillFixture(t, skillB, "multi-upd-b", "v3")
+
+	if err := os.WriteFile(filepath.Join(homeDir, schema.ProjectsFilename), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("corrupt projects.json: %v", err)
+	}
+
+	corruptRes, err := syncer.Update(testCtx(t), library.UpdateOptions{
+		HomeDir: homeDir,
+		Skills:  []string{"multi-upd-a", "multi-upd-b"},
+		Yes:     true,
+	})
+	if err != nil {
+		t.Fatalf("syncer.Update(corrupt projects.json): %v", err)
+	}
+
+	warnCount := 0
+	for _, w := range corruptRes.Warnings {
+		if strings.Contains(w, "could not inspect projects.json for affected-project counts:") {
+			warnCount++
+		}
+	}
+
+	if warnCount != 1 {
+		t.Fatalf("expected 1 registry warning for corrupt projects.json, got %d (%v)", warnCount, corruptRes.Warnings)
+	}
+}
+
+func TestAddForceMultiSkill_PopulatesAffectedProjects(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projA := t.TempDir()
+	projB := t.TempDir()
+
+	for _, dir := range []string{projA, projB} {
+		if _, err := project.Init(testCtx(t), project.InitOptions{
+			HomeDir: homeDir,
+			WorkDir: dir,
+			Targets: []string{schema.DefaultTarget},
+		}); err != nil {
+			t.Fatalf("project.Init(%s): %v", dir, err)
+		}
+	}
+
+	bundleDir := t.TempDir()
+	writeSkillFixture(t, filepath.Join(bundleDir, "bundle-a"), "bundle-a", "v1")
+	writeSkillFixture(t, filepath.Join(bundleDir, "bundle-b"), "bundle-b", "v1")
+	writeSkillFixture(t, filepath.Join(bundleDir, "bundle-c"), "bundle-c", "v1")
+
+	if _, err := syncer.Add(testCtx(t), library.AddOptions{
+		HomeDir:   homeDir,
+		RawSource: bundleDir,
+		All:       true,
+		Yes:       true,
+	}); err != nil {
+		t.Fatalf("initial syncer.Add: %v", err)
+	}
+
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projA,
+		Skills:      []string{"bundle-a", "bundle-b"},
+	}); err != nil {
+		t.Fatalf("project.Enable(projA): %v", err)
+	}
+
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projB,
+		Skills:      []string{"bundle-b"},
+	}); err != nil {
+		t.Fatalf("project.Enable(projB): %v", err)
+	}
+
+	writeSkillFixture(t, filepath.Join(bundleDir, "bundle-a"), "bundle-a", "v2")
+	writeSkillFixture(t, filepath.Join(bundleDir, "bundle-b"), "bundle-b", "v2")
+	writeSkillFixture(t, filepath.Join(bundleDir, "bundle-c"), "bundle-c", "v2")
+
+	res, err := syncer.Add(testCtx(t), library.AddOptions{
+		HomeDir:   homeDir,
+		RawSource: bundleDir,
+		All:       true,
+		Force:     true,
+		Yes:       true,
+	})
+	if err != nil {
+		t.Fatalf("force syncer.Add: %v", err)
+	}
+
+	wantB := []string{projA, projB}
+	slices.Sort(wantB)
+
+	bySkill := make(map[string]library.AddSkillResult, len(res.Skills))
+	for _, s := range res.Skills {
+		bySkill[s.Skill] = s
+	}
+
+	if !slices.Equal(bySkill["bundle-a"].AffectedProjects, []string{projA}) {
+		t.Fatalf("bundle-a AffectedProjects = %v, want [%s]", bySkill["bundle-a"].AffectedProjects, projA)
+	}
+
+	if !slices.Equal(bySkill["bundle-b"].AffectedProjects, wantB) {
+		t.Fatalf("bundle-b AffectedProjects = %v, want %v", bySkill["bundle-b"].AffectedProjects, wantB)
+	}
+
+	if bySkill["bundle-c"].AffectedProjects == nil || len(bySkill["bundle-c"].AffectedProjects) != 0 {
+		t.Fatalf("bundle-c AffectedProjects = %#v, want non-nil empty slice", bySkill["bundle-c"].AffectedProjects)
+	}
+}
+
+func TestImportReplaceMultiSkill_PopulatesAffectedProjectsAndCorruptWarning(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projA := t.TempDir()
+	projB := t.TempDir()
+
+	for _, dir := range []string{projA, projB} {
+		if _, err := project.Init(testCtx(t), project.InitOptions{
+			HomeDir: homeDir,
+			WorkDir: dir,
+			Targets: []string{schema.DefaultTarget},
+		}); err != nil {
+			t.Fatalf("project.Init(%s): %v", dir, err)
+		}
+	}
+
+	importDir := t.TempDir()
+	writeSkillFixture(t, filepath.Join(importDir, "imp-a"), "imp-a", "v1")
+	writeSkillFixture(t, filepath.Join(importDir, "imp-b"), "imp-b", "v1")
+
+	if _, err := syncer.Import(testCtx(t), library.ImportOptions{
+		HomeDir: homeDir,
+		Path:    importDir,
+		All:     true,
+	}); err != nil {
+		t.Fatalf("initial syncer.Import: %v", err)
+	}
+
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projA,
+		Skills:      []string{"imp-a", "imp-b"},
+	}); err != nil {
+		t.Fatalf("project.Enable(projA): %v", err)
+	}
+
+	if _, err := project.Enable(testCtx(t), project.ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projB,
+		Skills:      []string{"imp-b"},
+	}); err != nil {
+		t.Fatalf("project.Enable(projB): %v", err)
+	}
+
+	writeSkillFixture(t, filepath.Join(importDir, "imp-a"), "imp-a", "v2")
+	writeSkillFixture(t, filepath.Join(importDir, "imp-b"), "imp-b", "v2")
+
+	res, err := syncer.Import(testCtx(t), library.ImportOptions{
+		HomeDir:    homeDir,
+		Path:       importDir,
+		All:        true,
+		OnConflict: library.ConflictReplace,
+	})
+	if err != nil {
+		t.Fatalf("replace syncer.Import: %v", err)
+	}
+
+	wantB := []string{projA, projB}
+	slices.Sort(wantB)
+
+	bySkill := make(map[string]library.ImportSkillResult, len(res.Skills))
+	for _, s := range res.Skills {
+		bySkill[s.Skill] = s
+	}
+
+	if !slices.Equal(bySkill["imp-a"].AffectedProjects, []string{projA}) {
+		t.Fatalf("imp-a AffectedProjects = %v, want [%s]", bySkill["imp-a"].AffectedProjects, projA)
+	}
+
+	if !slices.Equal(bySkill["imp-b"].AffectedProjects, wantB) {
+		t.Fatalf("imp-b AffectedProjects = %v, want %v", bySkill["imp-b"].AffectedProjects, wantB)
+	}
+
+	// Corrupt projects.json degrades to per-replaced-skill warnings without failing import.
+	if err := os.WriteFile(filepath.Join(homeDir, schema.ProjectsFilename), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("corrupt projects.json: %v", err)
+	}
+
+	writeSkillFixture(t, filepath.Join(importDir, "imp-a"), "imp-a", "v3")
+	writeSkillFixture(t, filepath.Join(importDir, "imp-b"), "imp-b", "v3")
+
+	corruptRes, err := syncer.Import(testCtx(t), library.ImportOptions{
+		HomeDir:    homeDir,
+		Path:       importDir,
+		All:        true,
+		OnConflict: library.ConflictReplace,
+	})
+	if err != nil {
+		t.Fatalf("replace syncer.Import(corrupt): %v", err)
+	}
+
+	joinedWarnings := strings.Join(corruptRes.Warnings, "\n")
+	for _, name := range []string{"imp-a", "imp-b"} {
+		wantSub := `Could not check projects referencing "` + name + `":`
+		if !strings.Contains(joinedWarnings, wantSub) {
+			t.Fatalf("expected warning containing %q, got %v", wantSub, corruptRes.Warnings)
+		}
+	}
+}

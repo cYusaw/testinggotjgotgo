@@ -112,6 +112,15 @@ func CheckSymlinkCapability(dir string) error {
 	return nil
 }
 
+// TargetEntryInfo holds the classification result for a single target entry,
+// including both the canonical resolved path and the raw os.Readlink target
+// for symbolic links.
+type TargetEntryInfo struct {
+	Kind      EntryKind
+	Resolved  string
+	RawTarget string
+}
+
 // TargetClassifier classifies target directory entries relative to a single
 // library store directory. It resolves storeDir's canonical path once and
 // caches canonicalized parent directories for the lifetime of the instance.
@@ -152,8 +161,17 @@ func newTargetClassifierWithCanonicalizer(storeDir string, canonicalize func(str
 // without dereferencing the final skill segment, reusing pre-resolved store
 // and parent paths.
 func (c *TargetClassifier) ClassifyEntry(entryPath string) (EntryKind, string, error) {
+	info, err := c.ClassifyEntryInfo(entryPath)
+
+	return info.Kind, info.Resolved, err
+}
+
+// ClassifyEntryInfo inspects entryPath via os.Lstat and a single-hop
+// os.Readlink without dereferencing the final skill segment, returning the
+// EntryKind, canonical resolved path, and raw symlink target.
+func (c *TargetClassifier) ClassifyEntryInfo(entryPath string) (TargetEntryInfo, error) {
 	if entryPath == "" {
-		return EntryMissing, "", errors.New("classify target entry: entry path must not be empty")
+		return TargetEntryInfo{Kind: EntryMissing}, errors.New("classify target entry: entry path must not be empty")
 	}
 
 	// Clean before Lstat so a trailing "/" does not cause POSIX lstat to
@@ -163,18 +181,18 @@ func (c *TargetClassifier) ClassifyEntry(entryPath string) (EntryKind, string, e
 	info, err := os.Lstat(cleanEntry)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return EntryMissing, "", nil
+			return TargetEntryInfo{Kind: EntryMissing}, nil
 		}
 
-		return EntryMissing, "", fmt.Errorf("lstat %s: %w", cleanEntry, err)
+		return TargetEntryInfo{Kind: EntryMissing}, fmt.Errorf("lstat %s: %w", cleanEntry, err)
 	}
 
 	if info.Mode()&os.ModeSymlink == 0 {
 		if info.IsDir() {
-			return EntryUnmanagedDir, "", nil
+			return TargetEntryInfo{Kind: EntryUnmanagedDir}, nil
 		}
 
-		return EntryUnmanagedFile, "", nil
+		return TargetEntryInfo{Kind: EntryUnmanagedFile}, nil
 	}
 
 	return c.classifySymlinkTarget(cleanEntry, false)
@@ -183,21 +201,30 @@ func (c *TargetClassifier) ClassifyEntry(entryPath string) (EntryKind, string, e
 // ClassifyDirEntry classifies a directory entry already obtained from
 // os.ReadDir without issuing a redundant os.Lstat call.
 func (c *TargetClassifier) ClassifyDirEntry(dir string, entry os.DirEntry) (EntryKind, string, error) {
+	info, err := c.ClassifyDirEntryInfo(dir, entry)
+
+	return info.Kind, info.Resolved, err
+}
+
+// ClassifyDirEntryInfo classifies a directory entry already obtained from
+// os.ReadDir without issuing a redundant os.Lstat call, returning the
+// EntryKind, canonical resolved path, and raw symlink target.
+func (c *TargetClassifier) ClassifyDirEntryInfo(dir string, entry os.DirEntry) (TargetEntryInfo, error) {
 	if dir == "" {
-		return EntryMissing, "", errors.New("classify target entry: dir must not be empty")
+		return TargetEntryInfo{Kind: EntryMissing}, errors.New("classify target entry: dir must not be empty")
 	}
 
 	if entry == nil {
-		return EntryMissing, "", errors.New("classify target entry: dir entry must not be nil")
+		return TargetEntryInfo{Kind: EntryMissing}, errors.New("classify target entry: dir entry must not be nil")
 	}
 
 	mode := entry.Type()
 	if mode&os.ModeSymlink == 0 {
 		if mode.IsDir() {
-			return EntryUnmanagedDir, "", nil
+			return TargetEntryInfo{Kind: EntryUnmanagedDir}, nil
 		}
 
-		return EntryUnmanagedFile, "", nil
+		return TargetEntryInfo{Kind: EntryUnmanagedFile}, nil
 	}
 
 	cleanEntry := filepath.Clean(filepath.Join(dir, entry.Name()))
@@ -226,22 +253,23 @@ func ClassifyTargetEntry(entryPath, storeDir string) (EntryKind, string, error) 
 
 // classifySymlinkTarget resolves a single symlink hop against the pre-resolved
 // storeDir without dereferencing the final skill segment, distinguishing
-// managed, wrong-dest, dangling, and unmanaged symlinks.
-func (c *TargetClassifier) classifySymlinkTarget(cleanEntry string, missingOnNotExist bool) (EntryKind, string, error) {
+// managed, wrong-dest, dangling, and unmanaged symlinks while preserving the
+// raw os.Readlink target.
+func (c *TargetClassifier) classifySymlinkTarget(cleanEntry string, missingOnNotExist bool) (TargetEntryInfo, error) {
 	rawTarget, err := os.Readlink(cleanEntry)
 	if err != nil {
 		if missingOnNotExist && errors.Is(err, fs.ErrNotExist) {
-			return EntryMissing, "", nil
+			return TargetEntryInfo{Kind: EntryMissing}, nil
 		}
 
-		return EntryUnmanagedSymlink, "", fmt.Errorf("readlink %s: %w", cleanEntry, err)
+		return TargetEntryInfo{Kind: EntryUnmanagedSymlink}, fmt.Errorf("readlink %s: %w", cleanEntry, err)
 	}
 
 	absEntry := cleanEntry
 	if !filepath.IsAbs(absEntry) {
 		absEntry, err = filepath.Abs(cleanEntry)
 		if err != nil {
-			return EntryUnmanagedSymlink, "", fmt.Errorf("abs %s: %w", cleanEntry, err)
+			return TargetEntryInfo{Kind: EntryUnmanagedSymlink, RawTarget: rawTarget}, fmt.Errorf("abs %s: %w", cleanEntry, err)
 		}
 	}
 
@@ -266,25 +294,45 @@ func (c *TargetClassifier) classifySymlinkTarget(cleanEntry string, missingOnNot
 	// targetName) so linked skills inside storeDir remain classified as managed.
 	pointsToStore := canonParent == c.canonStore || targetParent == c.cleanStore
 	if !pointsToStore {
-		return EntryUnmanagedSymlink, rawTarget, nil
+		return TargetEntryInfo{
+			Kind:      EntryUnmanagedSymlink,
+			Resolved:  rawTarget,
+			RawTarget: rawTarget,
+		}, nil
 	}
 
 	resolvedCanon := filepath.Join(canonParent, targetName)
 	if targetName != filepath.Base(absEntry) {
-		return EntryManagedWrongDest, resolvedCanon, nil
+		return TargetEntryInfo{
+			Kind:      EntryManagedWrongDest,
+			Resolved:  resolvedCanon,
+			RawTarget: rawTarget,
+		}, nil
 	}
 
 	// Use Stat (not Lstat) so both a missing store entry and a linked skill
 	// whose external target was deleted are reported as EntryManagedDangling.
 	if _, err := os.Stat(resolvedCanon); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return EntryManagedDangling, resolvedCanon, nil
+			return TargetEntryInfo{
+				Kind:      EntryManagedDangling,
+				Resolved:  resolvedCanon,
+				RawTarget: rawTarget,
+			}, nil
 		}
 
-		return EntryManagedDangling, resolvedCanon, fmt.Errorf("stat managed target %s: %w", resolvedCanon, err)
+		return TargetEntryInfo{
+			Kind:      EntryManagedDangling,
+			Resolved:  resolvedCanon,
+			RawTarget: rawTarget,
+		}, fmt.Errorf("stat managed target %s: %w", resolvedCanon, err)
 	}
 
-	return EntryManaged, resolvedCanon, nil
+	return TargetEntryInfo{
+		Kind:      EntryManaged,
+		Resolved:  resolvedCanon,
+		RawTarget: rawTarget,
+	}, nil
 }
 
 // canonicalParent returns the canonical path of dir, fast-pathing store paths

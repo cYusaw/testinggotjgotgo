@@ -85,6 +85,15 @@ func checkProjectTargets(ctx context.Context, st *runState, activeSkills []strin
 	slices.Sort(targets)
 	targets = slices.Compact(targets)
 
+	if len(targets) == 0 {
+		return nil
+	}
+
+	classifier, err := fsx.NewTargetClassifier(st.storeDir)
+	if err != nil {
+		return fmt.Errorf("create target classifier: %w", err)
+	}
+
 	for _, rawTarget := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -95,7 +104,7 @@ func checkProjectTargets(ctx context.Context, st *runState, activeSkills []strin
 			return fmt.Errorf("resolve target %q: %w", rawTarget, err)
 		}
 
-		if err := inspectSingleTarget(st, normTarget, targetDir, activeSkills, activeSet); err != nil {
+		if err := inspectSingleTarget(st, classifier, normTarget, targetDir, activeSkills, activeSet); err != nil {
 			return err
 		}
 	}
@@ -107,6 +116,7 @@ func checkProjectTargets(ctx context.Context, st *runState, activeSkills []strin
 // every healthy active skill has a symlink present.
 func inspectSingleTarget(
 	st *runState,
+	classifier *fsx.TargetClassifier,
 	normTarget, targetDir string,
 	activeSkills []string,
 	activeSet map[string]bool,
@@ -121,9 +131,8 @@ func inspectSingleTarget(
 	for _, entry := range entries {
 		name := entry.Name()
 		present[name] = true
-		entryPath := filepath.Join(targetDir, name)
 
-		if err := classifyAndRecordTargetEntry(st, normTarget, name, entryPath, activeSet); err != nil {
+		if err := classifyAndRecordTargetEntry(st, classifier, normTarget, targetDir, entry, activeSet); err != nil {
 			return err
 		}
 	}
@@ -137,10 +146,15 @@ func inspectSingleTarget(
 // directory and emits the corresponding doctor finding.
 func classifyAndRecordTargetEntry(
 	st *runState,
-	normTarget, name, entryPath string,
+	classifier *fsx.TargetClassifier,
+	normTarget, targetDir string,
+	entry os.DirEntry,
 	activeSet map[string]bool,
 ) error {
-	kind, resolved, err := fsx.ClassifyTargetEntry(entryPath, st.storeDir)
+	name := entry.Name()
+	entryPath := filepath.Join(targetDir, name)
+
+	kind, resolved, err := classifier.ClassifyDirEntry(targetDir, entry)
 	if err != nil {
 		return fmt.Errorf("classify %s: %w", entryPath, err)
 	}

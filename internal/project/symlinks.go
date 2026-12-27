@@ -164,13 +164,18 @@ func linkSkillsToTargets(
 		}
 	}
 
+	classifier, err := fsx.NewTargetClassifier(storeDir)
+	if err != nil {
+		return res, err
+	}
+
 	for _, target := range sortedUniqueStrings(targets) {
 		if err := linkTargetSkills(
 			projectRoot,
-			storeDir,
 			canonStoreDir,
 			target,
 			installable,
+			classifier,
 			dryRun,
 			&res,
 		); err != nil {
@@ -213,8 +218,9 @@ func partitionStoreSkills(storeDir string, skills []string) ([]string, []string,
 
 // linkTargetSkills links all installable skills into a single target directory.
 func linkTargetSkills(
-	projectRoot, storeDir, canonStoreDir, target string,
+	projectRoot, canonStoreDir, target string,
 	installable []string,
+	classifier *fsx.TargetClassifier,
 	dryRun bool,
 	res *LinkResult,
 ) error {
@@ -238,7 +244,7 @@ func linkTargetSkills(
 			skill,
 			linkPath,
 			wantDest,
-			storeDir,
+			classifier,
 			dryRun,
 			res,
 		); err != nil {
@@ -249,19 +255,32 @@ func linkTargetSkills(
 	return nil
 }
 
-// ensureSingleSymlink classifies linkPath and creates, repairs, skips, or
-// records a conflict for a single skill symlink.
+// ensureSingleSymlink classifies linkPath with classifier and creates, repairs,
+// skips, or records a conflict for a single skill symlink.
 func ensureSingleSymlink(
-	target, skill, linkPath, wantDest, storeDir string,
+	target, skill, linkPath, wantDest string,
+	classifier *fsx.TargetClassifier,
 	dryRun bool,
 	res *LinkResult,
 ) error {
-	kind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
+	info, err := classifier.ClassifyEntryInfo(linkPath)
 	if err != nil {
 		return fmt.Errorf("classify %s: %w", linkPath, err)
 	}
 
-	switch kind {
+	return reconcileSingleSymlink(target, skill, linkPath, wantDest, info, dryRun, res)
+}
+
+// reconcileSingleSymlink creates, repairs, skips, or records a conflict for a
+// single skill symlink from pre-classified entry metadata without issuing a
+// second os.Readlink call.
+func reconcileSingleSymlink(
+	target, skill, linkPath, wantDest string,
+	info fsx.TargetEntryInfo,
+	dryRun bool,
+	res *LinkResult,
+) error {
+	switch info.Kind {
 	case fsx.EntryMissing:
 		if !dryRun {
 			if err := os.Symlink(wantDest, linkPath); err != nil {
@@ -294,8 +313,7 @@ func ensureSingleSymlink(
 		// If the existing managed symlink already has the exact canonical
 		// target (including a linked skill whose external target is missing),
 		// this is an idempotent no-op.
-		rawDest, readErr := os.Readlink(linkPath)
-		if readErr == nil && rawDest == wantDest {
+		if info.RawTarget == wantDest {
 			return nil
 		}
 
@@ -323,7 +341,7 @@ func ensureSingleSymlink(
 			Target:    target,
 			Skill:     skill,
 			LinkPath:  linkPath,
-			EntryKind: kind,
+			EntryKind: info.Kind,
 			Hint: fmt.Sprintf(
 				"Run 'ars import %s/%s --move --on-conflict replace' to adopt it, or rename/remove it manually",
 				target,
@@ -334,7 +352,7 @@ func ensureSingleSymlink(
 		return nil
 
 	default:
-		return fmt.Errorf("unexpected target entry kind %s for %s", kind, linkPath)
+		return fmt.Errorf("unexpected target entry kind %s for %s", info.Kind, linkPath)
 	}
 }
 
@@ -371,10 +389,11 @@ func repairManagedSymlink(
 // TargetEntrySnapshot holds the pre-classified metadata for a single entry
 // discovered during a target directory scan.
 type TargetEntrySnapshot struct {
-	Name     string
-	Path     string
-	Kind     fsx.EntryKind
-	Resolved string
+	Name      string
+	Path      string
+	Kind      fsx.EntryKind
+	Resolved  string
+	RawTarget string
 }
 
 // TargetSnapshot holds the result of a single-pass scan of a configured
@@ -474,25 +493,26 @@ func scanTargetWithClassifier(
 		name := entry.Name()
 		entryPath := filepath.Join(targetDir, name)
 
-		kind, resolved, err := classifier.ClassifyDirEntry(targetDir, entry)
+		info, err := classifier.ClassifyDirEntryInfo(targetDir, entry)
 		if err != nil {
 			return TargetSnapshot{}, fmt.Errorf("classify %s: %w", entryPath, err)
 		}
 
-		if kind == fsx.EntryMissing {
+		if info.Kind == fsx.EntryMissing {
 			continue
 		}
 
 		item := TargetEntrySnapshot{
-			Name:     name,
-			Path:     entryPath,
-			Kind:     kind,
-			Resolved: resolved,
+			Name:      name,
+			Path:      entryPath,
+			Kind:      info.Kind,
+			Resolved:  info.Resolved,
+			RawTarget: info.RawTarget,
 		}
 		snap.Entries = append(snap.Entries, item)
 		snap.ByName[name] = item
 
-		if IsManagedKind(kind) {
+		if IsManagedKind(info.Kind) {
 			snap.Managed++
 		} else {
 			snap.Unmanaged++
@@ -500,6 +520,166 @@ func scanTargetWithClassifier(
 	}
 
 	return snap, nil
+}
+
+// ReconcileTargetsOptions configures single-pass target symlink reconciliation.
+type ReconcileTargetsOptions struct {
+	ProjectRoot string
+	HomeDir     string
+	Targets     []string
+	Skills      []string
+	Prune       bool
+	DryRun      bool
+}
+
+// ReconcileTargetsResult holds the linking outcome and stale managed symlink
+// results derived from a single target scan pass.
+type ReconcileTargetsResult struct {
+	Link         LinkResult
+	Stale        []StaleManagedSymlink
+	PruneActions []SymlinkAction
+}
+
+// ReconcileTargets scans every configured target directory once via ScanTargets,
+// links or repairs active skills using TargetSnapshot.ByName, and derives (and
+// optionally prunes) stale managed symlinks from the same snapshots.
+func ReconcileTargets(opts ReconcileTargetsOptions) (ReconcileTargetsResult, error) {
+	if len(opts.Targets) == 0 {
+		return ReconcileTargetsResult{
+			Link: LinkResult{
+				Actions:      []SymlinkAction{},
+				Conflicts:    []SymlinkConflict{},
+				MissingStore: []string{},
+			},
+			Stale:        []StaleManagedSymlink{},
+			PruneActions: []SymlinkAction{},
+		}, nil
+	}
+
+	snapshots, err := ScanTargets(opts.ProjectRoot, opts.HomeDir, opts.Targets)
+	if err != nil {
+		return ReconcileTargetsResult{}, err
+	}
+
+	return ReconcileTargetsFromSnapshots(opts, snapshots)
+}
+
+// ReconcileTargetsFromSnapshots reconciles active skill symlinks and stale
+// managed symlinks from pre-scanned target snapshots without re-reading target
+// directories.
+func ReconcileTargetsFromSnapshots(
+	opts ReconcileTargetsOptions,
+	snapshots []TargetSnapshot,
+) (ReconcileTargetsResult, error) {
+	res := ReconcileTargetsResult{
+		Link: LinkResult{
+			Actions:      []SymlinkAction{},
+			Conflicts:    []SymlinkConflict{},
+			MissingStore: []string{},
+		},
+		Stale:        []StaleManagedSymlink{},
+		PruneActions: []SymlinkAction{},
+	}
+
+	if len(snapshots) == 0 {
+		return res, nil
+	}
+
+	storeDir := filepath.Join(opts.HomeDir, StoreDirName)
+	sortedSkills := sortedUniqueStrings(opts.Skills)
+
+	var (
+		installable []string
+		missing     []string
+		missingSet  map[string]struct{}
+	)
+
+	if len(sortedSkills) > 0 {
+		var err error
+
+		installable, missing, err = partitionStoreSkills(storeDir, sortedSkills)
+		if err != nil {
+			return res, err
+		}
+
+		res.Link.MissingStore = missing
+		missingSet = toStringSet(missing)
+	}
+
+	if len(installable) > 0 {
+		if err := linkInstallableFromSnapshots(
+			opts.ProjectRoot,
+			opts.HomeDir,
+			snapshots,
+			installable,
+			opts.DryRun,
+			&res.Link,
+		); err != nil {
+			return res, err
+		}
+	}
+
+	res.Stale = listStaleManagedSymlinksFromSnapshots(storeDir, snapshots, sortedSkills, missingSet)
+
+	if opts.Prune {
+		pruneActions, err := pruneStaleManagedSymlinks(res.Stale, opts.DryRun)
+		if err != nil {
+			return res, err
+		}
+
+		res.PruneActions = pruneActions
+	}
+
+	return res, nil
+}
+
+// linkInstallableFromSnapshots probes symlink capability when needed and links
+// or repairs all installable skills across snapshots using TargetSnapshot.ByName.
+func linkInstallableFromSnapshots(
+	projectRoot, homeDir string,
+	snapshots []TargetSnapshot,
+	installable []string,
+	dryRun bool,
+	res *LinkResult,
+) error {
+	canonStoreDir, err := schema.CanonicalStoreDir(homeDir)
+	if err != nil {
+		return fmt.Errorf("resolve store directory: %w", err)
+	}
+
+	if !dryRun {
+		if err := checkSymlinkCapabilityFn(projectRoot); err != nil {
+			return err
+		}
+	}
+
+	for _, snap := range snapshots {
+		if !dryRun && !snap.Exists {
+			if err := os.MkdirAll(snap.Dir, 0o750); err != nil {
+				return fmt.Errorf("create target directory %s: %w", snap.Dir, err)
+			}
+		}
+
+		for _, skill := range installable {
+			linkPath := filepath.Join(snap.Dir, skill)
+			wantDest := filepath.Join(canonStoreDir, skill)
+
+			info := fsx.TargetEntryInfo{Kind: fsx.EntryMissing}
+			if entry, ok := snap.ByName[skill]; ok {
+				info = fsx.TargetEntryInfo{
+					Kind:      entry.Kind,
+					Resolved:  entry.Resolved,
+					RawTarget: entry.RawTarget,
+				}
+			}
+
+			if err := reconcileSingleSymlink(snap.Target, skill, linkPath, wantDest, info, dryRun, res); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
 }
 
 // InspectTarget counts managed symlinks and unmanaged entries inside a single
@@ -539,42 +719,25 @@ func ResolveContainedTargetDir(projectRoot, target string) (string, string, erro
 // ListUnmanagedSkills scans targets for unmanaged directories or symlinks
 // containing a SKILL.md file, returning them in deterministic sorted order.
 func ListUnmanagedSkills(projectRoot, homeDir string, targets []string) ([]UnmanagedSkill, error) {
-	storeDir := filepath.Join(homeDir, StoreDirName)
+	snapshots, err := ScanTargets(projectRoot, homeDir, targets)
+	if err != nil {
+		return nil, err
+	}
+
 	found := make([]UnmanagedSkill, 0)
 
-	for _, target := range sortedUniqueStrings(targets) {
-		target, targetDir, err := resolveContainedTargetDir(projectRoot, target)
-		if err != nil {
-			return nil, err
-		}
-
-		entries, err := os.ReadDir(targetDir)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
+	for _, snap := range snapshots {
+		for _, entry := range snap.Entries {
+			if entry.Kind != fsx.EntryUnmanagedDir && entry.Kind != fsx.EntryUnmanagedSymlink {
 				continue
 			}
 
-			return nil, fmt.Errorf("read target directory %s: %w", targetDir, err)
-		}
-
-		for _, entry := range entries {
-			entryPath := filepath.Join(targetDir, entry.Name())
-
-			kind, _, err := fsx.ClassifyTargetEntry(entryPath, storeDir)
-			if err != nil {
-				return nil, fmt.Errorf("classify %s: %w", entryPath, err)
-			}
-
-			if kind != fsx.EntryUnmanagedDir && kind != fsx.EntryUnmanagedSymlink {
-				continue
-			}
-
-			if hasSkillMD(entryPath) {
+			if hasSkillMD(entry.Path) {
 				found = append(found, UnmanagedSkill{
-					Target:    target,
-					Name:      entry.Name(),
-					AbsPath:   entryPath,
-					EntryKind: kind,
+					Target:    snap.Target,
+					Name:      entry.Name,
+					AbsPath:   entry.Path,
+					EntryKind: entry.Kind,
 				})
 			}
 		}
@@ -617,6 +780,20 @@ func ListStaleManagedSymlinks(
 	}
 
 	storeDir := filepath.Join(homeDir, StoreDirName)
+
+	return listStaleManagedSymlinksFromSnapshots(storeDir, snapshots, activeSkills, nil), nil
+}
+
+// listStaleManagedSymlinksFromSnapshots derives stale managed symlinks from
+// pre-scanned target snapshots. When missingStoreSet is non-nil (populated
+// from partitionStoreSkills for all activeSkills), store absence is checked
+// without extra os.Lstat syscalls.
+func listStaleManagedSymlinksFromSnapshots(
+	storeDir string,
+	snapshots []TargetSnapshot,
+	activeSkills []string,
+	missingStoreSet map[string]struct{},
+) []StaleManagedSymlink {
 	activeSet := toStringSet(activeSkills)
 	stale := make([]StaleManagedSymlink, 0)
 
@@ -643,7 +820,14 @@ func ListStaleManagedSymlinks(
 			// Preserve a linked skill whose external directory is missing, since
 			// its store symlink still exists. Prune only when the store entry
 			// itself is gone.
-			if _, statErr := os.Lstat(filepath.Join(storeDir, entry.Name)); errors.Is(statErr, fs.ErrNotExist) {
+			storeMissing := false
+			if missingStoreSet != nil {
+				_, storeMissing = missingStoreSet[entry.Name]
+			} else if _, statErr := os.Lstat(filepath.Join(storeDir, entry.Name)); errors.Is(statErr, fs.ErrNotExist) {
+				storeMissing = true
+			}
+
+			if storeMissing {
 				stale = append(stale, StaleManagedSymlink{
 					Target:   snap.Target,
 					Skill:    entry.Name,
@@ -653,7 +837,7 @@ func ListStaleManagedSymlinks(
 		}
 	}
 
-	return stale, nil
+	return stale
 }
 
 // PruneStaleManagedSymlinks removes all stale ars-managed symlinks across
@@ -668,6 +852,12 @@ func PruneStaleManagedSymlinks(
 		return nil, err
 	}
 
+	return pruneStaleManagedSymlinks(stale, dryRun)
+}
+
+// pruneStaleManagedSymlinks unlinks each stale managed symlink (unless dryRun)
+// and returns the corresponding prune actions.
+func pruneStaleManagedSymlinks(stale []StaleManagedSymlink, dryRun bool) ([]SymlinkAction, error) {
 	actions := make([]SymlinkAction, 0, len(stale))
 	for _, item := range stale {
 		if !dryRun {
@@ -703,56 +893,42 @@ func HasStaleManagedSymlinks(projectRoot, homeDir string, targets, activeSkills 
 // directory itself only if it is empty afterward. Unmanaged entries are never
 // modified or deleted.
 func RemoveTarget(projectRoot, homeDir, target string, dryRun bool) ([]SymlinkAction, error) {
-	target, targetDir, err := resolveContainedTargetDir(projectRoot, target)
+	snap, err := ScanTarget(projectRoot, homeDir, target)
 	if err != nil {
 		return nil, err
 	}
 
-	entries, err := os.ReadDir(targetDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return []SymlinkAction{}, nil
-		}
-
-		return nil, fmt.Errorf("read target directory %s: %w", targetDir, err)
+	if !snap.Exists {
+		return []SymlinkAction{}, nil
 	}
 
-	storeDir := filepath.Join(homeDir, StoreDirName)
 	actions := make([]SymlinkAction, 0)
 	unmanagedRemaining := 0
 
-	for _, entry := range entries {
-		name := entry.Name()
-		entryPath := filepath.Join(targetDir, name)
-
-		kind, _, err := fsx.ClassifyTargetEntry(entryPath, storeDir)
-		if err != nil {
-			return nil, fmt.Errorf("classify %s: %w", entryPath, err)
-		}
-
-		if !isManagedKind(kind) {
+	for _, entry := range snap.Entries {
+		if !isManagedKind(entry.Kind) {
 			unmanagedRemaining++
 
 			continue
 		}
 
 		if !dryRun {
-			if err := fsx.UnlinkOnly(entryPath); err != nil {
-				return nil, fmt.Errorf("unlink %s: %w", entryPath, err)
+			if err := fsx.UnlinkOnly(entry.Path); err != nil {
+				return nil, fmt.Errorf("unlink %s: %w", entry.Path, err)
 			}
 		}
 
 		actions = append(actions, SymlinkAction{
 			Kind:     "unlink",
-			Target:   target + "/" + name,
-			Skill:    name,
-			LinkPath: entryPath,
-			Detail:   fmt.Sprintf("unlinked %s/%s", target, name),
+			Target:   snap.Target + "/" + entry.Name,
+			Skill:    entry.Name,
+			LinkPath: entry.Path,
+			Detail:   fmt.Sprintf("unlinked %s/%s", snap.Target, entry.Name),
 		})
 	}
 
 	if unmanagedRemaining == 0 {
-		removed, err := removeEmptyTargetDir(targetDir, dryRun)
+		removed, err := removeEmptyTargetDir(snap.Dir, dryRun)
 		if err != nil {
 			return nil, err
 		}
@@ -760,9 +936,9 @@ func RemoveTarget(projectRoot, homeDir, target string, dryRun bool) ([]SymlinkAc
 		if removed {
 			actions = append(actions, SymlinkAction{
 				Kind:     "remove-target-dir",
-				Target:   target,
-				LinkPath: targetDir,
-				Detail:   "removed empty target directory " + target,
+				Target:   snap.Target,
+				LinkPath: snap.Dir,
+				Detail:   "removed empty target directory " + snap.Target,
 			})
 		}
 	}
@@ -832,11 +1008,11 @@ type UnlinkOptions struct {
 
 // unlinkSkillReq bundles inputs for unlinkSingleSkill.
 type unlinkSkillReq struct {
-	target    string
-	targetDir string
-	skill     string
-	storeDir  string
-	dryRun    bool
+	target     string
+	targetDir  string
+	skill      string
+	classifier *fsx.TargetClassifier
+	dryRun     bool
 }
 
 // UnlinkSkillsFromTargets removes managed symlinks for the given skills across
@@ -862,6 +1038,11 @@ func UnlinkSkillsFromTargets(opts UnlinkOptions) ([]SymlinkAction, error) {
 
 	storeDir := filepath.Join(opts.HomeDir, StoreDirName)
 
+	classifier, err := fsx.NewTargetClassifier(storeDir)
+	if err != nil {
+		return nil, err
+	}
+
 	for _, target := range sortedUniqueStrings(opts.Targets) {
 		target, targetDir, err := resolveContainedTargetDir(opts.ProjectRoot, target)
 		if err != nil {
@@ -879,11 +1060,11 @@ func UnlinkSkillsFromTargets(opts UnlinkOptions) ([]SymlinkAction, error) {
 
 		for _, skill := range sortedSkills {
 			action, ok, err := unlinkSingleSkill(unlinkSkillReq{
-				target:    target,
-				targetDir: targetDir,
-				skill:     skill,
-				storeDir:  storeDir,
-				dryRun:    opts.DryRun,
+				target:     target,
+				targetDir:  targetDir,
+				skill:      skill,
+				classifier: classifier,
+				dryRun:     opts.DryRun,
 			})
 			if err != nil {
 				return nil, err
@@ -903,7 +1084,7 @@ func UnlinkSkillsFromTargets(opts UnlinkOptions) ([]SymlinkAction, error) {
 func unlinkSingleSkill(req unlinkSkillReq) (SymlinkAction, bool, error) {
 	linkPath := filepath.Join(req.targetDir, req.skill)
 
-	kind, _, err := fsx.ClassifyTargetEntry(linkPath, req.storeDir)
+	kind, _, err := req.classifier.ClassifyEntry(linkPath)
 	if err != nil {
 		return SymlinkAction{}, false, fmt.Errorf("classify %s: %w", linkPath, err)
 	}
@@ -929,14 +1110,19 @@ func unlinkSingleSkill(req unlinkSkillReq) (SymlinkAction, bool, error) {
 
 // PreviewSkillLinks classifies each target entry for skillName without
 // requiring the skill to exist in the library store yet, using
-// ResolveContainedTargetDir and fsx.ClassifyTargetEntry so dry-run previews
-// match LinkSkillsToTargets.
+// ResolveContainedTargetDir and a shared fsx.TargetClassifier so dry-run
+// previews match LinkSkillsToTargets.
 func PreviewSkillLinks(
 	projectRoot, homeDir string,
 	targets []string,
 	skillName string,
 ) ([]SymlinkAction, []SymlinkConflict, error) {
 	storeDir, err := schema.CanonicalStoreDir(homeDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	classifier, err := fsx.NewTargetClassifier(storeDir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -953,12 +1139,12 @@ func PreviewSkillLinks(
 
 		linkPath := filepath.Join(targetDir, skillName)
 
-		entryKind, _, err := fsx.ClassifyTargetEntry(linkPath, storeDir)
+		info, err := classifier.ClassifyEntryInfo(linkPath)
 		if err != nil {
 			return nil, nil, fmt.Errorf("inspect target %s/%s: %w", normTarget, skillName, err)
 		}
 
-		switch entryKind {
+		switch info.Kind {
 		case fsx.EntryMissing:
 			actions = append(actions, SymlinkAction{
 				Kind:     "link",
@@ -969,8 +1155,7 @@ func PreviewSkillLinks(
 				Detail:   fmt.Sprintf("link %s/%s -> %s", normTarget, skillName, wantDest),
 			})
 		case fsx.EntryManaged, fsx.EntryManagedDangling:
-			rawDest, readErr := os.Readlink(linkPath)
-			if readErr == nil && rawDest == wantDest {
+			if info.RawTarget == wantDest {
 				continue
 			}
 
@@ -996,7 +1181,7 @@ func PreviewSkillLinks(
 				Target:    normTarget,
 				Skill:     skillName,
 				LinkPath:  linkPath,
-				EntryKind: entryKind,
+				EntryKind: info.Kind,
 				Hint:      "remove or move the unmanaged entry, or run 'ars import' to adopt it",
 			})
 		}

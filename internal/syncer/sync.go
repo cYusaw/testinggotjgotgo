@@ -1214,6 +1214,9 @@ func commitStagedFetches(
 	return fetchedSet, deferred, nil
 }
 
+// targetScannerFunc scans configured targets once per sync project.
+type targetScannerFunc func(projectRoot, homeDir string, targets []string) ([]project.TargetSnapshot, error)
+
 // reconcileSyncProject reconciles a single project's manifest snapshots,
 // target symlinks, stale pruning, and Git hygiene without holding ~/.ars/.lock.
 func reconcileSyncProject(
@@ -1225,6 +1228,30 @@ func reconcileSyncProject(
 	lf *schema.LockFile,
 	fetchedSet map[string]bool,
 	hasCrossProjectConflict bool,
+) (ProjectSyncResult, error) {
+	return reconcileSyncProjectWithScanner(
+		ctx,
+		opts,
+		doPrune,
+		t,
+		cfg,
+		lf,
+		fetchedSet,
+		hasCrossProjectConflict,
+		project.ScanTargets,
+	)
+}
+
+func reconcileSyncProjectWithScanner(
+	ctx context.Context,
+	opts SyncOptions,
+	doPrune bool,
+	t syncProjectTarget,
+	cfg *schema.Config,
+	lf *schema.LockFile,
+	fetchedSet map[string]bool,
+	hasCrossProjectConflict bool,
+	scanTargets targetScannerFunc,
 ) (ProjectSyncResult, error) {
 	projTag := ""
 	if opts.AllProjects {
@@ -1256,18 +1283,24 @@ func reconcileSyncProject(
 		pr.Warnings = append(pr.Warnings, formatProfileDriftWarning(d))
 	}
 
-	linkRes, err := project.LinkSkillsToTargets(
-		t.root,
-		opts.HomeDir,
-		t.manifest.Targets,
-		resolved.Active,
-		opts.DryRun,
-	)
+	snapshots, err := scanTargets(t.root, opts.HomeDir, t.manifest.Targets)
 	if err != nil {
 		return ProjectSyncResult{}, err
 	}
 
-	for _, a := range linkRes.Actions {
+	recRes, err := project.ReconcileTargetsFromSnapshots(project.ReconcileTargetsOptions{
+		ProjectRoot: t.root,
+		HomeDir:     opts.HomeDir,
+		Targets:     t.manifest.Targets,
+		Skills:      resolved.Active,
+		Prune:       doPrune,
+		DryRun:      opts.DryRun,
+	}, snapshots)
+	if err != nil {
+		return ProjectSyncResult{}, err
+	}
+
+	for _, a := range recRes.Link.Actions {
 		pr.Actions = append(pr.Actions, SyncAction{
 			Kind:    a.Kind,
 			Target:  a.Target,
@@ -1276,15 +1309,13 @@ func reconcileSyncProject(
 		})
 	}
 
-	pr.Conflicts = append(pr.Conflicts, linkRes.Conflicts...)
+	pr.Conflicts = append(pr.Conflicts, recRes.Link.Conflicts...)
 
-	if err := classifyMissingSyncSkills(opts.HomeDir, t, linkRes.MissingStore, fetchedSet, opts.DryRun, projTag, &pr); err != nil {
+	if err := classifyMissingSyncSkills(opts.HomeDir, t, recRes.Link.MissingStore, fetchedSet, opts.DryRun, projTag, &pr); err != nil {
 		return ProjectSyncResult{}, err
 	}
 
-	if err := handleSyncStaleSymlinks(opts, doPrune, t, resolved.Active, projTag, &pr); err != nil {
-		return ProjectSyncResult{}, err
-	}
+	applySyncStaleResult(doPrune, recRes, projTag, &pr)
 
 	appendSyncHints(&pr)
 
@@ -1478,29 +1509,16 @@ func appendDryRunFetchedLinks(
 	return nil
 }
 
-// handleSyncStaleSymlinks either prunes stale managed symlinks (under --prune)
-// or counts them for the default hint.
-func handleSyncStaleSymlinks(
-	opts SyncOptions,
+// applySyncStaleResult records either prune actions (under --prune) or the
+// stale symlink count derived from the single-pass target snapshot.
+func applySyncStaleResult(
 	doPrune bool,
-	t syncProjectTarget,
-	active []string,
+	recRes project.ReconcileTargetsResult,
 	projTag string,
 	pr *ProjectSyncResult,
-) error {
+) {
 	if doPrune {
-		pruneActions, err := project.PruneStaleManagedSymlinks(
-			t.root,
-			opts.HomeDir,
-			t.manifest.Targets,
-			active,
-			opts.DryRun,
-		)
-		if err != nil {
-			return err
-		}
-
-		for _, a := range pruneActions {
+		for _, a := range recRes.PruneActions {
 			pr.Actions = append(pr.Actions, SyncAction{
 				Kind:    a.Kind,
 				Target:  a.Target,
@@ -1509,17 +1527,10 @@ func handleSyncStaleSymlinks(
 			})
 		}
 
-		return nil
+		return
 	}
 
-	stale, err := project.ListStaleManagedSymlinks(t.root, opts.HomeDir, t.manifest.Targets, active)
-	if err != nil {
-		return err
-	}
-
-	pr.StaleCount = len(stale)
-
-	return nil
+	pr.StaleCount = len(recRes.Stale)
 }
 
 // appendSyncHints adds actionable warnings for stale symlinks and fetchable or

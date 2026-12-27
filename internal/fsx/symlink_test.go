@@ -278,6 +278,15 @@ func TestTargetClassifier(t *testing.T) {
 	mustMkdirAll(t, filepath.Join(targetDir, "unmanaged-dir"))
 	mustWriteFile(t, filepath.Join(targetDir, "unmanaged-file"), "data", 0o600)
 
+	mustMkdirAll(t, filepath.Join(storeDir, "rel-managed"))
+
+	relManagedTarget, err := filepath.Rel(targetDir, filepath.Join(storeDir, "rel-managed"))
+	if err != nil {
+		t.Fatalf("filepath.Rel() error = %v", err)
+	}
+
+	mustSymlink(t, relManagedTarget, filepath.Join(targetDir, "rel-managed"))
+
 	classifier, err := fsx.NewTargetClassifier(aliasStore)
 	if err != nil {
 		t.Fatalf("NewTargetClassifier() error = %v", err)
@@ -295,15 +304,28 @@ func TestTargetClassifier(t *testing.T) {
 		t.Fatal("ClassifyDirEntry nil entry succeeded")
 	}
 
-	wantByName := map[string]fsx.EntryKind{
-		"direct":         fsx.EntryManaged,
-		"linked":         fsx.EntryManaged,
-		"wrong-dest":     fsx.EntryManagedWrongDest,
-		"missing-store":  fsx.EntryManagedDangling,
-		"broken-linked":  fsx.EntryManagedDangling,
-		"unmanaged-sym":  fsx.EntryUnmanagedSymlink,
-		"unmanaged-dir":  fsx.EntryUnmanagedDir,
-		"unmanaged-file": fsx.EntryUnmanagedFile,
+	missingInfo, err := classifier.ClassifyEntryInfo(filepath.Join(targetDir, "does-not-exist"))
+	if err != nil {
+		t.Fatalf("ClassifyEntryInfo(missing) error = %v", err)
+	}
+
+	if missingInfo.Kind != fsx.EntryMissing || missingInfo.Resolved != "" || missingInfo.RawTarget != "" {
+		t.Fatalf("ClassifyEntryInfo(missing) = %+v, want EntryMissing with empty paths", missingInfo)
+	}
+
+	wantByName := map[string]struct {
+		kind      fsx.EntryKind
+		rawTarget string
+	}{
+		"direct":         {kind: fsx.EntryManaged, rawTarget: filepath.Join(storeDir, "direct")},
+		"linked":         {kind: fsx.EntryManaged, rawTarget: filepath.Join(aliasStore, "linked")},
+		"rel-managed":    {kind: fsx.EntryManaged, rawTarget: relManagedTarget},
+		"wrong-dest":     {kind: fsx.EntryManagedWrongDest, rawTarget: filepath.Join(storeDir, "direct")},
+		"missing-store":  {kind: fsx.EntryManagedDangling, rawTarget: filepath.Join(storeDir, "missing-store")},
+		"broken-linked":  {kind: fsx.EntryManagedDangling, rawTarget: filepath.Join(storeDir, "broken-linked")},
+		"unmanaged-sym":  {kind: fsx.EntryUnmanagedSymlink, rawTarget: externalDir},
+		"unmanaged-dir":  {kind: fsx.EntryUnmanagedDir, rawTarget: ""},
+		"unmanaged-file": {kind: fsx.EntryUnmanagedFile, rawTarget: ""},
 	}
 
 	entries, err := os.ReadDir(targetDir)
@@ -312,7 +334,7 @@ func TestTargetClassifier(t *testing.T) {
 	}
 
 	for _, entry := range entries {
-		wantKind, ok := wantByName[entry.Name()]
+		want, ok := wantByName[entry.Name()]
 		if !ok {
 			t.Fatalf("unexpected entry %q", entry.Name())
 		}
@@ -322,17 +344,34 @@ func TestTargetClassifier(t *testing.T) {
 			t.Fatalf("ClassifyDirEntry(%s) error = %v", entry.Name(), err)
 		}
 
+		gotDirInfo, err := classifier.ClassifyDirEntryInfo(targetDir, entry)
+		if err != nil {
+			t.Fatalf("ClassifyDirEntryInfo(%s) error = %v", entry.Name(), err)
+		}
+
 		gotEntryKind, gotEntryResolved, err := classifier.ClassifyEntry(filepath.Join(targetDir, entry.Name()))
 		if err != nil {
 			t.Fatalf("ClassifyEntry(%s) error = %v", entry.Name(), err)
 		}
 
-		if gotDirKind != wantKind || gotEntryKind != wantKind {
-			t.Fatalf("%s kinds = (dir=%s, entry=%s), want %s", entry.Name(), gotDirKind, gotEntryKind, wantKind)
+		gotEntryInfo, err := classifier.ClassifyEntryInfo(filepath.Join(targetDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("ClassifyEntryInfo(%s) error = %v", entry.Name(), err)
 		}
 
-		if gotDirResolved != gotEntryResolved {
-			t.Fatalf("%s resolved mismatch: dir=%q entry=%q", entry.Name(), gotDirResolved, gotEntryResolved)
+		if gotDirKind != want.kind || gotEntryKind != want.kind || gotDirInfo.Kind != want.kind || gotEntryInfo.Kind != want.kind {
+			t.Fatalf("%s kinds = (dir=%s, entry=%s, dirInfo=%s, entryInfo=%s), want %s",
+				entry.Name(), gotDirKind, gotEntryKind, gotDirInfo.Kind, gotEntryInfo.Kind, want.kind)
+		}
+
+		if gotDirResolved != gotEntryResolved || gotDirInfo.Resolved != gotDirResolved || gotEntryInfo.Resolved != gotEntryResolved {
+			t.Fatalf("%s resolved mismatch: dir=%q entry=%q dirInfo=%q entryInfo=%q",
+				entry.Name(), gotDirResolved, gotEntryResolved, gotDirInfo.Resolved, gotEntryInfo.Resolved)
+		}
+
+		if gotDirInfo.RawTarget != want.rawTarget || gotEntryInfo.RawTarget != want.rawTarget {
+			t.Fatalf("%s rawTarget = (dir=%q, entry=%q), want %q",
+				entry.Name(), gotDirInfo.RawTarget, gotEntryInfo.RawTarget, want.rawTarget)
 		}
 	}
 }

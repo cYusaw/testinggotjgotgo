@@ -23,12 +23,36 @@ import (
 
 // ActivateOptions configures Enable and Disable operations.
 type ActivateOptions struct {
-	HomeDir     string
-	ProjectRoot string
-	Skills      []string
-	Profiles    []string
-	DryRun      bool
-	Now         time.Time
+	HomeDir           string
+	ProjectRoot       string
+	Skills            []string
+	Profiles          []string
+	DryRun            bool
+	Now               time.Time
+	PreflightSnapshot *ActivateSnapshot
+}
+
+// ActivateSnapshot holds preflight-loaded activation state along with file stat
+// fingerprints so locked Enable/Disable execution can reuse the loaded files
+// safely when nothing changed on disk.
+type ActivateSnapshot struct {
+	homeDir      string
+	projectRoot  string
+	state        *activateState
+	fingerprints activateFingerprints
+	consumed     bool
+}
+
+type fileFingerprint struct {
+	info fs.FileInfo
+}
+
+type activateFingerprints struct {
+	valid    bool
+	manifest fileFingerprint
+	config   fileFingerprint
+	lockFile fileFingerprint
+	storeDir fileFingerprint
 }
 
 // PortabilityNote records an enabled skill whose provenance has no remote
@@ -63,6 +87,7 @@ type ActivateResult struct {
 	BeforeActive        []string
 	AfterActive         []string
 	Sources             map[string]schema.SourceEntry
+	TokenBudget         *schema.TokenBudgetConfig
 	WorktreeWarning     string
 	InGit               bool
 	ExcludeSkippedNoGit bool
@@ -145,13 +170,22 @@ func ValidateActivateArgs(skills, profiles []string) error {
 // PreflightEnable validates arguments, manifest/config/lock readability, and
 // checks for all-unknown inputs without creating homeDir or acquiring locks.
 func PreflightEnable(opts ActivateOptions) error {
+	_, err := PreflightEnableWithSnapshot(opts)
+
+	return err
+}
+
+// PreflightEnableWithSnapshot validates arguments, manifest/config/lock
+// readability, and checks for all-unknown inputs without creating homeDir or
+// acquiring locks, returning a reusable snapshot for locked Enable execution.
+func PreflightEnableWithSnapshot(opts ActivateOptions) (*ActivateSnapshot, error) {
 	if err := ValidateActivateArgs(opts.Skills, opts.Profiles); err != nil {
-		return err
+		return nil, err
 	}
 
-	state, err := loadActivateState(opts)
+	state, fps, err := loadActivateStateWithFingerprints(opts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	validProfiles, unknownProfiles := partitionEnableProfiles(opts.Profiles, state.cfg)
@@ -162,22 +196,36 @@ func PreflightEnable(opts ActivateOptions) error {
 
 	allUnknown := len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0
 	if allUnknown {
-		return &AllUnknownActivateError{Items: unknowns}
+		return nil, &AllUnknownActivateError{Items: unknowns}
 	}
 
-	return nil
+	return &ActivateSnapshot{
+		homeDir:      opts.HomeDir,
+		projectRoot:  opts.ProjectRoot,
+		state:        state,
+		fingerprints: fps,
+	}, nil
 }
 
 // PreflightDisable validates arguments, manifest/config/lock readability, and
 // checks for all-unknown inputs without creating homeDir or acquiring locks.
 func PreflightDisable(opts ActivateOptions) error {
+	_, err := PreflightDisableWithSnapshot(opts)
+
+	return err
+}
+
+// PreflightDisableWithSnapshot validates arguments, manifest/config/lock
+// readability, and checks for all-unknown inputs without creating homeDir or
+// acquiring locks, returning a reusable snapshot for locked Disable execution.
+func PreflightDisableWithSnapshot(opts ActivateOptions) (*ActivateSnapshot, error) {
 	if err := ValidateActivateArgs(opts.Skills, opts.Profiles); err != nil {
-		return err
+		return nil, err
 	}
 
-	state, err := loadActivateState(opts)
+	state, fps, err := loadActivateStateWithFingerprints(opts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	beforeRes := ResolveActive(state.manifest, state.cfg)
@@ -187,10 +235,15 @@ func PreflightDisable(opts ActivateOptions) error {
 
 	allUnknown := len(validProfiles) == 0 && len(validSkills) == 0 && len(unknowns) > 0
 	if allUnknown {
-		return &AllUnknownActivateError{Items: unknowns}
+		return nil, &AllUnknownActivateError{Items: unknowns}
 	}
 
-	return nil
+	return &ActivateSnapshot{
+		homeDir:      opts.HomeDir,
+		projectRoot:  opts.ProjectRoot,
+		state:        state,
+		fingerprints: fps,
+	}, nil
 }
 
 // Enable activates skills and/or attaches profiles in an initialized project,
@@ -202,7 +255,7 @@ func Enable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) {
 		return ActivateResult{}, err
 	}
 
-	state, err := loadActivateState(opts)
+	state, err := loadOrReuseActivateState(opts)
 	if err != nil {
 		return ActivateResult{}, err
 	}
@@ -234,6 +287,7 @@ func Enable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) {
 	res.BeforeActive = beforeRes.Active
 	res.AfterActive = afterRes.Active
 	res.Sources = cloneSourceEntries(state.manifest.Sources)
+	res.TokenBudget = cloneTokenBudgetConfig(state.cfg)
 	res.PortabilityNotes = collectPortabilityNotes(
 		validSkills,
 		validProfiles,
@@ -241,20 +295,22 @@ func Enable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) {
 		afterRes.Active,
 	)
 
-	if err := preflightActivateMutation(ctx, activatePreflightReq{
+	preflightRes, err := preflightActivateMutation(ctx, activatePreflightReq{
 		opts:         opts,
 		manifest:     state.manifest,
 		cfg:          state.cfg,
 		active:       afterRes.Active,
 		probeSymlink: !opts.DryRun && len(afterRes.Active) > 0,
-	}); err != nil {
+	})
+	if err != nil {
 		return ActivateResult{}, err
 	}
 
 	if err := applyEnableDiskOps(ctx, activateDiskReq{
-		opts:   opts,
-		state:  state,
-		active: afterRes.Active,
+		opts:      opts,
+		state:     state,
+		active:    afterRes.Active,
+		preflight: preflightRes,
 	}, &res); err != nil {
 		return ActivateResult{}, err
 	}
@@ -272,7 +328,7 @@ func Disable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) 
 		return ActivateResult{}, err
 	}
 
-	state, err := loadActivateState(opts)
+	state, err := loadOrReuseActivateState(opts)
 	if err != nil {
 		return ActivateResult{}, err
 	}
@@ -301,14 +357,16 @@ func Disable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) 
 	res.BeforeActive = beforeRes.Active
 	res.AfterActive = afterRes.Active
 	res.Sources = cloneSourceEntries(state.manifest.Sources)
+	res.TokenBudget = cloneTokenBudgetConfig(state.cfg)
 
-	if err := preflightActivateMutation(ctx, activatePreflightReq{
+	preflightRes, err := preflightActivateMutation(ctx, activatePreflightReq{
 		opts:         opts,
 		manifest:     state.manifest,
 		cfg:          state.cfg,
 		active:       afterRes.Active,
 		probeSymlink: false,
-	}); err != nil {
+	})
+	if err != nil {
 		return ActivateResult{}, err
 	}
 
@@ -332,9 +390,10 @@ func Disable(ctx context.Context, opts ActivateOptions) (ActivateResult, error) 
 	res.Actions = append(res.Actions, unlinkActions...)
 
 	if err := finalizeActivateMutation(ctx, activateDiskReq{
-		opts:   opts,
-		state:  state,
-		active: afterRes.Active,
+		opts:      opts,
+		state:     state,
+		active:    afterRes.Active,
+		preflight: preflightRes,
 	}, &res); err != nil {
 		return ActivateResult{}, err
 	}
@@ -386,9 +445,122 @@ type activateMutationInput struct {
 
 // activateDiskReq bundles inputs for disk-side activation finalization helpers.
 type activateDiskReq struct {
-	opts   ActivateOptions
-	state  *activateState
-	active []string
+	opts      ActivateOptions
+	state     *activateState
+	active    []string
+	preflight activatePreflightResult
+}
+
+// activatePreflightResult carries validated preflight state into disk-side
+// activation helpers so symlink probing and git hygiene planning run once.
+type activatePreflightResult struct {
+	hygienePlan   hygienePlan
+	hygieneDryRun HygieneResult
+	symlinkProbed bool
+}
+
+// loadOrReuseActivateState returns the preflight-loaded state when
+// opts.PreflightSnapshot is present, unconsumed, matches opts paths, and all
+// file stat fingerprints still match on disk; otherwise it reloads fresh state.
+func loadOrReuseActivateState(opts ActivateOptions) (*activateState, error) {
+	snap := opts.PreflightSnapshot
+	if snap != nil &&
+		!snap.consumed &&
+		snap.state != nil &&
+		snap.fingerprints.valid &&
+		snap.homeDir == opts.HomeDir &&
+		snap.projectRoot == opts.ProjectRoot {
+		current := captureActivateFingerprints(opts)
+		if current.valid && fingerprintsEqual(snap.fingerprints, current) {
+			snap.consumed = true
+
+			return snap.state, nil
+		}
+	}
+
+	return loadActivateState(opts)
+}
+
+// loadActivateStateWithFingerprints captures file stat fingerprints before
+// reading state so concurrent writes during preflight invalidate the snapshot.
+func loadActivateStateWithFingerprints(opts ActivateOptions) (*activateState, activateFingerprints, error) {
+	fps := captureActivateFingerprints(opts)
+
+	state, err := loadActivateState(opts)
+	if err != nil {
+		return nil, activateFingerprints{}, err
+	}
+
+	return state, fps, nil
+}
+
+// captureActivateFingerprints stats ars.json, config.json, lock.json, and the
+// store directory. Missing files are represented with a nil FileInfo; any other
+// stat error marks the fingerprint set invalid so locked execution reloads.
+func captureActivateFingerprints(opts ActivateOptions) activateFingerprints {
+	manifestFP, ok := statFingerprint(filepath.Join(opts.ProjectRoot, ManifestFilename))
+	if !ok {
+		return activateFingerprints{}
+	}
+
+	configFP, ok := statFingerprint(filepath.Join(opts.HomeDir, schema.ConfigFilename))
+	if !ok {
+		return activateFingerprints{}
+	}
+
+	lockFP, ok := statFingerprint(filepath.Join(opts.HomeDir, schema.LockFilename))
+	if !ok {
+		return activateFingerprints{}
+	}
+
+	storeFP, ok := statFingerprint(filepath.Join(opts.HomeDir, StoreDirName))
+	if !ok {
+		return activateFingerprints{}
+	}
+
+	return activateFingerprints{
+		valid:    true,
+		manifest: manifestFP,
+		config:   configFP,
+		lockFile: lockFP,
+		storeDir: storeFP,
+	}
+}
+
+// statFingerprint stats path and returns (fp, true) for an existing file or
+// fs.ErrNotExist. Any unexpected stat error returns (zero, false).
+func statFingerprint(path string) (fileFingerprint, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fileFingerprint{}, true
+		}
+
+		return fileFingerprint{}, false
+	}
+
+	return fileFingerprint{info: info}, true
+}
+
+// fingerprintsEqual reports whether every tracked file/directory matches.
+func fingerprintsEqual(a, b activateFingerprints) bool {
+	return fileFingerprintEqual(a.manifest, b.manifest) &&
+		fileFingerprintEqual(a.config, b.config) &&
+		fileFingerprintEqual(a.lockFile, b.lockFile) &&
+		fileFingerprintEqual(a.storeDir, b.storeDir)
+}
+
+// fileFingerprintEqual checks existence, OS file identity (catching atomic
+// rename replacements), size, modification time, and file mode.
+func fileFingerprintEqual(a, b fileFingerprint) bool {
+	if a.info == nil || b.info == nil {
+		return a.info == nil && b.info == nil
+	}
+
+	return os.SameFile(a.info, b.info) &&
+		a.info.Size() == b.info.Size() &&
+		a.info.ModTime().Equal(b.info.ModTime()) &&
+		a.info.Mode() == b.info.Mode()
 }
 
 // loadActivateState loads ars.json, config.json, lock.json, and store skill names.
@@ -844,6 +1016,22 @@ func cloneSourceEntries(sources map[string]schema.SourceEntry) map[string]schema
 	return out
 }
 
+// cloneTokenBudgetConfig returns a detached copy of cfg.TokenBudget so callers
+// cannot alias internal config state.
+func cloneTokenBudgetConfig(cfg *schema.Config) *schema.TokenBudgetConfig {
+	if cfg == nil || cfg.TokenBudget == nil {
+		return nil
+	}
+
+	if cfg.TokenBudget.MaxMetadataTokens == nil {
+		return &schema.TokenBudgetConfig{}
+	}
+
+	maxTokens := *cfg.TokenBudget.MaxMetadataTokens
+
+	return &schema.TokenBudgetConfig{MaxMetadataTokens: &maxTokens}
+}
+
 // activatePreflightReq bundles inputs for preflightActivateMutation.
 type activatePreflightReq struct {
 	opts         ActivateOptions
@@ -856,36 +1044,46 @@ type activatePreflightReq struct {
 // preflightActivateMutation validates target containment, symlink capability,
 // manifest writability, ignore-file health, and registry readability before
 // mutating disk.
-func preflightActivateMutation(ctx context.Context, req activatePreflightReq) error {
+func preflightActivateMutation(ctx context.Context, req activatePreflightReq) (activatePreflightResult, error) {
 	if !req.opts.DryRun {
 		manifestPath := filepath.Join(req.opts.ProjectRoot, ManifestFilename)
 		if err := schema.CheckManifestWritable(manifestPath); err != nil {
-			return fmt.Errorf("preflight manifest: %w", err)
+			return activatePreflightResult{}, fmt.Errorf("preflight manifest: %w", err)
 		}
 	}
 
-	if err := preflightTargets(req.opts.ProjectRoot, req.manifest.Targets, req.probeSymlink); err != nil {
-		return err
+	symlinkProbed, err := preflightTargets(req.opts.ProjectRoot, req.manifest.Targets, req.probeSymlink)
+	if err != nil {
+		return activatePreflightResult{}, err
 	}
 
 	effectiveMode, _ := ResolveIgnoreMode(req.manifest, req.cfg)
 
-	if _, err := RefreshGitHygiene(
+	plan, err := buildHygienePlanFn(
 		ctx,
 		req.opts.ProjectRoot,
 		req.manifest.Targets,
 		req.active,
 		effectiveMode,
-		true,
-	); err != nil {
-		return err
+	)
+	if err != nil {
+		return activatePreflightResult{}, err
+	}
+
+	hygieneDryRun, err := validateHygienePlan(plan)
+	if err != nil {
+		return activatePreflightResult{}, err
 	}
 
 	if err := PreflightRegistry(req.opts.HomeDir); err != nil {
-		return err
+		return activatePreflightResult{}, err
 	}
 
-	return nil
+	return activatePreflightResult{
+		hygienePlan:   plan,
+		hygieneDryRun: hygieneDryRun,
+		symlinkProbed: symlinkProbed,
+	}, nil
 }
 
 // persistActivateManifest writes ars.json unless DryRun is active.
@@ -913,12 +1111,13 @@ func applyEnableDiskOps(
 		return err
 	}
 
-	linkRes, err := LinkSkillsToTargets(
+	linkRes, err := linkSkillsToTargets(
 		req.opts.ProjectRoot,
 		req.opts.HomeDir,
 		req.state.manifest.Targets,
 		req.active,
 		req.opts.DryRun,
+		req.preflight.symlinkProbed,
 	)
 	if err != nil {
 		return err
@@ -939,22 +1138,22 @@ func applyEnableDiskOps(
 
 // finalizeActivateMutation refreshes Git hygiene and updates projects.json.
 func finalizeActivateMutation(
-	ctx context.Context,
+	_ context.Context,
 	req activateDiskReq,
 	res *ActivateResult,
 ) error {
-	mode, _ := ResolveIgnoreMode(req.state.manifest, req.state.cfg)
-
-	hygiene, err := RefreshGitHygiene(
-		ctx,
-		req.opts.ProjectRoot,
-		req.state.manifest.Targets,
-		req.active,
-		mode,
-		req.opts.DryRun,
+	var (
+		hygiene HygieneResult
+		err     error
 	)
-	if err != nil {
-		return err
+
+	if req.opts.DryRun {
+		hygiene = req.preflight.hygieneDryRun
+	} else {
+		hygiene, err = applyHygienePlan(req.preflight.hygienePlan, false)
+		if err != nil {
+			return err
+		}
 	}
 
 	applyHygieneToActivateResult(hygiene, res)

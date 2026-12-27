@@ -1,6 +1,7 @@
 package project
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -833,5 +834,142 @@ func TestEnableAlreadyAttachedProfilePreservesSnapshotDrift(t *testing.T) {
 	resolved := ResolveActive(m, cfg)
 	if len(resolved.Drifts) != 1 || resolved.Drifts[0].Profile != testProfileCore {
 		t.Fatalf("expected drift for %q to remain detectable, got %+v", testProfileCore, resolved.Drifts)
+	}
+}
+
+func TestEnableDisableSingleHygienePlanAndSymlinkProbe(t *testing.T) { //nolint:paralleltest // overrides package-level counters to verify invocation counts
+	homeDir, projDir := setupActivateProject(t)
+
+	var (
+		hygienePlanCalls int
+		symlinkProbeCall int
+	)
+
+	origHygiene := buildHygienePlanFn
+	origProbe := checkSymlinkCapabilityFn
+
+	t.Cleanup(func() {
+		buildHygienePlanFn = origHygiene
+		checkSymlinkCapabilityFn = origProbe
+	})
+
+	buildHygienePlanFn = func(
+		ctx context.Context,
+		projectRoot string,
+		targets, activeSkills []string,
+		effectiveMode string,
+	) (hygienePlan, error) {
+		hygienePlanCalls++
+
+		return origHygiene(ctx, projectRoot, targets, activeSkills, effectiveMode)
+	}
+	checkSymlinkCapabilityFn = func(dir string) error {
+		symlinkProbeCall++
+
+		return origProbe(dir)
+	}
+
+	mustEnable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+
+	if hygienePlanCalls != 1 {
+		t.Fatalf("Enable buildHygienePlan calls = %d, want 1", hygienePlanCalls)
+	}
+
+	if symlinkProbeCall != 1 {
+		t.Fatalf("Enable CheckSymlinkCapability calls = %d, want 1", symlinkProbeCall)
+	}
+
+	hygienePlanCalls = 0
+	symlinkProbeCall = 0
+
+	mustDisable(t, ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	})
+
+	if hygienePlanCalls != 1 {
+		t.Fatalf("Disable buildHygienePlan calls = %d, want 1", hygienePlanCalls)
+	}
+
+	if symlinkProbeCall != 0 {
+		t.Fatalf("Disable CheckSymlinkCapability calls = %d, want 0", symlinkProbeCall)
+	}
+}
+
+func TestPreflightSnapshotReuseAndFingerprintInvalidation(t *testing.T) {
+	t.Parallel()
+
+	homeDir, projDir := setupActivateProject(t)
+
+	cfg := schema.NewConfig()
+	cfg.TokenBudget = &schema.TokenBudgetConfig{MaxMetadataTokens: new(1234)}
+	cfgPath := filepath.Join(homeDir, schema.ConfigFilename)
+
+	if err := schema.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	enableOpts := ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	}
+
+	snap, err := PreflightEnableWithSnapshot(enableOpts)
+	if err != nil {
+		t.Fatalf("PreflightEnableWithSnapshot: %v", err)
+	}
+
+	enableOpts.PreflightSnapshot = snap
+
+	enableRes, err := Enable(testCtx(t), enableOpts)
+	if err != nil {
+		t.Fatalf("Enable with snapshot: %v", err)
+	}
+
+	if !snap.consumed {
+		t.Fatalf("expected unchanged snapshot to be consumed by Enable")
+	}
+
+	if enableRes.TokenBudget == nil || enableRes.TokenBudget.MaxMetadataTokens == nil || *enableRes.TokenBudget.MaxMetadataTokens != 1234 {
+		t.Fatalf("ActivateResult.TokenBudget = %+v, want MaxMetadataTokens=1234", enableRes.TokenBudget)
+	}
+
+	// Capture a disable snapshot, then mutate config.json on disk before Disable
+	// runs to prove stale snapshots are invalidated and reloaded under lock.
+	disableOpts := ActivateOptions{
+		HomeDir:     homeDir,
+		ProjectRoot: projDir,
+		Skills:      []string{testSkillAlpha},
+	}
+
+	disableSnap, err := PreflightDisableWithSnapshot(disableOpts)
+	if err != nil {
+		t.Fatalf("PreflightDisableWithSnapshot: %v", err)
+	}
+
+	cfg.TokenBudget = &schema.TokenBudgetConfig{MaxMetadataTokens: new(5678)}
+	if err := schema.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatalf("SaveConfig updated: %v", err)
+	}
+
+	disableOpts.PreflightSnapshot = disableSnap
+
+	disableRes, err := Disable(testCtx(t), disableOpts)
+	if err != nil {
+		t.Fatalf("Disable after config change: %v", err)
+	}
+
+	if disableSnap.consumed {
+		t.Fatalf("expected stale snapshot to be bypassed after config.json modification")
+	}
+
+	if disableRes.TokenBudget == nil || disableRes.TokenBudget.MaxMetadataTokens == nil || *disableRes.TokenBudget.MaxMetadataTokens != 5678 {
+		t.Fatalf("ActivateResult.TokenBudget after reload = %+v, want MaxMetadataTokens=5678", disableRes.TokenBudget)
 	}
 }

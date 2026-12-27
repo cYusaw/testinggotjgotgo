@@ -85,22 +85,29 @@ func resolveContainedTargetDir(projectRoot, target string) (string, string, erro
 	return norm, cur, nil
 }
 
+// checkSymlinkCapabilityFn is an unexported hook overridden in package tests
+// to verify that activation probes symlink capability at most once.
+var checkSymlinkCapabilityFn = fsx.CheckSymlinkCapability
+
 // preflightTargets verifies target path containment for every target and
-// optionally probes native symlink capability before persisting ars.json.
-func preflightTargets(projectRoot string, targets []string, probeSymlink bool) error {
+// optionally probes native symlink capability before persisting ars.json. It
+// reports whether the symlink capability probe was performed.
+func preflightTargets(projectRoot string, targets []string, probeSymlink bool) (bool, error) {
 	for _, target := range sortedUniqueStrings(targets) {
 		if _, _, err := resolveContainedTargetDir(projectRoot, target); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	if probeSymlink && len(targets) > 0 {
-		if err := fsx.CheckSymlinkCapability(projectRoot); err != nil {
-			return err
+		if err := checkSymlinkCapabilityFn(projectRoot); err != nil {
+			return false, err
 		}
+
+		return true, nil
 	}
 
-	return nil
+	return false, nil
 }
 
 // LinkSkillsToTargets projects each installed skill into every configured
@@ -111,6 +118,17 @@ func LinkSkillsToTargets(
 	projectRoot, homeDir string,
 	targets, skills []string,
 	dryRun bool,
+) (LinkResult, error) {
+	return linkSkillsToTargets(projectRoot, homeDir, targets, skills, dryRun, false)
+}
+
+// linkSkillsToTargets implements LinkSkillsToTargets while allowing internal
+// callers that already probed symlink capability during preflight to skip the
+// redundant probe.
+func linkSkillsToTargets(
+	projectRoot, homeDir string,
+	targets, skills []string,
+	dryRun, symlinkProbed bool,
 ) (LinkResult, error) {
 	res := LinkResult{
 		Actions:      []SymlinkAction{},
@@ -141,8 +159,8 @@ func LinkSkillsToTargets(
 		return res, nil
 	}
 
-	if !dryRun {
-		if err := fsx.CheckSymlinkCapability(projectRoot); err != nil {
+	if !dryRun && !symlinkProbed {
+		if err := checkSymlinkCapabilityFn(projectRoot); err != nil {
 			return res, err
 		}
 	}

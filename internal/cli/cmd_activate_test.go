@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/not-lucky/ars/internal/budget"
 	"github.com/not-lucky/ars/internal/project"
 	"github.com/not-lucky/ars/internal/schema"
 )
@@ -492,5 +493,85 @@ func TestEnableCLIRepeatedProfilesAndEmptyPickers(t *testing.T) {
 	)
 	if code != ExitOK || !strings.Contains(stderr, "All installed skills are already enabled.") {
 		t.Fatalf("expected ExitOK + all-enabled notice, got %d (stderr=%s)", code, stderr)
+	}
+}
+
+func TestEnableDisableQuietSkipsBudgetDeltaAndPreservesErrors(t *testing.T) { //nolint:paralleltest // overrides package-level counter to verify budget delta skipping
+	homeDir, projDir := setupActivateCLITest(t)
+
+	var budgetDeltaCalls int
+
+	origCalc := calcActivateBudgetDeltaFn
+
+	t.Cleanup(func() {
+		calcActivateBudgetDeltaFn = origCalc
+	})
+
+	calcActivateBudgetDeltaFn = func(home string, res project.ActivateResult) (budget.DeltaResult, error) {
+		budgetDeltaCalls++
+
+		return origCalc(home, res)
+	}
+
+	// Quiet non-JSON enable skips budget calculation.
+	stdout, stderr := mustRunCLIExit(t, []string{
+		testFlagHome, homeDir, "-C", projDir, "--quiet", cmdEnableName, testSkillAlpha,
+	}, ExitOK)
+	if stdout != "" || stderr != "" {
+		t.Fatalf("quiet enable expected empty output, got stdout=%q stderr=%q", stdout, stderr)
+	}
+
+	if budgetDeltaCalls != 0 {
+		t.Fatalf("quiet enable called calcActivateBudgetDelta %d times, want 0", budgetDeltaCalls)
+	}
+
+	// Quiet non-JSON disable skips budget calculation.
+	stdout, stderr = mustRunCLIExit(t, []string{
+		testFlagHome, homeDir, "-C", projDir, "--quiet", cmdDisableName, testSkillAlpha,
+	}, ExitOK)
+	if stdout != "" || stderr != "" {
+		t.Fatalf("quiet disable expected empty output, got stdout=%q stderr=%q", stdout, stderr)
+	}
+
+	if budgetDeltaCalls != 0 {
+		t.Fatalf("quiet disable called calcActivateBudgetDelta %d times, want 0", budgetDeltaCalls)
+	}
+
+	// Quiet non-JSON enable still reports unknown-item errors and unmanaged conflicts with exit 3.
+	conflictDir := filepath.Join(projDir, ".agents", "skills", testSkillBeta)
+	if err := os.MkdirAll(conflictDir, 0o750); err != nil {
+		t.Fatalf("mkdir unmanaged conflict dir: %v", err)
+	}
+
+	stdout, stderr = mustRunCLIExit(t, []string{
+		testFlagHome, homeDir, "-C", projDir, "--quiet", cmdEnableName, testSkillBeta, "unknown-skill",
+	}, ExitFindings)
+	if stdout != "" {
+		t.Fatalf("quiet enable with findings expected empty stdout, got %q", stdout)
+	}
+
+	if !strings.Contains(stderr, `unknown skill "unknown-skill"`) {
+		t.Fatalf("expected unknown skill error in stderr, got:\n%s", stderr)
+	}
+
+	if !strings.Contains(stderr, "unmanaged") || !strings.Contains(stderr, testSkillBeta) {
+		t.Fatalf("expected unmanaged conflict error in stderr, got:\n%s", stderr)
+	}
+
+	if budgetDeltaCalls != 0 {
+		t.Fatalf("quiet enable with findings called calcActivateBudgetDelta %d times, want 0", budgetDeltaCalls)
+	}
+
+	if err := os.RemoveAll(conflictDir); err != nil {
+		t.Fatalf("remove conflict dir: %v", err)
+	}
+
+	// Quiet + --json still computes budget delta for the JSON envelope.
+	mustRunCLIExit(t, []string{
+		testFlagHome, homeDir, "-C", projDir, "--quiet", "--json", cmdEnableName, testSkillAlpha,
+	}, ExitOK)
+
+	if budgetDeltaCalls != 1 {
+		t.Fatalf("quiet --json enable called calcActivateBudgetDelta %d times, want 1", budgetDeltaCalls)
 	}
 }

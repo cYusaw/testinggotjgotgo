@@ -436,7 +436,7 @@ type targetPreflightReq struct {
 // preflightTargetMutation validates target containment, ignore-file health, and
 // projects.json readability before mutating symlinks or ars.json.
 func preflightTargetMutation(ctx context.Context, req targetPreflightReq) error {
-	if err := preflightTargets(req.opts.ProjectRoot, req.checkTargets, req.willCreateDirs); err != nil {
+	if _, err := preflightTargets(req.opts.ProjectRoot, req.checkTargets, req.willCreateDirs); err != nil {
 		return err
 	}
 

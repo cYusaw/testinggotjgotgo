@@ -50,6 +50,7 @@ type HygieneResult struct {
 // hygienePlan holds the computed target file paths and desired block contents
 // for a single Git hygiene evaluation.
 type hygienePlan struct {
+	effectiveMode    string
 	relRoot          string
 	excludePath      string
 	gitignorePath    string
@@ -61,6 +62,10 @@ type hygienePlan struct {
 	writeGitignore   bool
 }
 
+// buildHygienePlanFn is an unexported hook overridden in package tests to
+// verify that activation computes Git hygiene plans at most once.
+var buildHygienePlanFn = buildHygienePlan
+
 // RefreshGitHygiene updates the active ignore file for effectiveMode and
 // removes ars's scoped delimited block from any inactive ignore file without
 // modifying surrounding user content.
@@ -71,7 +76,7 @@ func RefreshGitHygiene(
 	effectiveMode string,
 	dryRun bool,
 ) (HygieneResult, error) {
-	plan, err := buildHygienePlan(
+	plan, err := buildHygienePlanFn(
 		ctx,
 		projectRoot,
 		targets,
@@ -82,10 +87,22 @@ func RefreshGitHygiene(
 		return HygieneResult{}, err
 	}
 
+	return applyHygienePlan(plan, dryRun)
+}
+
+// validateHygienePlan performs a dry-run evaluation of plan to verify ignore
+// files are regular, readable, and free of corrupt managed blocks.
+func validateHygienePlan(plan hygienePlan) (HygieneResult, error) {
+	return applyHygienePlan(plan, true)
+}
+
+// applyHygienePlan applies a precomputed hygienePlan to disk (or computes the
+// planned HygieneResult when dryRun is true) without re-running git commands.
+func applyHygienePlan(plan hygienePlan, dryRun bool) (HygieneResult, error) {
 	res := HygieneResult{
 		Actions:             []SymlinkAction{},
 		InGit:               plan.inGit,
-		ExcludeSkippedNoGit: effectiveMode == schema.IgnoreModeExclude && !plan.inGit,
+		ExcludeSkippedNoGit: plan.effectiveMode == schema.IgnoreModeExclude && !plan.inGit,
 	}
 
 	warnLinkedWorktree := plan.writeExclude && plan.inGit && plan.isLinkedWorktree
@@ -196,6 +213,7 @@ func buildHygienePlan(
 	}
 
 	plan := hygienePlan{
+		effectiveMode:    effectiveMode,
 		relRoot:          relRoot,
 		excludePath:      excludePath,
 		gitignorePath:    filepath.Join(projectRoot, gitignoreFilename),
